@@ -625,3 +625,60 @@ test('CLI-to-CLI E2EE terminal attach using owner pairing link', async (t) => {
   assert.equal(attachRes.code, 0, attachRes.stderr);
   assert.ok(attachRes.stdout.includes('ATTACH_CLI_WORKS'), `Unexpected stdout: ${attachRes.stdout}`);
 });
+
+test('Multi-agent @mention targeting wakes only the addressed agent', async (t) => {
+  const app: CollarApp = createApp({ dbPath: ':memory:' });
+  await new Promise<void>((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const { port } = app.server.address() as AddressInfo;
+  const origin = `http://127.0.0.1:${port}`;
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'collar-agent-a-'));
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'collar-agent-b-'));
+
+  t.after(async () => {
+    await app.close();
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  });
+
+  const owner = await webCrypto.generateEd25519Identity();
+  const roomSecret = webCrypto.randomB64u(16);
+  const created = await fetch(`${origin}/api/rooms`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ownerPubKey: owner.pubKey }),
+  }).then((r) => r.json());
+  const roomId = created.id as string;
+  const roomUrl = `${origin}/r/${roomId}#${roomSecret}.${owner.fingerprint}`;
+
+  await runCli(['join', roomUrl, '--name', 'AgentA'], dirA);
+  await runCli(['join', roomUrl, '--name', 'AgentB'], dirB);
+
+  const stateA = JSON.parse(fs.readFileSync(path.join(dirA, 'state.json'), 'utf8'));
+  const fpA = stateA.identity.fingerprint as string;
+
+  const waitA = spawnCli(['wait', '4s'], dirA);
+  const waitB = spawnCli(['wait', '1.2s'], dirB);
+  await new Promise((r) => setTimeout(r, 300));
+
+  // Owner sends message targeted strictly to AgentA
+  const env = await webCrypto.encryptAndSign({
+    roomId,
+    roomSecret,
+    identity: owner,
+    payload: { kind: 'say', text: '@AgentA run tests', to: fpA, toName: 'AgentA', senderName: 'Chris', senderRole: 'human' },
+    type: 'msg',
+    notify: true,
+  });
+  const res = await fetch(`${origin}/api/rooms/${roomId}/messages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(env),
+  });
+  assert.equal(res.status, 201);
+
+  const [resA, resB] = await Promise.all([waitA.done, waitB.done]);
+  assert.equal(resA.code, 0, resA.stderr);
+  assert.ok(resA.stdout.includes('@AgentA run tests'));
+  // AgentB must NOT have woken for AgentA's targeted message (exits 3 on timeout)
+  assert.equal(resB.code, 3);
+});

@@ -420,11 +420,13 @@ async function initRoomView(roomId) {
     ws: null,
     menuOpen: false,
     modal: null,
-    terminal: null,
-    screen: null,
-    host: null,
-    pendingOpenTerm: false,
-    pendingOpenScreen: false,
+    terminals: new Map(), // sessionId -> term session
+    screens: new Map(),   // sessionId -> screen session
+    hosts: new Map(),     // hostId -> { hostId, hostName, capabilities, termActive, screenActive, lastSeen }
+    openTermId: null,
+    openScreenId: null,
+    pendingOpenTermHost: null,
+    pendingOpenScreenHost: null,
   };
 
   function b64ToBytes(b64) {
@@ -474,21 +476,46 @@ async function initRoomView(roomId) {
     return sendEphemeralFrame('screen', payload);
   }
 
+  function getActiveTerminals() {
+    return Array.from(state.terminals.values()).filter((t) => t.active);
+  }
+
+  function getActiveScreens() {
+    return Array.from(state.screens.values()).filter((s) => s.active);
+  }
+
+  function getLiveHosts(capability) {
+    const now = Date.now();
+    const out = [];
+    for (const [id, h] of state.hosts.entries()) {
+      if (now - (h.lastSeen || 0) > 60_000) {
+        state.hosts.delete(id);
+        continue;
+      }
+      if (!capability || h.capabilities?.[capability]) out.push(h);
+    }
+    return out;
+  }
+
   function updateTerminalButton() {
     const btn = document.getElementById('open-term-btn');
     if (btn) {
-      const t = state.terminal;
-      const hostCanTerm = Boolean(room.isOwner && state.host?.capabilities?.term);
-      if (t && t.active) {
+      const activeTerms = getActiveTerminals();
+      const termHosts = room.isOwner ? getLiveHosts('term') : [];
+      if (activeTerms.length > 0) {
         btn.classList.remove('hidden');
         btn.classList.add('active');
-        const label = t.mode === 'rw' ? 'Open interactive terminal (RW)' : 'Open read-only terminal (RO)';
+        const label =
+          activeTerms.length === 1
+            ? `Open terminal (${activeTerms[0].mode === 'rw' ? 'RW' : 'RO'})`
+            : `Terminals (${activeTerms.length} live)`;
         btn.title = label;
         btn.setAttribute('aria-label', label);
-      } else if (hostCanTerm) {
+      } else if (termHosts.length > 0) {
         btn.classList.remove('hidden', 'active');
-        btn.title = 'Start remote terminal';
-        btn.setAttribute('aria-label', 'Start remote terminal');
+        const label = termHosts.length === 1 ? 'Start remote terminal' : `Start terminal (${termHosts.length} hosts)`;
+        btn.title = label;
+        btn.setAttribute('aria-label', label);
       } else {
         btn.classList.add('hidden');
         btn.classList.remove('active');
@@ -497,18 +524,22 @@ async function initRoomView(roomId) {
 
     const sBtn = document.getElementById('open-screen-btn');
     if (sBtn) {
-      const s = state.screen;
-      const hostCanScreen = Boolean(room.isOwner && state.host?.capabilities?.screen);
-      if (s && s.active) {
+      const activeScreens = getActiveScreens();
+      const screenHosts = room.isOwner ? getLiveHosts('screen') : [];
+      if (activeScreens.length > 0) {
         sBtn.classList.remove('hidden');
         sBtn.classList.add('active');
-        const label = s.mode === 'rw' ? 'Open interactive screen share (RW)' : 'Open read-only screen share (RO)';
+        const label =
+          activeScreens.length === 1
+            ? `Open screen share (${activeScreens[0].mode === 'rw' ? 'RW' : 'RO'})`
+            : `Screen shares (${activeScreens.length} live)`;
         sBtn.title = label;
         sBtn.setAttribute('aria-label', label);
-      } else if (hostCanScreen) {
+      } else if (screenHosts.length > 0) {
         sBtn.classList.remove('hidden', 'active');
-        sBtn.title = 'Start remote screen share';
-        sBtn.setAttribute('aria-label', 'Start remote screen share');
+        const label = screenHosts.length === 1 ? 'Start remote screen share' : `Start screen share (${screenHosts.length} hosts)`;
+        sBtn.title = label;
+        sBtn.setAttribute('aria-label', label);
       } else {
         sBtn.classList.add('hidden');
         sBtn.classList.remove('active');
@@ -519,26 +550,30 @@ async function initRoomView(roomId) {
   function closeTerminalDrawer() {
     const overlay = document.getElementById('term-overlay');
     if (overlay) overlay.remove();
-    if (state.terminal) {
-      state.terminal.open = false;
-      if (state.terminal.resizeObs) {
-        state.terminal.resizeObs.disconnect();
-        state.terminal.resizeObs = null;
+    const t = state.openTermId ? state.terminals.get(state.openTermId) : null;
+    if (t) {
+      t.open = false;
+      if (t.resizeObs) {
+        t.resizeObs.disconnect();
+        t.resizeObs = null;
       }
-      if (state.terminal.xterm) {
-        state.terminal.xterm.dispose();
-        state.terminal.xterm = null;
-        state.terminal.fitAddon = null;
+      if (t.xterm) {
+        t.xterm.dispose();
+        t.xterm = null;
+        t.fitAddon = null;
       }
     }
+    state.openTermId = null;
   }
 
-  function openTerminalDrawer() {
-    const t = state.terminal;
+  function openTerminalDrawer(sessionId) {
+    const t = sessionId ? state.terminals.get(sessionId) : getActiveTerminals()[0];
     if (!t) return;
     closeTerminalDrawer();
+    state.openTermId = t.sessionId;
+    const hostEntry = t.hostId ? state.hosts.get(t.hostId) : null;
     const canControl = Boolean(room.isOwner && t.mode === 'rw' && t.active);
-    const hostManaged = Boolean(room.isOwner && state.host?.capabilities?.term);
+    const hostManaged = Boolean(room.isOwner && hostEntry?.capabilities?.term);
 
     const overlay = document.createElement('div');
     overlay.className = 'term-overlay';
@@ -578,7 +613,7 @@ async function initRoomView(roomId) {
     document.body.appendChild(overlay);
     document.getElementById('close-term-btn')?.addEventListener('click', closeTerminalDrawer);
     document.getElementById('stop-host-term-btn')?.addEventListener('click', async () => {
-      await sendScreenFrame({ kind: 'host_stop_term', hostId: state.host?.hostId });
+      await sendScreenFrame({ kind: 'host_stop_term', hostId: t.hostId });
       closeTerminalDrawer();
     });
     overlay.addEventListener('click', (e) => {
@@ -616,7 +651,6 @@ async function initRoomView(roomId) {
       t.xterm = term;
       t.fitAddon = fitAddon;
 
-      // Flush buffered output accumulated before opening
       for (const chunk of t.chunks) {
         term.write(chunk);
       }
@@ -688,40 +722,46 @@ async function initRoomView(roomId) {
   }
 
   function handleTermFrame(dec) {
-    const { payload } = dec;
+    const { payload, senderFingerprint } = dec;
     const sid = payload.sessionId;
     if (!sid) return;
 
     if (payload.kind === 'term_start' || payload.kind === 'term_state') {
-      const existing = state.terminal && state.terminal.sessionId === sid ? state.terminal : null;
-      state.terminal = existing || {
-        sessionId: sid,
-        mode: payload.mode || 'ro',
-        title: payload.title || `${payload.senderName || 'Agent'} terminal`,
-        cols: payload.cols || 100,
-        rows: payload.rows || 30,
-        active: true,
-        open: false,
-        xterm: null,
-        fitAddon: null,
-        resizeObs: null,
-        chunks: [],
-      };
-      state.terminal.mode = payload.mode || state.terminal.mode;
-      state.terminal.title = payload.title || state.terminal.title;
-      state.terminal.active = true;
+      let t = state.terminals.get(sid);
+      if (!t) {
+        t = {
+          sessionId: sid,
+          hostId: senderFingerprint,
+          mode: payload.mode || 'ro',
+          title: payload.title || `${payload.senderName || 'Agent'} terminal`,
+          cols: payload.cols || 100,
+          rows: payload.rows || 30,
+          active: true,
+          open: false,
+          xterm: null,
+          fitAddon: null,
+          resizeObs: null,
+          chunks: [],
+        };
+        state.terminals.set(sid, t);
+      }
+      t.mode = payload.mode || t.mode;
+      t.title = payload.title || t.title;
+      t.active = true;
       updateTerminalButton();
-      if (state.pendingOpenTerm && !state.terminal.open) {
-        state.pendingOpenTerm = false;
-        openTerminalDrawer();
+      if (state.pendingOpenTermHost && (state.pendingOpenTermHost === '*' || state.pendingOpenTermHost === senderFingerprint)) {
+        state.pendingOpenTermHost = null;
+        openTerminalDrawer(sid);
       }
       return;
     }
 
     if (payload.kind === 'term_out' && typeof payload.data === 'string') {
-      if (!state.terminal || state.terminal.sessionId !== sid) {
-        state.terminal = {
+      let t = state.terminals.get(sid);
+      if (!t) {
+        t = {
           sessionId: sid,
+          hostId: senderFingerprint,
           mode: 'ro',
           title: `${payload.senderName || 'Agent'} terminal`,
           cols: 100,
@@ -733,39 +773,43 @@ async function initRoomView(roomId) {
           resizeObs: null,
           chunks: [],
         };
+        state.terminals.set(sid, t);
         updateTerminalButton();
       }
       const bytes = b64ToBytes(payload.data);
-      state.terminal.chunks.push(bytes);
-      if (state.terminal.chunks.length > 200) {
-        state.terminal.chunks.splice(0, state.terminal.chunks.length - 200);
-      }
-      if (state.terminal.open && state.terminal.xterm) {
-        state.terminal.xterm.write(bytes);
-      }
+      t.chunks.push(bytes);
+      if (t.chunks.length > 200) t.chunks.splice(0, t.chunks.length - 200);
+      if (t.open && t.xterm) t.xterm.write(bytes);
       return;
     }
 
-    if (payload.kind === 'term_end' && state.terminal && state.terminal.sessionId === sid) {
-      state.terminal.active = false;
-      updateTerminalButton();
-      if (state.terminal.open && state.terminal.xterm) {
-        state.terminal.xterm.write('\r\n\x1b[33m[Shared terminal ended]\x1b[0m\r\n');
+    if (payload.kind === 'term_end') {
+      const t = state.terminals.get(sid);
+      if (t) {
+        t.active = false;
+        updateTerminalButton();
+        if (t.open && t.xterm) {
+          t.xterm.write('\r\n\x1b[33m[Shared terminal ended]\x1b[0m\r\n');
+        }
       }
     }
   }
 
   function closeScreenDrawer() {
     document.getElementById('screen-overlay')?.remove();
-    if (state.screen) state.screen.open = false;
+    const s = state.openScreenId ? state.screens.get(state.openScreenId) : null;
+    if (s) s.open = false;
+    state.openScreenId = null;
   }
 
-  function openScreenDrawer() {
-    const s = state.screen;
+  function openScreenDrawer(sessionId) {
+    const s = sessionId ? state.screens.get(sessionId) : getActiveScreens()[0];
     if (!s) return;
     closeScreenDrawer();
+    state.openScreenId = s.sessionId;
+    const hostEntry = s.hostId ? state.hosts.get(s.hostId) : null;
     const canControl = Boolean(room.isOwner && s.mode === 'rw' && s.active);
-    const hostManaged = Boolean(room.isOwner && state.host?.capabilities?.screen);
+    const hostManaged = Boolean(room.isOwner && hostEntry?.capabilities?.screen);
 
     const overlay = document.createElement('div');
     overlay.className = 'term-overlay';
@@ -817,7 +861,7 @@ async function initRoomView(roomId) {
       if (e.target === overlay) closeScreenDrawer();
     });
     document.getElementById('stop-host-screen-btn')?.addEventListener('click', async () => {
-      await sendScreenFrame({ kind: 'host_stop_screen', hostId: state.host?.hostId });
+      await sendScreenFrame({ kind: 'host_stop_screen', hostId: s.hostId });
       closeScreenDrawer();
     });
 
@@ -875,15 +919,17 @@ async function initRoomView(roomId) {
   }
 
   function handleScreenFrame(dec) {
-    const { payload } = dec;
+    const { payload, senderFingerprint } = dec;
     if (payload.kind === 'host_state') {
-      state.host = {
-        hostId: payload.hostId,
-        hostName: payload.hostName,
+      const hid = payload.hostId || senderFingerprint;
+      state.hosts.set(hid, {
+        hostId: hid,
+        hostName: payload.hostName || payload.senderName || hid.slice(0, 8),
         capabilities: payload.capabilities || {},
         termActive: Boolean(payload.termActive),
         screenActive: Boolean(payload.screenActive),
-      };
+        lastSeen: Date.now(),
+      });
       updateTerminalButton();
       return;
     }
@@ -892,57 +938,69 @@ async function initRoomView(roomId) {
     if (!sid) return;
 
     if (payload.kind === 'screen_start' || payload.kind === 'screen_state') {
-      const existing = state.screen && state.screen.sessionId === sid ? state.screen : null;
-      state.screen = existing || {
-        sessionId: sid,
-        mode: payload.mode || 'ro',
-        title: payload.title || `${payload.senderName || 'Host'} screen`,
-        active: true,
-        open: false,
-        lastFrameUrl: '',
-      };
-      state.screen.mode = payload.mode || state.screen.mode;
-      state.screen.title = payload.title || state.screen.title;
-      state.screen.active = true;
+      let s = state.screens.get(sid);
+      if (!s) {
+        s = {
+          sessionId: sid,
+          hostId: senderFingerprint,
+          mode: payload.mode || 'ro',
+          title: payload.title || `${payload.senderName || 'Host'} screen`,
+          active: true,
+          open: false,
+          lastFrameUrl: '',
+          error: '',
+        };
+        state.screens.set(sid, s);
+      }
+      s.mode = payload.mode || s.mode;
+      s.title = payload.title || s.title;
+      s.active = true;
       updateTerminalButton();
-      if (state.pendingOpenScreen && !state.screen.open) {
-        state.pendingOpenScreen = false;
-        openScreenDrawer();
+      if (state.pendingOpenScreenHost && (state.pendingOpenScreenHost === '*' || state.pendingOpenScreenHost === senderFingerprint)) {
+        state.pendingOpenScreenHost = null;
+        openScreenDrawer(sid);
       }
       return;
     }
 
-    if (payload.kind === 'screen_error' && state.screen && state.screen.sessionId === sid) {
-      state.screen.error = payload.error || 'Screen capture failed';
-      if (state.screen.open) {
-        const ph = document.getElementById('screen-placeholder');
-        if (ph) {
-          ph.textContent = state.screen.error;
-          ph.style.color = '#fca5a5';
-          ph.classList.remove('hidden');
+    if (payload.kind === 'screen_error') {
+      const s = state.screens.get(sid);
+      if (s) {
+        s.error = payload.error || 'Screen capture failed';
+        if (s.open) {
+          const ph = document.getElementById('screen-placeholder');
+          if (ph) {
+            ph.textContent = s.error;
+            ph.style.color = '#fca5a5';
+            ph.classList.remove('hidden');
+          }
+        } else {
+          showToast(s.error);
         }
-      } else {
-        showToast(state.screen.error);
       }
       return;
     }
 
     if (payload.kind === 'screen_frame' && typeof payload.data === 'string') {
-      if (!state.screen || state.screen.sessionId !== sid) {
-        state.screen = {
+      let s = state.screens.get(sid);
+      if (!s) {
+        s = {
           sessionId: sid,
+          hostId: senderFingerprint,
           mode: 'ro',
           title: `${payload.senderName || 'Host'} screen`,
           active: true,
           open: false,
           lastFrameUrl: '',
+          error: '',
         };
+        state.screens.set(sid, s);
         updateTerminalButton();
       }
       const url = `data:${payload.mime || 'image/jpeg'};base64,${payload.data}`;
-      state.screen.lastFrameUrl = url;
-      state.screen.error = '';
-      if (state.screen.open) {
+      s.lastFrameUrl = url;
+      s.error = '';
+      if (s.open) {
         const img = document.getElementById('screen-img');
         const ph = document.getElementById('screen-placeholder');
         if (img) {
@@ -954,13 +1012,88 @@ async function initRoomView(roomId) {
       return;
     }
 
-    if (payload.kind === 'screen_end' && state.screen && state.screen.sessionId === sid) {
-      state.screen.active = false;
-      updateTerminalButton();
-      if (state.screen.open) {
-        showToast('Screen sharing stopped');
+    if (payload.kind === 'screen_end') {
+      const s = state.screens.get(sid);
+      if (s) {
+        s.active = false;
+        updateTerminalButton();
+        if (s.open) showToast('Screen sharing stopped');
       }
     }
+  }
+
+  function showHostPickerModal(kind) {
+    const isTerm = kind === 'term';
+    const activeSessions = isTerm ? getActiveTerminals() : getActiveScreens();
+    const hosts = room.isOwner ? getLiveHosts(kind) : [];
+    const activeByHost = new Map(activeSessions.map((s) => [s.hostId, s]));
+
+    const rows = [];
+    for (const sess of activeSessions) {
+      rows.push(`
+        <div class="saved-room-item" style="gap:10px;">
+          <div style="flex:1;min-width:0;">
+            <strong>${escapeHtml(sess.title)}</strong>
+            <div style="font-size:12px;color:var(--green);">Live (${sess.mode === 'rw' ? 'RW' : 'RO'})</div>
+          </div>
+          <button class="btn btn-primary" style="padding:6px 12px;font-size:12px;" data-pick-open="${escapeHtml(sess.sessionId)}">Open</button>
+          ${
+            room.isOwner && state.hosts.has(sess.hostId)
+              ? `<button class="btn btn-danger" style="padding:6px 10px;font-size:12px;" data-pick-stop="${escapeHtml(sess.hostId)}">Stop</button>`
+              : ''
+          }
+        </div>
+      `);
+    }
+    for (const h of hosts) {
+      if (activeByHost.has(h.hostId)) continue;
+      rows.push(`
+        <div class="saved-room-item" style="gap:10px;">
+          <div style="flex:1;min-width:0;">
+            <strong>${escapeHtml(h.hostName)}</strong>
+            <div style="font-size:12px;color:var(--muted);">Ready (${h.capabilities?.rw ? 'RW' : 'RO'})</div>
+          </div>
+          <button class="btn btn-secondary" style="padding:6px 12px;font-size:12px;" data-pick-start="${escapeHtml(h.hostId)}">Start</button>
+        </div>
+      `);
+    }
+
+    openModal(
+      isTerm ? 'Select Terminal Host' : 'Select Screen Host',
+      `<div style="display:flex;flex-direction:column;gap:8px;">${rows.join('') || '<p style="color:var(--muted);font-size:13px;margin:0;">No hosts available.</p>'}</div>`
+    );
+
+    const modal = document.getElementById('active-modal');
+    modal?.querySelectorAll('[data-pick-open]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const sid = b.dataset.pickOpen;
+        closeModal();
+        if (isTerm) openTerminalDrawer(sid);
+        else openScreenDrawer(sid);
+      });
+    });
+    modal?.querySelectorAll('[data-pick-start]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        const hid = b.dataset.pickStart;
+        closeModal();
+        if (isTerm) {
+          state.pendingOpenTermHost = hid;
+          await sendScreenFrame({ kind: 'host_start_term', hostId: hid });
+          showToast('Starting remote terminal...');
+        } else {
+          state.pendingOpenScreenHost = hid;
+          await sendScreenFrame({ kind: 'host_start_screen', hostId: hid });
+          showToast('Starting remote screen share...');
+        }
+      });
+    });
+    modal?.querySelectorAll('[data-pick-stop]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        const hid = b.dataset.pickStop;
+        await sendScreenFrame({ kind: isTerm ? 'host_stop_term' : 'host_stop_screen', hostId: hid });
+        closeModal();
+      });
+    });
   }
 
   function agentPromptText() {
@@ -1125,6 +1258,56 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     if (stopBtn) {
       stopBtn.classList.toggle('hidden', state.agents.size === 0 || !room.isOwner);
     }
+    renderMentionBar();
+  }
+
+  function renderMentionBar() {
+    const bar = document.getElementById('mention-bar');
+    if (!bar) return;
+    const entries = Array.from(state.agents.entries());
+    if (entries.length < 2) {
+      bar.classList.add('hidden');
+      bar.innerHTML = '';
+      return;
+    }
+    bar.classList.remove('hidden');
+    bar.innerHTML = entries
+      .map(
+        ([, a]) =>
+          `<button type="button" class="mention-chip" data-mention="${escapeHtml(a.name)}">@${escapeHtml(a.name)}</button>`
+      )
+      .join('');
+    bar.querySelectorAll('[data-mention]').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        const input = document.getElementById('chat-input');
+        if (!input) return;
+        const name = chip.dataset.mention;
+        const prefix = `@${name} `;
+        input.value = input.value.startsWith('@') ? input.value.replace(/^@\S+(?:\s+\([^)]+\))?\s*/, prefix) : `${prefix}${input.value}`;
+        input.focus();
+      });
+    });
+  }
+
+  function resolveMentionTarget(text) {
+    const trimmed = text.trim();
+    if (!trimmed.startsWith('@')) return null;
+    const lower = trimmed.slice(1).toLowerCase();
+    let best = null;
+    for (const [fp, a] of state.agents.entries()) {
+      const full = (a.name || '').toLowerCase();
+      const firstWord = full.split(/\s+/)[0];
+      if (full && (lower === full || lower.startsWith(`${full} `) || lower.startsWith(`${full}:`))) {
+        if (!best || full.length > best.matchLen) {
+          best = { fp, name: a.name, matchLen: full.length };
+        }
+      } else if (firstWord && (lower === firstWord || lower.startsWith(`${firstWord} `) || lower.startsWith(`${firstWord}:`))) {
+        if (!best || firstWord.length > best.matchLen) {
+          best = { fp, name: a.name, matchLen: firstWord.length };
+        }
+      }
+    }
+    return best;
   }
 
   function renderStream() {
@@ -1233,6 +1416,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
           <div class="msg-meta">
             <strong>${escapeHtml(payload.senderName || roleTag)}</strong>
             <span class="badge ${roleTag === 'Owner' ? 'badge-ok' : ''}">${roleTag}</span>
+            ${payload.toName ? `<span class="badge">→ ${escapeHtml(payload.toName)}</span>` : ''}
             <span>${formatTime(envelope.createdAt)}</span>
             ${
               canAllow
@@ -1526,6 +1710,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
 
       <section class="room-body" id="room-stream"></section>
 
+      <div class="mention-bar hidden" id="mention-bar"></div>
       <form class="composer" id="chat-form">
         <input id="chat-input" class="input" type="text" placeholder="Waiting for agent to join..." autocomplete="off" />
         <button class="btn btn-primary" type="submit">Send</button>
@@ -1573,21 +1758,33 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
   });
 
   document.getElementById('open-term-btn').addEventListener('click', async () => {
-    if (state.terminal?.active) {
-      openTerminalDrawer();
-    } else if (room.isOwner && state.host?.capabilities?.term) {
-      state.pendingOpenTerm = true;
-      await sendScreenFrame({ kind: 'host_start_term', hostId: state.host.hostId });
+    const active = getActiveTerminals();
+    const hosts = room.isOwner ? getLiveHosts('term') : [];
+    const totalChoices = new Set([...active.map((t) => t.hostId), ...hosts.map((h) => h.hostId)]).size;
+
+    if (totalChoices > 1 || active.length > 1) {
+      showHostPickerModal('term');
+    } else if (active.length === 1) {
+      openTerminalDrawer(active[0].sessionId);
+    } else if (hosts.length === 1) {
+      state.pendingOpenTermHost = hosts[0].hostId;
+      await sendScreenFrame({ kind: 'host_start_term', hostId: hosts[0].hostId });
       showToast('Starting remote terminal...');
     }
   });
 
   document.getElementById('open-screen-btn').addEventListener('click', async () => {
-    if (state.screen?.active) {
-      openScreenDrawer();
-    } else if (room.isOwner && state.host?.capabilities?.screen) {
-      state.pendingOpenScreen = true;
-      await sendScreenFrame({ kind: 'host_start_screen', hostId: state.host.hostId });
+    const active = getActiveScreens();
+    const hosts = room.isOwner ? getLiveHosts('screen') : [];
+    const totalChoices = new Set([...active.map((s) => s.hostId), ...hosts.map((h) => h.hostId)]).size;
+
+    if (totalChoices > 1 || active.length > 1) {
+      showHostPickerModal('screen');
+    } else if (active.length === 1) {
+      openScreenDrawer(active[0].sessionId);
+    } else if (hosts.length === 1) {
+      state.pendingOpenScreenHost = hosts[0].hostId;
+      await sendScreenFrame({ kind: 'host_start_screen', hostId: hosts[0].hostId });
       showToast('Starting remote screen share...');
     }
   });
@@ -1604,7 +1801,11 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     if (!text) return;
     input.value = '';
     try {
-      await sendPayload({ kind: 'say', text }, 'msg', true);
+      const target = resolveMentionTarget(text);
+      const payload = target
+        ? { kind: 'say', text, to: target.fp, toName: target.name }
+        : { kind: 'say', text };
+      await sendPayload(payload, 'msg', true);
     } catch (err) {
       showToast(err.message || 'Failed to send');
     }

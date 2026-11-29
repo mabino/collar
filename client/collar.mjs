@@ -1617,23 +1617,29 @@ async function opWait(durationMs) {
           }
 
           const trusted = isTrusted(state, dec.senderFingerprint);
-          const directedToMe = dec.payload.to === state.identity.fingerprint;
+          const targetedTo = typeof dec.payload.to === 'string' && dec.payload.to ? dec.payload.to : null;
+          const directedToMe = targetedTo === state.identity.fingerprint;
+          const directedToOther = Boolean(targetedTo && !directedToMe);
 
           if (dec.payload.kind === 'stop' && trusted) {
-            state.lastSeq = afterSeq;
-            saveState(state);
-            await sendPresence(state, 'working');
-            return {
-              exitCode: 4,
-              text: formatLine(state, {
-                ...dec,
-                payload: { ...dec.payload, text: dec.payload.text || 'STOP requested' },
-              }),
-            };
+            const stopTarget = dec.payload.targetFingerprint;
+            if (!stopTarget || stopTarget === state.identity.fingerprint) {
+              state.lastSeq = afterSeq;
+              saveState(state);
+              await sendPresence(state, 'working');
+              return {
+                exitCode: 4,
+                text: formatLine(state, {
+                  ...dec,
+                  payload: { ...dec.payload, text: dec.payload.text || 'STOP requested' },
+                }),
+              };
+            }
           }
 
           if (
             (dec.payload.kind === 'say' || dec.payload.kind === 'answer') &&
+            !directedToOther &&
             (trusted || directedToMe)
           ) {
             state.lastSeq = afterSeq;

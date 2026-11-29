@@ -544,6 +544,29 @@ details.mcp-details summary {
 }
 
 /* Composer */
+.mention-bar {
+  display: flex;
+  gap: 6px;
+  padding: 6px 16px 0;
+  background: var(--surface);
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.mention-chip {
+  flex: 0 0 auto;
+  font-size: 12px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--accent);
+}
+
+.mention-chip:hover {
+  border-color: var(--accent);
+}
+
 .composer {
   display: flex;
   gap: 8px;
