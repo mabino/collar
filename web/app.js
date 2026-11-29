@@ -223,7 +223,7 @@ async function renderLanding() {
   appEl.innerHTML = `
     <main class="landing">
       <div class="brand">
-        <img src="${BASE}/icon.svg" alt="Collar" />
+        <img src="${BASE}/icon-192.png" alt="Collar" />
         <h1>Collar</h1>
       </div>
       <p class="tagline">

@@ -805,9 +805,15 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
           theme_color: '#0f172a',
           icons: [
             {
-              src: `${basePath}/icon.svg`,
-              sizes: 'any',
-              type: 'image/svg+xml',
+              src: `${basePath}/icon-192.png`,
+              sizes: '192x192',
+              type: 'image/png',
+              purpose: 'any maskable',
+            },
+            {
+              src: `${basePath}/icon-512.png`,
+              sizes: '512x512',
+              type: 'image/png',
               purpose: 'any maskable',
             },
           ],

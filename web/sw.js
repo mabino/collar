@@ -133,7 +133,7 @@ self.addEventListener('push', (event) => {
   }
 
   const roomId = data.roomId || '';
-  const iconUrl = new URL('icon.svg', self.registration.scope).href;
+  const iconUrl = new URL('icon-192.png', self.registration.scope).href;
 
   event.waitUntil(
     (async () => {
