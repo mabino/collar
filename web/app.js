@@ -240,6 +240,16 @@ async function renderLanding() {
              </div>`
       }
 
+      <div class="card">
+        <form id="join-link-form">
+          <label class="field-label" for="join-link-input">Open or pair an existing room</label>
+          <div style="display:flex;gap:8px;">
+            <input id="join-link-input" class="input" type="url" placeholder="Paste room or pairing link..." required autocomplete="off" />
+            <button type="submit" class="btn btn-secondary" style="flex-shrink:0;">Open</button>
+          </div>
+        </form>
+      </div>
+
       ${
         allRooms.length > 0
           ? `<div class="card">
@@ -317,6 +327,21 @@ async function renderLanding() {
         showToast(err.message || 'Could not close room');
       }
     });
+  });
+
+  const joinForm = document.getElementById('join-link-form');
+  joinForm?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const raw = document.getElementById('join-link-input').value.trim();
+    if (!raw) return;
+    try {
+      const u = new URL(raw, window.location.origin);
+      const m = u.pathname.match(/\/r\/([A-Za-z0-9_-]{12,64})$/);
+      if (!m || !u.hash) throw new Error('Invalid room or pairing link');
+      window.location.href = `${BASE}/r/${m[1]}${u.hash}`;
+    } catch {
+      showToast('Paste a full Collar room or pairing link (including #...)');
+    }
   });
 
   const form = document.getElementById('create-room-form');
