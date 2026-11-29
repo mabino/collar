@@ -1,0 +1,254 @@
+import Database from 'better-sqlite3';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export interface RoomRecord {
+  id: string;
+  owner_pub_key: string;
+  owner_fingerprint: string;
+  created_at: number;
+  closed_at: number | null;
+}
+
+export interface MessageEnvelope {
+  seq: number;
+  id: string;
+  roomId: string;
+  type: 'msg' | 'status' | 'presence' | 'control';
+  ciphertext: string;
+  iv: string;
+  senderPubKey: string;
+  signature: string;
+  notify: boolean;
+  createdAt: number;
+}
+
+export interface PushSubscriptionRecord {
+  id: number;
+  room_id: string;
+  device_id: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  created_at: number;
+}
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+function resolveMigrationsDir(): string {
+  // Works both in tsx (server/migrations) and compiled dist/server -> ../../server/migrations
+  const local = path.join(__dirname, 'migrations');
+  if (fs.existsSync(local)) return local;
+  return path.resolve(__dirname, '../../server/migrations');
+}
+
+export class CollarDB {
+  public readonly db: Database.Database;
+
+  constructor(dbPath: string) {
+    if (dbPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    }
+    this.db = new Database(dbPath);
+    this.db.pragma('journal_mode = WAL');
+    this.db.pragma('foreign_keys = ON');
+    this.runMigrations();
+  }
+
+  private runMigrations(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        name TEXT PRIMARY KEY,
+        applied_at INTEGER NOT NULL
+      );
+    `);
+
+    const migrationsDir = resolveMigrationsDir();
+    const files = fs
+      .readdirSync(migrationsDir)
+      .filter((f) => f.endsWith('.sql'))
+      .sort();
+
+    const applied = new Set(
+      (this.db.prepare('SELECT name FROM schema_migrations').all() as { name: string }[]).map(
+        (r) => r.name
+      )
+    );
+
+    const insertMigration = this.db.prepare(
+      'INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)'
+    );
+
+    for (const file of files) {
+      if (applied.has(file)) continue;
+      const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
+      const tx = this.db.transaction(() => {
+        this.db.exec(sql);
+        insertMigration.run(file, Date.now());
+      });
+      tx();
+    }
+  }
+
+  createRoom(id: string, ownerPubKey: string, ownerFingerprint: string): RoomRecord {
+    const now = Date.now();
+    this.db
+      .prepare(
+        'INSERT INTO rooms (id, owner_pub_key, owner_fingerprint, created_at) VALUES (?, ?, ?, ?)'
+      )
+      .run(id, ownerPubKey, ownerFingerprint, now);
+    return {
+      id,
+      owner_pub_key: ownerPubKey,
+      owner_fingerprint: ownerFingerprint,
+      created_at: now,
+      closed_at: null,
+    };
+  }
+
+  getRoom(id: string): RoomRecord | undefined {
+    return this.db.prepare('SELECT * FROM rooms WHERE id = ?').get(id) as RoomRecord | undefined;
+  }
+
+  closeRoom(id: string): boolean {
+    const now = Date.now();
+    const tx = this.db.transaction(() => {
+      this.db.prepare('DELETE FROM messages WHERE room_id = ?').run(id);
+      this.db.prepare('DELETE FROM push_subscriptions WHERE room_id = ?').run(id);
+      const res = this.db
+        .prepare('UPDATE rooms SET closed_at = ? WHERE id = ? AND closed_at IS NULL')
+        .run(now, id);
+      return res.changes > 0;
+    });
+    return tx();
+  }
+
+  insertMessage(input: {
+    id: string;
+    roomId: string;
+    type: 'msg' | 'status' | 'presence' | 'control';
+    ciphertext: string;
+    iv: string;
+    senderPubKey: string;
+    signature: string;
+    notify: boolean;
+  }): MessageEnvelope {
+    const now = Date.now();
+    const info = this.db
+      .prepare(
+        `INSERT INTO messages (id, room_id, type, ciphertext, iv, sender_pub_key, signature, notify, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.id,
+        input.roomId,
+        input.type,
+        input.ciphertext,
+        input.iv,
+        input.senderPubKey,
+        input.signature,
+        input.notify ? 1 : 0,
+        now
+      );
+
+    return {
+      seq: Number(info.lastInsertRowid),
+      id: input.id,
+      roomId: input.roomId,
+      type: input.type,
+      ciphertext: input.ciphertext,
+      iv: input.iv,
+      senderPubKey: input.senderPubKey,
+      signature: input.signature,
+      notify: input.notify,
+      createdAt: now,
+    };
+  }
+
+  getMessages(roomId: string, afterSeq = 0, limit = 200): MessageEnvelope[] {
+    const rows = this.db
+      .prepare(
+        `SELECT seq, id, room_id, type, ciphertext, iv, sender_pub_key, signature, notify, created_at
+         FROM messages
+         WHERE room_id = ? AND seq > ?
+         ORDER BY seq ASC
+         LIMIT ?`
+      )
+      .all(roomId, afterSeq, Math.min(Math.max(limit, 1), 500)) as Array<{
+      seq: number;
+      id: string;
+      room_id: string;
+      type: 'msg' | 'status' | 'presence' | 'control';
+      ciphertext: string;
+      iv: string;
+      sender_pub_key: string;
+      signature: string;
+      notify: number;
+      created_at: number;
+    }>;
+
+    return rows.map((r) => ({
+      seq: r.seq,
+      id: r.id,
+      roomId: r.room_id,
+      type: r.type,
+      ciphertext: r.ciphertext,
+      iv: r.iv,
+      senderPubKey: r.sender_pub_key,
+      signature: r.signature,
+      notify: r.notify === 1,
+      createdAt: r.created_at,
+    }));
+  }
+
+  savePushSubscription(input: {
+    roomId: string;
+    deviceId: string;
+    endpoint: string;
+    p256dh: string;
+    auth: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO push_subscriptions (room_id, device_id, endpoint, p256dh, auth, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(room_id, endpoint) DO UPDATE SET
+           device_id = excluded.device_id,
+           p256dh = excluded.p256dh,
+           auth = excluded.auth`
+      )
+      .run(input.roomId, input.deviceId, input.endpoint, input.p256dh, input.auth, Date.now());
+  }
+
+  deletePushSubscription(roomId: string, endpoint: string): void {
+    this.db
+      .prepare('DELETE FROM push_subscriptions WHERE room_id = ? AND endpoint = ?')
+      .run(roomId, endpoint);
+  }
+
+  getPushSubscriptions(roomId: string): PushSubscriptionRecord[] {
+    return this.db
+      .prepare('SELECT * FROM push_subscriptions WHERE room_id = ?')
+      .all(roomId) as PushSubscriptionRecord[];
+  }
+
+  getConfig(key: string): string | undefined {
+    const row = this.db.prepare('SELECT value FROM app_config WHERE key = ?').get(key) as
+      | { value: string }
+      | undefined;
+    return row?.value;
+  }
+
+  setConfig(key: string, value: string): void {
+    this.db
+      .prepare(
+        'INSERT INTO app_config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+      )
+      .run(key, value);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}

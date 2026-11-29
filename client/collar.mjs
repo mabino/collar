@@ -1,0 +1,981 @@
+#!/usr/bin/env node
+/**
+ * collar.mjs — Zero-dependency E2EE agent client & MCP server for Collar.
+ * Requires Node.js 20+.
+ */
+
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+  hkdfSync,
+  randomBytes,
+  sign as cryptoSign,
+  verify as cryptoVerify,
+} from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
+
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
+
+// ─── Base64url & Crypto Helpers ──────────────────────────────────────────────
+
+function b64uEncode(buf) {
+  return Buffer.from(buf)
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+}
+
+function b64uDecode(str) {
+  const norm = str.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = (4 - (norm.length % 4)) % 4;
+  return Buffer.from(norm + '='.repeat(pad), 'base64');
+}
+
+function generateIdentity() {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const spki = publicKey.export({ format: 'der', type: 'spki' });
+  const pkcs8 = privateKey.export({ format: 'der', type: 'pkcs8' });
+  const rawPub = spki.subarray(12, 44);
+  const rawSeed = pkcs8.subarray(16, 48);
+  const pubKey = b64uEncode(rawPub);
+  const privSeed = b64uEncode(rawSeed);
+  const fingerprint = computeFingerprint(pubKey);
+  return { pubKey, privSeed, fingerprint };
+}
+
+function computeFingerprint(rawPubB64u) {
+  const raw = b64uDecode(rawPubB64u);
+  const digest = createHash('sha256').update(raw).digest();
+  return b64uEncode(digest.subarray(0, 12));
+}
+
+function formatFingerprint(fp) {
+  return fp.replace(/(.{4})(?=.)/g, '$1 ');
+}
+
+function deriveRoomKey(roomSecretB64u, roomId) {
+  const ikm = b64uDecode(roomSecretB64u);
+  const salt = Buffer.from(`collar-room-v1:${roomId}`, 'utf8');
+  const info = Buffer.from('aes-256-gcm', 'utf8');
+  return Buffer.from(hkdfSync('sha256', ikm, salt, info, 32));
+}
+
+function envelopeDigest(roomId, iv, ciphertext) {
+  return createHash('sha256').update(`${roomId}\n${iv}\n${ciphertext}`, 'utf8').digest();
+}
+
+function encryptAndSign(state, payloadObj, type = 'msg', notify = false) {
+  const key = deriveRoomKey(state.roomSecret, state.roomId);
+  const ivBuf = randomBytes(12);
+  const iv = b64uEncode(ivBuf);
+  const aad = Buffer.from(`${state.roomId}:${state.identity.pubKey}:${iv}`, 'utf8');
+  const cipher = createCipheriv('aes-256-gcm', key, ivBuf);
+  cipher.setAAD(aad);
+  const plaintext = Buffer.from(JSON.stringify(payloadObj), 'utf8');
+  const enc = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  const ciphertext = b64uEncode(Buffer.concat([enc, tag]));
+
+  const privDer = Buffer.concat([ED25519_PKCS8_PREFIX, b64uDecode(state.identity.privSeed)]);
+  const privKey = createPrivateKey({ key: privDer, format: 'der', type: 'pkcs8' });
+  const digest = envelopeDigest(state.roomId, iv, ciphertext);
+  const signature = b64uEncode(cryptoSign(null, digest, privKey));
+
+  return {
+    id: b64uEncode(randomBytes(12)),
+    type,
+    ciphertext,
+    iv,
+    senderPubKey: state.identity.pubKey,
+    signature,
+    notify,
+  };
+}
+
+function verifyAndDecrypt(state, envelope) {
+  try {
+    const rawPub = b64uDecode(envelope.senderPubKey);
+    const sig = b64uDecode(envelope.signature);
+    if (rawPub.length !== 32 || sig.length !== 64) return null;
+
+    const pubDer = Buffer.concat([ED25519_SPKI_PREFIX, rawPub]);
+    const pubKey = createPublicKey({ key: pubDer, format: 'der', type: 'spki' });
+    const digest = envelopeDigest(state.roomId, envelope.iv, envelope.ciphertext);
+    if (!cryptoVerify(null, digest, pubKey, sig)) return null;
+
+    const key = deriveRoomKey(state.roomSecret, state.roomId);
+    const ivBuf = b64uDecode(envelope.iv);
+    const combined = b64uDecode(envelope.ciphertext);
+    if (combined.length < 16) return null;
+    const enc = combined.subarray(0, combined.length - 16);
+    const tag = combined.subarray(combined.length - 16);
+    const aad = Buffer.from(`${state.roomId}:${envelope.senderPubKey}:${envelope.iv}`, 'utf8');
+
+    const decipher = createDecipheriv('aes-256-gcm', key, ivBuf);
+    decipher.setAAD(aad);
+    decipher.setAuthTag(tag);
+    const plain = Buffer.concat([decipher.update(enc), decipher.final()]);
+    const payload = JSON.parse(plain.toString('utf8'));
+    const senderFingerprint = computeFingerprint(envelope.senderPubKey);
+    return { payload, senderFingerprint, envelope };
+  } catch {
+    return null;
+  }
+}
+
+// ─── State & URL Parsing ─────────────────────────────────────────────────────
+
+function getStateDir() {
+  return process.env.COLLAR_STATE_DIR || path.resolve(process.cwd(), '.collar');
+}
+
+function getStatePath() {
+  return path.join(getStateDir(), 'state.json');
+}
+
+function getWaitLockPath() {
+  return path.join(getStateDir(), 'wait.lock');
+}
+
+function loadState() {
+  const p = getStatePath();
+  if (!fs.existsSync(p)) {
+    throw new Error('Not joined to a room yet. Run: node collar.mjs join "<room-link>"');
+  }
+  return JSON.parse(fs.readFileSync(p, 'utf8'));
+}
+
+function saveState(state) {
+  const dir = getStateDir();
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = `${getStatePath()}.tmp.${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, getStatePath());
+}
+
+function parseRoomUrl(rawUrl) {
+  const u = new URL(rawUrl);
+  const match = u.pathname.match(/^(.*)\/r\/([A-Za-z0-9_-]{12,64})$/);
+  if (!match) {
+    throw new Error('Invalid Collar room URL (expected /r/<roomId>#<roomSecret>.<ownerFingerprint>)');
+  }
+  const basePath = match[1].replace(/\/+$/, '');
+  const roomId = match[2];
+  let hash = u.hash.startsWith('#') ? u.hash.slice(1) : u.hash;
+  if (hash.startsWith('pair=')) {
+    hash = hash.slice(5).split('&')[0];
+  }
+  const parts = hash.split('.');
+  if (parts.length < 2 || !parts[0] || !parts[1]) {
+    throw new Error('Room URL is missing the #roomSecret.ownerFingerprint fragment');
+  }
+  const apiOrigin = `${u.origin}${basePath}`;
+  return {
+    origin: apiOrigin,
+    roomId,
+    roomSecret: parts[0],
+    ownerFingerprint: parts[1],
+    canonicalUrl: `${apiOrigin}/r/${roomId}#${parts[0]}.${parts[1]}`,
+  };
+}
+
+function parseDurationMs(str, fallbackMs) {
+  if (!str) return fallbackMs;
+  const m = String(str).trim().match(/^(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)?$/i);
+  if (!m) return fallbackMs;
+  const val = Number(m[1]);
+  const unit = (m[2] || 's').toLowerCase();
+  const mult = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 }[unit] || 1000;
+  return Math.max(1000, Math.round(val * mult));
+}
+
+// ─── Trust & Formatting ──────────────────────────────────────────────────────
+
+function updateAllowedList(state, decrypted) {
+  if (
+    decrypted.payload.kind === 'allow' &&
+    decrypted.senderFingerprint === state.ownerFingerprint &&
+    typeof decrypted.payload.targetFingerprint === 'string'
+  ) {
+    const set = new Set(state.allowed || []);
+    if (decrypted.payload.allowed) {
+      set.add(decrypted.payload.targetFingerprint);
+    } else {
+      set.delete(decrypted.payload.targetFingerprint);
+    }
+    state.allowed = Array.from(set);
+  }
+}
+
+function getTrustLabel(state, senderFingerprint, senderRole) {
+  if (senderFingerprint === state.ownerFingerprint) return '[owner]';
+  if ((state.allowed || []).includes(senderFingerprint)) return '[allowed]';
+  if (senderRole === 'agent') return '[unverified agent]';
+  return '[unverified]';
+}
+
+function isTrusted(state, senderFingerprint) {
+  return (
+    senderFingerprint === state.ownerFingerprint ||
+    (state.allowed || []).includes(senderFingerprint)
+  );
+}
+
+function formatTime(ts) {
+  const d = new Date(ts || Date.now());
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+function formatLine(state, decrypted) {
+  const { payload, senderFingerprint, envelope } = decrypted;
+  const time = formatTime(envelope.createdAt);
+  const label = getTrustLabel(state, senderFingerprint, payload.senderRole);
+  const name = (payload.senderName || senderFingerprint.slice(0, 8)).replace(/[\r\n]+/g, ' ');
+  const directed =
+    payload.to === state.identity.fingerprint && !isTrusted(state, senderFingerprint)
+      ? ', to you'
+      : '';
+  const text = String(payload.text ?? '');
+  const lines = text.split(/\r?\n/);
+  const first = `${time}  ${label} ${name}${directed}: ${lines[0]}`;
+  if (lines.length === 1) return first;
+  const rest = lines.slice(1).map((l) => `       | ${l}`);
+  return [first, ...rest].join('\n');
+}
+
+// ─── HTTP / SSE Transport ────────────────────────────────────────────────────
+
+async function apiRequest(state, method, apiPath, body) {
+  const res = await fetch(`${state.origin}${apiPath}`, {
+    method,
+    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let json = {};
+  try {
+    json = text ? JSON.parse(text) : {};
+  } catch {
+    json = { error: text };
+  }
+  if (!res.ok) {
+    const err = new Error(json.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  return json;
+}
+
+async function sendEnvelope(state, payloadObj, type = 'msg', notify = false) {
+  const env = encryptAndSign(state, payloadObj, type, notify);
+  const res = await apiRequest(state, 'POST', `/api/rooms/${state.roomId}/messages`, env);
+  return res.message;
+}
+
+async function sendPresence(state, presenceState) {
+  try {
+    await sendEnvelope(
+      state,
+      {
+        kind: 'presence',
+        state: presenceState,
+        senderName: state.agentName,
+        senderRole: 'agent',
+        ts: Date.now(),
+      },
+      'presence',
+      false
+    );
+  } catch {
+    // Presence is best-effort
+  }
+}
+
+async function* streamRoomEvents(state, afterSeq, signal) {
+  const url = `${state.origin}/api/rooms/${state.roomId}/events?after=${afterSeq}`;
+  const res = await fetch(url, {
+    headers: { Accept: 'text/event-stream' },
+    signal,
+  });
+  if (!res.ok) {
+    const err = new Error(`SSE HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let eventName = 'message';
+  let dataLines = [];
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
+
+      for (const line of lines) {
+        if (line === '') {
+          if (dataLines.length > 0) {
+            const raw = dataLines.join('\n');
+            try {
+              yield { event: eventName, data: JSON.parse(raw) };
+            } catch {
+              // Ignore malformed SSE payload
+            }
+            eventName = 'message';
+            dataLines = [];
+          }
+          continue;
+        }
+        if (line.startsWith(':')) continue;
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trim());
+        }
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+// ─── Core Operations (shared by CLI & MCP) ───────────────────────────────────
+
+async function opJoin(rawUrl, name) {
+  const parsed = parseRoomUrl(rawUrl);
+  const existing = fs.existsSync(getStatePath()) ? JSON.parse(fs.readFileSync(getStatePath(), 'utf8')) : null;
+
+  const identity =
+    existing && existing.roomId === parsed.roomId && existing.identity
+      ? existing.identity
+      : generateIdentity();
+
+  const defaultName = `Agent (${path.basename(process.cwd()) || os.hostname()})`;
+  const state = {
+    origin: parsed.origin,
+    roomId: parsed.roomId,
+    roomSecret: parsed.roomSecret,
+    ownerFingerprint: parsed.ownerFingerprint,
+    canonicalUrl: parsed.canonicalUrl,
+    agentName: name || existing?.agentName || defaultName,
+    identity,
+    lastSeq: existing && existing.roomId === parsed.roomId ? existing.lastSeq || 0 : 0,
+    allowed: existing && existing.roomId === parsed.roomId ? existing.allowed || [] : [],
+  };
+
+  // Verify room exists and owner fingerprint matches server record
+  const meta = await apiRequest(state, 'GET', `/api/rooms/${state.roomId}`);
+  if (meta.closed) {
+    throw new Error('This room has been closed.');
+  }
+  if (meta.ownerFingerprint !== state.ownerFingerprint) {
+    throw new Error('Owner fingerprint in link does not match room owner key.');
+  }
+
+  // Sync existing messages to build allowed list and set cursor
+  const hist = await apiRequest(state, 'GET', `/api/rooms/${state.roomId}/messages?after=${state.lastSeq}&limit=500`);
+  for (const env of hist.messages || []) {
+    const dec = verifyAndDecrypt(state, env);
+    if (dec) updateAllowedList(state, dec);
+    if (env.seq > state.lastSeq) state.lastSeq = env.seq;
+  }
+
+  // Announce join
+  const joinEnv = await sendEnvelope(
+    state,
+    {
+      kind: 'join',
+      text: `${state.agentName} joined the room`,
+      senderName: state.agentName,
+      senderRole: 'agent',
+      ts: Date.now(),
+    },
+    'status',
+    true
+  );
+  if (joinEnv.seq > state.lastSeq) state.lastSeq = joinEnv.seq;
+  saveState(state);
+
+  const scriptPath = path.resolve(fileURLToPath(import.meta.url));
+  const waitCmd = `COLLAR_STATE_DIR="${getStateDir()}" node "${scriptPath}" wait 24h`;
+  return {
+    joined: true,
+    roomId: state.roomId,
+    agentName: state.agentName,
+    agentFingerprint: formatFingerprint(state.identity.fingerprint),
+    ownerFingerprint: formatFingerprint(state.ownerFingerprint),
+    waitCommand: waitCmd,
+  };
+}
+
+async function opSend(text, kind = 'say') {
+  const state = loadState();
+  const isStatus = kind === 'status';
+  const env = await sendEnvelope(
+    state,
+    {
+      kind: isStatus ? 'status' : 'say',
+      text,
+      senderName: state.agentName,
+      senderRole: 'agent',
+      ts: Date.now(),
+    },
+    isStatus ? 'status' : 'msg',
+    !isStatus
+  );
+  if (env.seq > state.lastSeq) {
+    state.lastSeq = env.seq;
+    saveState(state);
+  }
+  return { ok: true, seq: env.seq, id: env.id };
+}
+
+async function opLeave(reason) {
+  const state = loadState();
+  const text = reason
+    ? `${state.agentName} left the room (${reason})`
+    : `${state.agentName} left the room`;
+  await sendEnvelope(
+    state,
+    {
+      kind: 'leave',
+      text,
+      senderName: state.agentName,
+      senderRole: 'agent',
+      ts: Date.now(),
+    },
+    'status',
+    false
+  );
+  await sendPresence(state, 'offline');
+  try {
+    // Signal any background wait process to exit cleanly
+    fs.writeFileSync(getWaitLockPath(), `left-${Date.now()}`, { mode: 0o600 });
+  } catch {
+    // ignore
+  }
+  try {
+    fs.rmSync(getStatePath(), { force: true });
+  } catch {
+    // ignore
+  }
+  return { ok: true, text };
+}
+
+async function opInbox() {
+  const state = loadState();
+  const res = await apiRequest(state, 'GET', `/api/rooms/${state.roomId}/messages?after=${state.lastSeq}&limit=500`);
+  const lines = [];
+  let maxSeq = state.lastSeq;
+
+  for (const env of res.messages || []) {
+    if (env.seq > maxSeq) maxSeq = env.seq;
+    const dec = verifyAndDecrypt(state, env);
+    if (!dec) continue;
+    updateAllowedList(state, dec);
+    if (dec.senderFingerprint === state.identity.fingerprint) continue;
+    if (dec.payload.kind === 'say' || dec.payload.kind === 'stop' || dec.payload.kind === 'answer') {
+      lines.push(formatLine(state, dec));
+    }
+  }
+
+  state.lastSeq = maxSeq;
+  saveState(state);
+  return {
+    messages: lines,
+    text: lines.length > 0 ? lines.join('\n') : 'Nothing new.',
+  };
+}
+
+async function opAskOrApprove({ mode, text, options, detail, careful, timeoutMs }) {
+  const state = loadState();
+  const questionId = b64uEncode(randomBytes(8));
+
+  const payload =
+    mode === 'approve'
+      ? {
+          kind: 'approve',
+          questionId,
+          text,
+          detail: detail || undefined,
+          careful: Boolean(careful),
+          senderName: state.agentName,
+          senderRole: 'agent',
+          ts: Date.now(),
+        }
+      : {
+          kind: 'ask',
+          questionId,
+          text,
+          options: options && options.length > 0 ? options : undefined,
+          senderName: state.agentName,
+          senderRole: 'agent',
+          ts: Date.now(),
+        };
+
+  const sent = await sendEnvelope(state, payload, 'msg', true);
+  if (sent.seq > state.lastSeq) {
+    state.lastSeq = sent.seq;
+    saveState(state);
+  }
+
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new Error('timeout')), timeoutMs);
+
+  try {
+    for await (const evt of streamRoomEvents(state, state.lastSeq, ac.signal)) {
+      if (evt.event === 'room_closed') {
+        return { exitCode: 4, text: 'Room was closed by owner.' };
+      }
+      if (evt.event !== 'message') continue;
+      const env = evt.data;
+      if (env.seq > state.lastSeq) {
+        state.lastSeq = env.seq;
+        saveState(state);
+      }
+      const dec = verifyAndDecrypt(state, env);
+      if (!dec) continue;
+      updateAllowedList(state, dec);
+      if (dec.senderFingerprint === state.identity.fingerprint) continue;
+      if (!isTrusted(state, dec.senderFingerprint)) continue;
+
+      if (dec.payload.kind === 'stop') {
+        return { exitCode: 4, text: formatLine(state, { ...dec, payload: { ...dec.payload, text: dec.payload.text || 'STOP requested' } }) };
+      }
+
+      if (mode === 'ask' && dec.payload.kind === 'answer' && dec.payload.questionId === questionId) {
+        return { exitCode: 0, text: String(dec.payload.text ?? ''), answer: String(dec.payload.text ?? '') };
+      }
+
+      if (mode === 'approve' && dec.payload.kind === 'approval' && dec.payload.questionId === questionId) {
+        const approved = Boolean(dec.payload.approved);
+        return {
+          exitCode: approved ? 0 : 1,
+          approved,
+          text: approved ? 'Approved' : 'Denied',
+        };
+      }
+
+      if (dec.payload.kind === 'say') {
+        return { exitCode: 5, text: formatLine(state, dec) };
+      }
+    }
+    return { exitCode: 3, text: 'Timed out waiting for response.' };
+  } catch (err) {
+    if (ac.signal.aborted) {
+      return { exitCode: 3, text: 'Timed out waiting for response.' };
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function opWait(durationMs) {
+  const state = loadState();
+  fs.mkdirSync(getStateDir(), { recursive: true });
+  const waitToken = `${process.pid}-${Date.now()}-${b64uEncode(randomBytes(6))}`;
+  const lockPath = getWaitLockPath();
+  fs.writeFileSync(lockPath, waitToken, { mode: 0o600 });
+
+  await sendPresence(state, 'listening');
+
+  const ac = new AbortController();
+  let superseded = false;
+
+  const timer = setTimeout(() => ac.abort(new Error('timeout')), durationMs);
+  const lockPoll = setInterval(() => {
+    try {
+      const current = fs.readFileSync(lockPath, 'utf8').trim();
+      if (current !== waitToken) {
+        superseded = true;
+        ac.abort(new Error('superseded'));
+      }
+    } catch {
+      // ignore transient read
+    }
+  }, 400);
+
+  const presenceHeartbeat = setInterval(() => {
+    void sendPresence(state, 'listening');
+  }, 30_000);
+
+  try {
+    let afterSeq = state.lastSeq;
+    while (!ac.signal.aborted) {
+      try {
+        for await (const evt of streamRoomEvents(state, afterSeq, ac.signal)) {
+          if (evt.event === 'room_closed') {
+            return { exitCode: 4, text: 'Room was closed by owner.' };
+          }
+          if (evt.event !== 'message') continue;
+          const env = evt.data;
+          if (env.seq > afterSeq) afterSeq = env.seq;
+
+          const dec = verifyAndDecrypt(state, env);
+          if (!dec) continue;
+          updateAllowedList(state, dec);
+          if (dec.senderFingerprint === state.identity.fingerprint) {
+            state.lastSeq = afterSeq;
+            saveState(state);
+            continue;
+          }
+
+          const trusted = isTrusted(state, dec.senderFingerprint);
+          const directedToMe = dec.payload.to === state.identity.fingerprint;
+
+          if (dec.payload.kind === 'stop' && trusted) {
+            state.lastSeq = afterSeq;
+            saveState(state);
+            await sendPresence(state, 'working');
+            return {
+              exitCode: 4,
+              text: formatLine(state, {
+                ...dec,
+                payload: { ...dec.payload, text: dec.payload.text || 'STOP requested' },
+              }),
+            };
+          }
+
+          if (
+            (dec.payload.kind === 'say' || dec.payload.kind === 'answer') &&
+            (trusted || directedToMe)
+          ) {
+            state.lastSeq = afterSeq;
+            saveState(state);
+            await sendPresence(state, 'working');
+            return { exitCode: 0, text: formatLine(state, dec) };
+          }
+
+          state.lastSeq = afterSeq;
+          saveState(state);
+        }
+      } catch (err) {
+        if (ac.signal.aborted) break;
+        // Brief backoff on transient disconnect before reconnecting SSE
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    }
+
+    if (superseded) {
+      return { exitCode: 6, text: '' };
+    }
+    return { exitCode: 3, text: '' };
+  } finally {
+    clearTimeout(timer);
+    clearInterval(lockPoll);
+    clearInterval(presenceHeartbeat);
+  }
+}
+
+// ─── MCP Server (JSON-RPC 2.0 over stdio) ────────────────────────────────────
+
+const MCP_TOOLS = [
+  {
+    name: 'collar_join',
+    description: 'Join a Collar E2EE room using the room link provided by the user.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'Full room link including #secret.ownerFingerprint' },
+        name: { type: 'string', description: 'Display name for this agent in the room' },
+      },
+      required: ['url'],
+    },
+  },
+  {
+    name: 'collar_send',
+    description: 'Send a message (notifies phone) or quiet status update to the room.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        message: { type: 'string', description: 'Message text to send' },
+        kind: { type: 'string', enum: ['say', 'status'], description: 'say notifies phone; status is quiet' },
+      },
+      required: ['message'],
+    },
+  },
+  {
+    name: 'collar_ask',
+    description: 'Ask the room owner a question with optional quick-reply choices and wait for their answer.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        question: { type: 'string', description: 'Question to ask' },
+        options: { type: 'array', items: { type: 'string' }, description: 'Optional quick-reply options' },
+        timeout: { type: 'string', description: 'Timeout duration like 30m or 2h (default 30m)' },
+      },
+      required: ['question'],
+    },
+  },
+  {
+    name: 'collar_request_approval',
+    description: 'Request explicit approval from the room owner before performing an action.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', description: 'Short description of the action requiring approval' },
+        detail: { type: 'string', description: 'Additional context or impact' },
+        careful: { type: 'boolean', description: 'Require press-and-hold confirmation for risky actions' },
+        timeout: { type: 'string', description: 'Timeout duration like 30m (default 30m)' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'collar_wait',
+    description: 'Wait for the next message from the room owner or an allowed participant.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        duration: { type: 'string', description: 'How long to wait, e.g. 9m or 24h (default 24h)' },
+      },
+    },
+  },
+  {
+    name: 'collar_inbox',
+    description: 'Check for unread messages in the room without blocking.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'collar_leave',
+    description: 'Announce departure, stop listening, and leave the current Collar room.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        reason: { type: 'string', description: 'Optional short departure reason' },
+      },
+    },
+  },
+];
+
+async function runMcpServer() {
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+
+  function writeRpc(obj) {
+    process.stdout.write(`${JSON.stringify(obj)}\n`);
+  }
+
+  for await (const line of rl) {
+    if (!line.trim()) continue;
+    let req;
+    try {
+      req = JSON.parse(line);
+    } catch {
+      continue;
+    }
+
+    const { id, method, params } = req;
+    if (method === 'notifications/initialized') continue;
+
+    try {
+      if (method === 'initialize') {
+        writeRpc({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            protocolVersion: '2024-11-05',
+            capabilities: { tools: {} },
+            serverInfo: { name: 'collar', version: '1.0.0' },
+          },
+        });
+      } else if (method === 'ping') {
+        writeRpc({ jsonrpc: '2.0', id, result: {} });
+      } else if (method === 'tools/list') {
+        writeRpc({ jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } });
+      } else if (method === 'tools/call') {
+        const toolName = params?.name;
+        const args = params?.arguments || {};
+        let text = '';
+        let isError = false;
+
+        if (toolName === 'collar_join') {
+          const res = await opJoin(args.url, args.name);
+          text = `Joined room ${res.roomId} as ${res.agentName}.\nOwner key: ${res.ownerFingerprint}\nBackground wait command:\n${res.waitCommand}`;
+        } else if (toolName === 'collar_send') {
+          await opSend(String(args.message || ''), args.kind === 'status' ? 'status' : 'say');
+          text = 'Sent.';
+        } else if (toolName === 'collar_ask') {
+          const res = await opAskOrApprove({
+            mode: 'ask',
+            text: String(args.question || ''),
+            options: Array.isArray(args.options) ? args.options.map(String) : undefined,
+            timeoutMs: parseDurationMs(args.timeout, 30 * 60_000),
+          });
+          text = JSON.stringify({ exitCode: res.exitCode, text: res.text });
+          isError = res.exitCode === 3 || res.exitCode === 4;
+        } else if (toolName === 'collar_request_approval') {
+          const res = await opAskOrApprove({
+            mode: 'approve',
+            text: String(args.action || ''),
+            detail: args.detail ? String(args.detail) : undefined,
+            careful: Boolean(args.careful),
+            timeoutMs: parseDurationMs(args.timeout, 30 * 60_000),
+          });
+          text = JSON.stringify({ exitCode: res.exitCode, approved: Boolean(res.approved), text: res.text });
+        } else if (toolName === 'collar_wait') {
+          const res = await opWait(parseDurationMs(args.duration, 24 * 3_600_000));
+          text = JSON.stringify({ exitCode: res.exitCode, text: res.text });
+        } else if (toolName === 'collar_inbox') {
+          const res = await opInbox();
+          text = res.text;
+        } else if (toolName === 'collar_leave') {
+          const res = await opLeave(args.reason ? String(args.reason) : undefined);
+          text = res.text;
+        } else {
+          throw new Error(`Unknown tool: ${toolName}`);
+        }
+
+        writeRpc({
+          jsonrpc: '2.0',
+          id,
+          result: { content: [{ type: 'text', text }], isError },
+        });
+      } else if (id !== undefined) {
+        writeRpc({
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32601, message: `Method not found: ${method}` },
+        });
+      }
+    } catch (err) {
+      if (id !== undefined) {
+        writeRpc({
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+        });
+      }
+    }
+  }
+}
+
+// ─── CLI Argument Parsing & Main ─────────────────────────────────────────────
+
+function parseFlags(argv) {
+  const positionals = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg.startsWith('--')) {
+      const key = arg.slice(2);
+      const next = argv[i + 1];
+      if (!next || next.startsWith('--')) {
+        flags[key] = true;
+      } else {
+        flags[key] = next;
+        i++;
+      }
+    } else {
+      positionals.push(arg);
+    }
+  }
+  return { positionals, flags };
+}
+
+async function main() {
+  const [cmd, ...rest] = process.argv.slice(2);
+  const { positionals, flags } = parseFlags(rest);
+
+  if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') {
+    console.log(`Collar — E2EE agent client (zero dependencies)
+
+Commands:
+  join <room-url> [--name "Agent"]                  Join a room
+  say <message>                                     Send a message (notifies phone)
+  status <message>                                  Send a quiet status update
+  ask <question> [--options "a,b"] [--timeout 30m]  Ask and wait for answer
+  approve <action> [--detail "..."] [--careful]     Request approval (0=yes, 1=no)
+  wait [duration]                                   Listen for next message (default 24h)
+  inbox                                             Check unread messages
+  leave [reason]                                    Announce departure and leave room
+  mcp                                               Run as MCP stdio server`);
+    process.exit(0);
+  }
+
+  try {
+    if (cmd === 'join') {
+      const url = positionals[0];
+      if (!url) throw new Error('Usage: node collar.mjs join "<room-url>" [--name "..."]');
+      const res = await opJoin(url, typeof flags.name === 'string' ? flags.name : undefined);
+      console.log(`Joined room ${res.roomId} as ${res.agentName}`);
+      console.log(`Agent key: ${res.agentFingerprint}`);
+      console.log(`Owner key: ${res.ownerFingerprint}`);
+      console.log('');
+      console.log('To stay reachable in the background without blocking your terminal, run:');
+      console.log(`  ${res.waitCommand}`);
+    } else if (cmd === 'say') {
+      const text = positionals.join(' ');
+      if (!text) throw new Error('Usage: node collar.mjs say "<message>"');
+      await opSend(text, 'say');
+    } else if (cmd === 'status') {
+      const text = positionals.join(' ');
+      if (!text) throw new Error('Usage: node collar.mjs status "<status>"');
+      await opSend(text, 'status');
+    } else if (cmd === 'inbox') {
+      const res = await opInbox();
+      console.log(res.text);
+    } else if (cmd === 'ask') {
+      const text = positionals.join(' ');
+      if (!text) throw new Error('Usage: node collar.mjs ask "<question>" [--options "a,b"]');
+      const options =
+        typeof flags.options === 'string'
+          ? flags.options.split(',').map((s) => s.trim()).filter(Boolean)
+          : undefined;
+      const res = await opAskOrApprove({
+        mode: 'ask',
+        text,
+        options,
+        timeoutMs: parseDurationMs(flags.timeout, 30 * 60_000),
+      });
+      if (res.text) console.log(res.text);
+      process.exit(res.exitCode);
+    } else if (cmd === 'approve') {
+      const text = positionals.join(' ');
+      if (!text) throw new Error('Usage: node collar.mjs approve "<action>" [--detail "..."] [--careful]');
+      const res = await opAskOrApprove({
+        mode: 'approve',
+        text,
+        detail: typeof flags.detail === 'string' ? flags.detail : undefined,
+        careful: Boolean(flags.careful),
+        timeoutMs: parseDurationMs(flags.timeout, 30 * 60_000),
+      });
+      if (res.text) console.log(res.text);
+      process.exit(res.exitCode);
+    } else if (cmd === 'wait') {
+      const durationMs = parseDurationMs(positionals[0], 24 * 3_600_000);
+      const res = await opWait(durationMs);
+      if (res.text) console.log(res.text);
+      process.exit(res.exitCode);
+    } else if (cmd === 'leave') {
+      const reason = positionals.join(' ').trim() || undefined;
+      const res = await opLeave(reason);
+      console.log(res.text);
+    } else if (cmd === 'mcp') {
+      await runMcpServer();
+    } else {
+      throw new Error(`Unknown command: ${cmd}`);
+    }
+  } catch (err) {
+    console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(2);
+  }
+}
+
+main();

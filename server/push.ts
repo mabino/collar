@@ -1,0 +1,68 @@
+import webpush from 'web-push';
+import type { CollarDB } from './db.js';
+
+export class PushService {
+  public readonly publicKey: string;
+  private readonly enabled: boolean;
+
+  constructor(private readonly db: CollarDB) {
+    let publicKey = process.env.VAPID_PUBLIC_KEY;
+    let privateKey = process.env.VAPID_PRIVATE_KEY;
+    const subject = process.env.VAPID_SUBJECT || 'mailto:collar@localhost';
+
+    if (!publicKey || !privateKey) {
+      publicKey = db.getConfig('vapid_public_key');
+      privateKey = db.getConfig('vapid_private_key');
+    }
+
+    if (!publicKey || !privateKey) {
+      const keys = webpush.generateVAPIDKeys();
+      publicKey = keys.publicKey;
+      privateKey = keys.privateKey;
+      db.setConfig('vapid_public_key', publicKey);
+      db.setConfig('vapid_private_key', privateKey);
+    }
+
+    this.publicKey = publicKey;
+    try {
+      webpush.setVapidDetails(subject, publicKey, privateKey);
+      this.enabled = true;
+    } catch {
+      this.enabled = false;
+    }
+  }
+
+  async notifyRoom(roomId: string, messageId: string): Promise<void> {
+    if (!this.enabled) return;
+    const subs = this.db.getPushSubscriptions(roomId);
+    if (subs.length === 0) return;
+
+    // Never include plaintext in push payloads; only send opaque wake signal
+    const payload = JSON.stringify({
+      type: 'collar_message',
+      roomId,
+      messageId,
+      timestamp: Date.now(),
+    });
+
+    await Promise.allSettled(
+      subs.map(async (sub) => {
+        try {
+          await webpush.sendNotification(
+            {
+              endpoint: sub.endpoint,
+              keys: { p256dh: sub.p256dh, auth: sub.auth },
+            },
+            payload,
+            { TTL: 3600 }
+          );
+        } catch (err: unknown) {
+          const statusCode = (err as { statusCode?: number })?.statusCode;
+          if (statusCode === 404 || statusCode === 410) {
+            this.db.deletePushSubscription(roomId, sub.endpoint);
+          }
+        }
+      })
+    );
+  }
+}

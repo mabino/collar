@@ -1,0 +1,26 @@
+services:
+  collar:
+    build: .
+    container_name: collar
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8787}:${PORT:-8787}"
+    environment:
+      PORT: ${PORT:-8787}
+      HOST: 0.0.0.0
+      DATA_DIR: /data
+      # Optional: mount under a subpath when behind a reverse proxy (e.g. /collar)
+      # BASE_PATH: "/collar"
+      # Optional: gate POST /api/rooms with a passcode and/or trusted proxy email header
+      # CREATE_ROOM_TOKEN: ""
+      # CREATE_ROOM_ALLOWED_EMAILS: "you@example.com"
+      # CREATE_ROOM_EMAIL_HEADER: "x-auth-email"
+      # Optional: provide fixed VAPID keys, or leave unset to auto-generate & persist in SQLite
+      # VAPID_PUBLIC_KEY: ""
+      # VAPID_PRIVATE_KEY: ""
+      # VAPID_SUBJECT: "mailto:you@example.com"
+    volumes:
+      - collar_data:/data
+
+volumes:
+  collar_data:
