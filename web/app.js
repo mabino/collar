@@ -62,16 +62,60 @@ function loadRoomsMap() {
   }
 }
 
+function syncRoomKeyToSwDb(room) {
+  try {
+    const req = indexedDB.open('collar-sw-keys', 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains('rooms')) {
+        req.result.createObjectStore('rooms', { keyPath: 'roomId' });
+      }
+    };
+    req.onsuccess = () => {
+      try {
+        const tx = req.result.transaction('rooms', 'readwrite');
+        tx.objectStore('rooms').put({
+          roomId: room.roomId,
+          roomName: room.roomName || '',
+          roomSecret: room.roomSecret,
+          ownerFingerprint: room.ownerFingerprint,
+        });
+      } catch {
+        // ignore
+      }
+    };
+  } catch {
+    // ignore
+  }
+}
+
+function removeRoomKeyFromSwDb(roomId) {
+  try {
+    const req = indexedDB.open('collar-sw-keys', 1);
+    req.onsuccess = () => {
+      try {
+        const tx = req.result.transaction('rooms', 'readwrite');
+        tx.objectStore('rooms').delete(roomId);
+      } catch {
+        // ignore
+      }
+    };
+  } catch {
+    // ignore
+  }
+}
+
 function saveRoomRecord(room) {
   const all = loadRoomsMap();
   all[room.roomId] = room;
   localStorage.setItem(STORAGE_KEY, JSON.stringify(all));
+  syncRoomKeyToSwDb(room);
 }
 
 function deleteRoomRecord(roomId) {
   const all = loadRoomsMap();
   delete all[roomId];
   localStorage.setItem(STORAGE_KEY, JSON.stringify(all));
+  removeRoomKeyFromSwDb(roomId);
 }
 
 function formatTime(ts) {
@@ -1670,15 +1714,22 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
 
   async function enablePushNotifications() {
     if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
-      showToast('Push notifications are not supported in this browser');
+      const isIos = /iPad|iPhone|iPod/.test(navigator.userAgent);
+      showToast(
+        isIos
+          ? 'On iOS, tap Share → Add to Home Screen and open Collar from your Home Screen to enable push notifications'
+          : 'Push notifications are not supported in this browser'
+      );
       return;
     }
+    syncRoomKeyToSwDb(room);
     const perm = await Notification.requestPermission();
     if (perm !== 'granted') {
       showToast('Notification permission denied');
       return;
     }
     const reg = await navigator.serviceWorker.register(`${BASE}/sw.js`, { scope: `${BASE}/` });
+    await reg.update().catch(() => {});
     await navigator.serviceWorker.ready;
     const keyRes = await fetch(`${BASE}/api/push/vapid-public-key`);
     const { publicKey } = await keyRes.json();

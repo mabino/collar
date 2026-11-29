@@ -32,17 +32,24 @@ export class PushService {
     }
   }
 
-  async notifyRoom(roomId: string, messageId: string): Promise<void> {
+  async notifyRoom(
+    roomId: string,
+    messageId: string,
+    envelope?: { iv: string; ciphertext: string; senderPubKey: string }
+  ): Promise<void> {
     if (!this.enabled) return;
     const subs = this.db.getPushSubscriptions(roomId);
     if (subs.length === 0) return;
 
-    // Never include plaintext in push payloads; only send opaque wake signal
+    // Never include plaintext in push payloads; optionally include the E2EE ciphertext envelope
+    // (when small enough for Web Push's 4KB limit) so the Service Worker can decrypt locally.
+    const includeEnvelope = Boolean(envelope && envelope.ciphertext.length <= 2600);
     const payload = JSON.stringify({
       type: 'collar_message',
       roomId,
       messageId,
       timestamp: Date.now(),
+      ...(includeEnvelope ? { envelope } : {}),
     });
 
     await Promise.allSettled(

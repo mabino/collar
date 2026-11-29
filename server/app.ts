@@ -269,7 +269,11 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
       });
       hub.broadcast(roomId, { event: 'message', data: envelope });
       if (notify) {
-        void push.notifyRoom(roomId, envelope.id);
+        void push.notifyRoom(roomId, envelope.id, {
+          iv: envelope.iv,
+          ciphertext: envelope.ciphertext,
+          senderPubKey: envelope.senderPubKey,
+        });
       }
       return { ok: true, envelope };
     } catch (err: unknown) {
