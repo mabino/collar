@@ -54,6 +54,7 @@ Open `http://localhost:8787` (use HTTPS via Caddy, Nginx, or Tailscale Serve for
 | `CREATE_ROOM_TOKEN` | `""` | Optional passcode required on `POST /api/rooms` |
 | `CREATE_ROOM_ALLOWED_EMAILS` | `""` | Optional comma-separated emails allowed to create rooms via proxy header |
 | `CREATE_ROOM_EMAIL_HEADER` | `x-auth-email` | Reverse-proxy header containing the authenticated user's email |
+| `ROOM_TTL_DAYS` | `0` (disabled) | Optional inactivity TTL in days before rooms & ciphertext auto-expire |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | Auto-generated | Optional fixed Web Push VAPID keys |
 | `VAPID_SUBJECT` | `mailto:collar@localhost` | Contact URI for Web Push |
 

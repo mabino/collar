@@ -87,6 +87,7 @@ export interface CollarAppOptions {
   createRoomToken?: string;
   createRoomAllowedEmails?: string;
   createRoomEmailHeader?: string;
+  roomTtlDays?: number;
 }
 
 function normalizeBasePath(raw?: string): string {
@@ -137,10 +138,30 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
     .trim()
     .toLowerCase();
   const roomCreationGated = Boolean(createRoomToken || allowedEmails.size > 0);
+  const rawTtlDays = options.roomTtlDays ?? Number(process.env.ROOM_TTL_DAYS || 0);
+  const roomTtlDays = Number.isFinite(rawTtlDays) && rawTtlDays > 0 ? rawTtlDays : 0;
+  const roomTtlMs = roomTtlDays > 0 ? Math.round(roomTtlDays * 86_400_000) : 0;
 
   const db = new CollarDB(dbPath);
   const hub = new RoomHub();
   const push = new PushService(db);
+
+  function pruneNow(): void {
+    if (roomTtlMs <= 0) return;
+    const prunedIds = db.pruneExpiredRooms(roomTtlMs);
+    const closedAt = Date.now();
+    for (const id of prunedIds) {
+      hub.broadcast(id, { event: 'room_closed', data: { roomId: id, closedAt } });
+      hub.closeRoomConnections(id);
+    }
+  }
+
+  pruneNow();
+  const pruneTimer =
+    roomTtlMs > 0
+      ? setInterval(pruneNow, Math.min(3_600_000, Math.max(60_000, Math.floor(roomTtlMs / 4))))
+      : null;
+  pruneTimer?.unref();
 
   function getAuthEmail(req: IncomingMessage): string | null {
     const raw = req.headers[emailHeader];
@@ -283,6 +304,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
           emailAllowed: auth.emailAllowed,
           authEmail: auth.emailAllowed ? auth.authEmail : null,
           canCreateRoom: auth.allowed,
+          roomTtlDays,
         });
       }
 
@@ -572,6 +594,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
     hub,
     push,
     async close() {
+      if (pruneTimer) clearInterval(pruneTimer);
       for (const client of wss.clients) {
         client.terminate();
       }

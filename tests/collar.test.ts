@@ -356,3 +356,39 @@ test('Room creation gating (token + trusted email header) and BASE_PATH support'
   const roomMetaRes = await fetch(`${origin}/api/rooms/${created.id}`);
   assert.equal(roomMetaRes.status, 200);
 });
+
+test('Room inactivity TTL pruning deletes expired rooms and keeps active ones', async (t) => {
+  const app: CollarApp = createApp({ dbPath: ':memory:', roomTtlDays: 30 });
+  await new Promise<void>((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const { port } = app.server.address() as AddressInfo;
+  const origin = `http://127.0.0.1:${port}`;
+  t.after(() => app.close());
+
+  const cfg = await fetch(`${origin}/api/config`).then((r) => r.json());
+  assert.equal(cfg.roomTtlDays, 30);
+
+  const owner = await webCrypto.generateEd25519Identity();
+  const r1 = await fetch(`${origin}/api/rooms`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ownerPubKey: owner.pubKey }),
+  }).then((r) => r.json());
+  const r2 = await fetch(`${origin}/api/rooms`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ownerPubKey: owner.pubKey }),
+  }).then((r) => r.json());
+
+  // Age r1 past 30 days
+  const thirtyOneDaysAgo = Date.now() - 31 * 86_400_000;
+  app.db.db.prepare('UPDATE rooms SET last_activity_at = ?, created_at = ? WHERE id = ?').run(
+    thirtyOneDaysAgo,
+    thirtyOneDaysAgo,
+    r1.id
+  );
+
+  const pruned = app.db.pruneExpiredRooms(30 * 86_400_000);
+  assert.deepEqual(pruned, [r1.id]);
+  assert.equal(app.db.getRoom(r1.id), undefined);
+  assert.ok(app.db.getRoom(r2.id));
+});

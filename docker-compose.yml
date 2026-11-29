@@ -15,6 +15,8 @@ services:
       # CREATE_ROOM_TOKEN: ""
       # CREATE_ROOM_ALLOWED_EMAILS: "you@example.com"
       # CREATE_ROOM_EMAIL_HEADER: "x-auth-email"
+      # Optional: auto-expire inactive rooms after N days (0 or unset = never expire)
+      # ROOM_TTL_DAYS: "30"
       # Optional: provide fixed VAPID keys, or leave unset to auto-generate & persist in SQLite
       # VAPID_PUBLIC_KEY: ""
       # VAPID_PRIVATE_KEY: ""

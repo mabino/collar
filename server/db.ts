@@ -9,6 +9,7 @@ export interface RoomRecord {
   owner_fingerprint: string;
   created_at: number;
   closed_at: number | null;
+  last_activity_at: number | null;
 }
 
 export interface MessageEnvelope {
@@ -95,15 +96,16 @@ export class CollarDB {
     const now = Date.now();
     this.db
       .prepare(
-        'INSERT INTO rooms (id, owner_pub_key, owner_fingerprint, created_at) VALUES (?, ?, ?, ?)'
+        'INSERT INTO rooms (id, owner_pub_key, owner_fingerprint, created_at, last_activity_at) VALUES (?, ?, ?, ?, ?)'
       )
-      .run(id, ownerPubKey, ownerFingerprint, now);
+      .run(id, ownerPubKey, ownerFingerprint, now, now);
     return {
       id,
       owner_pub_key: ownerPubKey,
       owner_fingerprint: ownerFingerprint,
       created_at: now,
       closed_at: null,
+      last_activity_at: now,
     };
   }
 
@@ -135,25 +137,32 @@ export class CollarDB {
     notify: boolean;
   }): MessageEnvelope {
     const now = Date.now();
-    const info = this.db
-      .prepare(
-        `INSERT INTO messages (id, room_id, type, ciphertext, iv, sender_pub_key, signature, notify, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        input.id,
-        input.roomId,
-        input.type,
-        input.ciphertext,
-        input.iv,
-        input.senderPubKey,
-        input.signature,
-        input.notify ? 1 : 0,
-        now
-      );
+    const tx = this.db.transaction(() => {
+      const info = this.db
+        .prepare(
+          `INSERT INTO messages (id, room_id, type, ciphertext, iv, sender_pub_key, signature, notify, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          input.id,
+          input.roomId,
+          input.type,
+          input.ciphertext,
+          input.iv,
+          input.senderPubKey,
+          input.signature,
+          input.notify ? 1 : 0,
+          now
+        );
+      this.db
+        .prepare('UPDATE rooms SET last_activity_at = ? WHERE id = ?')
+        .run(now, input.roomId);
+      return Number(info.lastInsertRowid);
+    });
+    const seq = tx();
 
     return {
-      seq: Number(info.lastInsertRowid),
+      seq,
       id: input.id,
       roomId: input.roomId,
       type: input.type,
@@ -164,6 +173,27 @@ export class CollarDB {
       notify: input.notify,
       createdAt: now,
     };
+  }
+
+  pruneExpiredRooms(ttlMs: number, now = Date.now()): string[] {
+    if (ttlMs <= 0) return [];
+    const cutoff = now - ttlMs;
+    const expired = this.db
+      .prepare(
+        `SELECT id FROM rooms
+         WHERE (closed_at IS NOT NULL AND closed_at < ?)
+            OR COALESCE(last_activity_at, created_at) < ?`
+      )
+      .all(cutoff, cutoff) as Array<{ id: string }>;
+    if (expired.length === 0) return [];
+
+    const del = this.db.prepare('DELETE FROM rooms WHERE id = ?');
+    const tx = this.db.transaction((ids: string[]) => {
+      for (const id of ids) del.run(id);
+    });
+    const ids = expired.map((r) => r.id);
+    tx(ids);
+    return ids;
   }
 
   getMessages(roomId: string, afterSeq = 0, limit = 200): MessageEnvelope[] {
