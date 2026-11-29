@@ -1283,6 +1283,22 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       return;
     }
 
+    if (payload.kind === 'kick' && senderFingerprint === ownerFingerprint && payload.targetFingerprint) {
+      state.agents.delete(payload.targetFingerprint);
+      state.hosts.delete(payload.targetFingerprint);
+      for (const [sid, t] of state.terminals.entries()) {
+        if (t.hostId === payload.targetFingerprint) t.active = false;
+      }
+      for (const [sid, s] of state.screens.entries()) {
+        if (s.hostId === payload.targetFingerprint) s.active = false;
+      }
+      updateTerminalButton();
+      state.messages.push(dec);
+      renderHeaderStatus();
+      renderStream();
+      return;
+    }
+
     if (payload.senderRole === 'agent') {
       if (payload.kind === 'leave') {
         state.agents.delete(senderFingerprint);
@@ -1422,7 +1438,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
             ? 'Agent'
             : 'Unverified';
 
-      if (payload.kind === 'status' || payload.kind === 'join' || payload.kind === 'leave') {
+      if (payload.kind === 'status' || payload.kind === 'join' || payload.kind === 'leave' || payload.kind === 'kick') {
         parts.push(`<div class="msg-status">${escapeHtml(payload.text)} · ${formatTime(envelope.createdAt)}</div>`);
         continue;
       }
@@ -1715,6 +1731,61 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     });
   }
 
+  function showAgentsModal() {
+    const entries = Array.from(state.agents.entries());
+    openModal(
+      `Connected agents (${entries.length})`,
+      entries.length === 0
+        ? `<p style="font-size:13px;color:var(--muted);margin:0;">No agents are currently connected to this room.</p>`
+        : `<div style="display:flex;flex-direction:column;gap:8px;">
+             ${entries
+               .map(([fp, a]) => {
+                 const statusLabel = a.state === 'listening' ? 'listening' : a.state === 'working' ? 'working' : 'connected';
+                 const dotCls = a.state === 'listening' ? 'listening' : a.state === 'working' ? 'working' : '';
+                 return `
+                   <div class="saved-room-item" style="gap:10px;">
+                     <div style="flex:1;min-width:0;">
+                       <div style="display:flex;align-items:center;gap:6px;">
+                         <span class="dot ${dotCls}"></span>
+                         <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(a.name)}</strong>
+                       </div>
+                       <div style="font-size:12px;color:var(--muted);margin-top:2px;">${statusLabel} · ${escapeHtml(formatFingerprint(fp))}</div>
+                     </div>
+                     ${
+                       room.isOwner
+                         ? `<button class="btn btn-danger" style="padding:6px 10px;font-size:12px;" data-kick-fp="${escapeHtml(fp)}" data-kick-name="${escapeHtml(a.name)}">Kick</button>`
+                         : ''
+                     }
+                   </div>`;
+               })
+               .join('')}
+           </div>`
+    );
+    document.getElementById('active-modal')?.querySelectorAll('[data-kick-fp]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const fp = btn.dataset.kickFp;
+        const name = btn.dataset.kickName || 'Agent';
+        if (!confirm(`Kick ${name} from this room?`)) return;
+        await sendPayload(
+          {
+            kind: 'kick',
+            targetFingerprint: fp,
+            targetName: name,
+            text: `${room.displayName || 'Owner'} kicked ${name} from the room`,
+          },
+          'control',
+          false
+        );
+        state.agents.delete(fp);
+        state.hosts.delete(fp);
+        renderHeaderStatus();
+        updateTerminalButton();
+        showAgentsModal();
+        showToast(`Kicked ${name}`);
+      });
+    });
+  }
+
   function showDevicesModal() {
     const me = getDeviceInfo();
     const list = Object.values(state.devices);
@@ -1837,6 +1908,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
           <button class="icon-btn" id="menu-toggle-btn" aria-label="Room menu" style="font-size:20px;">⋮</button>
         </div>
         <div class="menu-dropdown hidden" id="room-menu">
+          <button class="menu-item" data-menu="agents">Connected agents</button>
           <button class="menu-item" data-menu="invite">Invite a friend</button>
           <button class="menu-item" data-menu="phone">Use on your phone</button>
           <button class="menu-item" data-menu="devices">Your devices</button>
@@ -1851,10 +1923,13 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       <section class="room-body" id="room-stream"></section>
 
       <div class="mention-bar hidden" id="mention-bar"></div>
-      <form class="composer" id="chat-form">
-        <input id="chat-input" class="input" type="text" placeholder="Waiting for agent to join..." autocomplete="off" />
-        <button class="btn btn-primary" type="submit">Send</button>
-      </form>
+      <div class="composer-wrap">
+        <div class="mention-popover hidden" id="mention-popover"></div>
+        <form class="composer" id="chat-form">
+          <input id="chat-input" class="input" type="text" placeholder="Waiting for agent to join..." autocomplete="off" />
+          <button class="btn btn-primary" type="submit">Send</button>
+        </form>
+      </div>
     </div>
   `;
 
@@ -1875,7 +1950,9 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     btn.addEventListener('click', async () => {
       const action = btn.dataset.menu;
       toggleMenu(false);
-      if (action === 'invite') {
+      if (action === 'agents') {
+        showAgentsModal();
+      } else if (action === 'invite') {
         await navigator.clipboard.writeText(canonicalUrl);
         showToast('Invite link copied');
       } else if (action === 'phone') {
@@ -1933,6 +2010,86 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     await sendPayload({ kind: 'stop', text: 'Stop requested by owner' }, 'control', true);
     showToast('Stop signal sent');
   });
+
+  // Live @mention autocomplete popover
+  const chatInputEl = document.getElementById('chat-input');
+  const mentionPopEl = document.getElementById('mention-popover');
+  let mentionMatches = [];
+  let mentionIdx = 0;
+
+  function hideMentionPopover() {
+    mentionMatches = [];
+    mentionIdx = 0;
+    mentionPopEl?.classList.add('hidden');
+  }
+
+  function applyMentionChoice(agentName) {
+    if (!chatInputEl) return;
+    chatInputEl.value = `@${agentName} `;
+    hideMentionPopover();
+    chatInputEl.focus();
+  }
+
+  function updateMentionPopover() {
+    if (!chatInputEl || !mentionPopEl) return;
+    const val = chatInputEl.value;
+    if (!val.startsWith('@') || val.includes('  ')) {
+      hideMentionPopover();
+      return;
+    }
+    const query = val.slice(1).toLowerCase();
+    // If already matched a full name followed by a space, close popover
+    for (const a of state.agents.values()) {
+      if (query.startsWith(`${(a.name || '').toLowerCase()} `)) {
+        hideMentionPopover();
+        return;
+      }
+    }
+    mentionMatches = Array.from(state.agents.entries()).filter(([, a]) =>
+      (a.name || '').toLowerCase().includes(query)
+    );
+    if (mentionMatches.length === 0) {
+      hideMentionPopover();
+      return;
+    }
+    if (mentionIdx >= mentionMatches.length) mentionIdx = 0;
+    mentionPopEl.innerHTML = mentionMatches
+      .map(
+        ([fp, a], i) => `
+          <button type="button" class="mention-opt ${i === mentionIdx ? 'selected' : ''}" data-pick-mention="${escapeHtml(a.name)}">
+            <span>@${escapeHtml(a.name)}</span>
+            <span style="font-size:11px;color:var(--muted);">${escapeHtml(a.state || 'connected')} · ${escapeHtml(fp.slice(0, 6))}</span>
+          </button>`
+      )
+      .join('');
+    mentionPopEl.classList.remove('hidden');
+    mentionPopEl.querySelectorAll('[data-pick-mention]').forEach((btn) => {
+      btn.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        applyMentionChoice(btn.dataset.pickMention);
+      });
+    });
+  }
+
+  chatInputEl?.addEventListener('input', updateMentionPopover);
+  chatInputEl?.addEventListener('keydown', (e) => {
+    if (mentionMatches.length === 0 || mentionPopEl?.classList.contains('hidden')) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      mentionIdx = (mentionIdx + 1) % mentionMatches.length;
+      updateMentionPopover();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      mentionIdx = (mentionIdx - 1 + mentionMatches.length) % mentionMatches.length;
+      updateMentionPopover();
+    } else if (e.key === 'Tab' || e.key === 'Enter') {
+      e.preventDefault();
+      applyMentionChoice(mentionMatches[mentionIdx][1].name);
+    } else if (e.key === 'Escape') {
+      hideMentionPopover();
+    }
+  });
+  chatInputEl?.addEventListener('blur', () => setTimeout(hideMentionPopover, 150));
 
   document.getElementById('chat-form').addEventListener('submit', async (e) => {
     e.preventDefault();

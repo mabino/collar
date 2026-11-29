@@ -136,8 +136,30 @@ function verifyAndDecrypt(state, envelope) {
 
 // ─── State & URL Parsing ─────────────────────────────────────────────────────
 
+function detectDefaultAgentName() {
+  const proj = path.basename(process.cwd()) || os.hostname();
+  if (process.env.CLAUDECODE || process.env.CLAUDE_CODE_ENTRYPOINT) return `Claude Code (${proj})`;
+  if (process.env.CODEX_SANDBOX || process.env.OPENAI_CODEX) return `Codex (${proj})`;
+  if (process.env.ANTIGRAVITY_CLI || process.env.ANTIGRAVITY_SESSION) return `Antigravity (${proj})`;
+  return `Agent (${proj})`;
+}
+
+function slugifyAgent(name) {
+  return (
+    String(name || 'agent')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 40) || 'agent'
+  );
+}
+
+let activeStateDirOverride = '';
+
 function getStateDir() {
-  return process.env.COLLAR_STATE_DIR || path.resolve(process.cwd(), '.collar');
+  if (activeStateDirOverride) return activeStateDirOverride;
+  if (process.env.COLLAR_STATE_DIR) return process.env.COLLAR_STATE_DIR;
+  return path.resolve(process.cwd(), '.collar');
 }
 
 function getStatePath() {
@@ -150,10 +172,26 @@ function getWaitLockPath() {
 
 function loadState() {
   const p = getStatePath();
-  if (!fs.existsSync(p)) {
-    throw new Error('Not joined to a room yet. Run: node collar.mjs join "<room-link>"');
+  if (fs.existsSync(p)) {
+    return JSON.parse(fs.readFileSync(p, 'utf8'));
   }
-  return JSON.parse(fs.readFileSync(p, 'utf8'));
+  // If no explicit COLLAR_STATE_DIR was set, fall back to the most recently modified agent in .collar/agents/*
+  if (!process.env.COLLAR_STATE_DIR && !activeStateDirOverride) {
+    const agentsRoot = path.resolve(process.cwd(), '.collar', 'agents');
+    if (fs.existsSync(agentsRoot)) {
+      const candidates = fs
+        .readdirSync(agentsRoot)
+        .map((d) => path.join(agentsRoot, d, 'state.json'))
+        .filter((f) => fs.existsSync(f))
+        .map((f) => ({ f, dir: path.dirname(f), mtime: fs.statSync(f).mtimeMs }))
+        .sort((a, b) => b.mtime - a.mtime);
+      if (candidates.length > 0) {
+        activeStateDirOverride = candidates[0].dir;
+        return JSON.parse(fs.readFileSync(candidates[0].f, 'utf8'));
+      }
+    }
+  }
+  throw new Error('Not joined to a room yet. Run: node collar.mjs join "<room-link>"');
 }
 
 function saveState(state) {
@@ -377,6 +415,15 @@ async function* streamRoomEvents(state, afterSeq, signal) {
 
 async function opJoin(rawUrl, name) {
   const parsed = parseRoomUrl(rawUrl);
+  const resolvedName = name || detectDefaultAgentName();
+
+  // If no explicit COLLAR_STATE_DIR was set, isolate state per agent slug so multiple agents
+  // (e.g. Claude Code + Antigravity) in the same working directory never share keys or wait.lock.
+  if (!process.env.COLLAR_STATE_DIR && !activeStateDirOverride) {
+    const slug = slugifyAgent(resolvedName);
+    activeStateDirOverride = path.resolve(process.cwd(), '.collar', 'agents', slug);
+  }
+
   const existing = fs.existsSync(getStatePath()) ? JSON.parse(fs.readFileSync(getStatePath(), 'utf8')) : null;
 
   const identity =
@@ -384,14 +431,13 @@ async function opJoin(rawUrl, name) {
       ? existing.identity
       : generateIdentity();
 
-  const defaultName = `Agent (${path.basename(process.cwd()) || os.hostname()})`;
   const state = {
     origin: parsed.origin,
     roomId: parsed.roomId,
     roomSecret: parsed.roomSecret,
     ownerFingerprint: parsed.ownerFingerprint,
     canonicalUrl: parsed.canonicalUrl,
-    agentName: name || existing?.agentName || defaultName,
+    agentName: resolvedName,
     identity,
     lastSeq: existing && existing.roomId === parsed.roomId ? existing.lastSeq || 0 : 0,
     allowed: existing && existing.roomId === parsed.roomId ? existing.allowed || [] : [],
@@ -1221,11 +1267,20 @@ async function opHost({ allowTerm = true, allowScreen = false, rw = false, fps =
             shutdown();
             break;
           }
-          if (evt.event !== 'screen' && evt.event !== 'term') continue;
+          if (evt.event !== 'screen' && evt.event !== 'term' && evt.event !== 'message') continue;
           const dec = verifyAndDecrypt(state, evt.data);
           if (!dec) continue;
           if (dec.senderFingerprint === state.identity.fingerprint) continue;
           const p = dec.payload;
+
+          if (
+            p.kind === 'kick' &&
+            dec.senderFingerprint === state.ownerFingerprint &&
+            p.targetFingerprint === state.identity.fingerprint
+          ) {
+            shutdown();
+            break;
+          }
 
           if (p.kind === 'host_sync' || p.kind === 'term_sync' || p.kind === 'screen_sync') {
             await sendHostState();
@@ -1620,6 +1675,22 @@ async function opWait(durationMs) {
           const targetedTo = typeof dec.payload.to === 'string' && dec.payload.to ? dec.payload.to : null;
           const directedToMe = targetedTo === state.identity.fingerprint;
           const directedToOther = Boolean(targetedTo && !directedToMe);
+
+          if (
+            dec.payload.kind === 'kick' &&
+            dec.senderFingerprint === state.ownerFingerprint &&
+            dec.payload.targetFingerprint === state.identity.fingerprint
+          ) {
+            state.lastSeq = afterSeq;
+            saveState(state);
+            await sendPresence(state, 'offline');
+            try {
+              fs.rmSync(getStatePath(), { force: true });
+            } catch {
+              // ignore
+            }
+            return { exitCode: 4, text: 'Kicked from room by owner.' };
+          }
 
           if (dec.payload.kind === 'stop' && trusted) {
             const stopTarget = dec.payload.targetFingerprint;

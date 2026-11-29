@@ -682,3 +682,86 @@ test('Multi-agent @mention targeting wakes only the addressed agent', async (t) 
   // AgentB must NOT have woken for AgentA's targeted message (exits 3 on timeout)
   assert.equal(resB.code, 3);
 });
+
+test('Same-cwd multi-agent isolation and owner kick of individual agent', async (t) => {
+  const app: CollarApp = createApp({ dbPath: ':memory:' });
+  await new Promise<void>((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const { port } = app.server.address() as AddressInfo;
+  const origin = `http://127.0.0.1:${port}`;
+  const sharedCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'collar-shared-cwd-'));
+
+  t.after(async () => {
+    await app.close();
+    fs.rmSync(sharedCwd, { recursive: true, force: true });
+  });
+
+  const owner = await webCrypto.generateEd25519Identity();
+  const roomSecret = webCrypto.randomB64u(16);
+  const created = await fetch(`${origin}/api/rooms`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ownerPubKey: owner.pubKey }),
+  }).then((r) => r.json());
+  const roomId = created.id as string;
+  const roomUrl = `${origin}/r/${roomId}#${roomSecret}.${owner.fingerprint}`;
+
+  const runInCwd = (args: string[]) =>
+    new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+      const env = { ...process.env };
+      delete env.COLLAR_STATE_DIR;
+      const child = spawn(process.execPath, [CLIENT_PATH, ...args], { cwd: sharedCwd, env });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => (stdout += d.toString()));
+      child.stderr.on('data', (d) => (stderr += d.toString()));
+      child.on('close', (code) => resolve({ code: code ?? -1, stdout, stderr }));
+    });
+
+  // Two agents join from the exact same cwd with different names -> isolated state dirs & keys
+  const j1 = await runInCwd(['join', roomUrl, '--name', 'Antigravity']);
+  const j2 = await runInCwd(['join', roomUrl, '--name', 'Claude Code']);
+  assert.equal(j1.code, 0, j1.stderr);
+  assert.equal(j2.code, 0, j2.stderr);
+
+  const dir1 = path.join(sharedCwd, '.collar', 'agents', 'antigravity');
+  const dir2 = path.join(sharedCwd, '.collar', 'agents', 'claude-code');
+  assert.ok(fs.existsSync(path.join(dir1, 'state.json')));
+  assert.ok(fs.existsSync(path.join(dir2, 'state.json')));
+
+  const s1 = JSON.parse(fs.readFileSync(path.join(dir1, 'state.json'), 'utf8'));
+  const s2 = JSON.parse(fs.readFileSync(path.join(dir2, 'state.json'), 'utf8'));
+  assert.notEqual(s1.identity.fingerprint, s2.identity.fingerprint);
+  assert.equal(s1.agentName, 'Antigravity');
+  assert.equal(s2.agentName, 'Claude Code');
+
+  // Kick Claude Code while both are waiting -> only Claude Code exits 4
+  const wait1 = spawnCli(['wait', '1.2s'], dir1);
+  const wait2 = spawnCli(['wait', '4s'], dir2);
+  await new Promise((r) => setTimeout(r, 300));
+
+  const kickEnv = await webCrypto.encryptAndSign({
+    roomId,
+    roomSecret,
+    identity: owner,
+    payload: {
+      kind: 'kick',
+      targetFingerprint: s2.identity.fingerprint,
+      targetName: 'Claude Code',
+      text: 'Owner kicked Claude Code from the room',
+    },
+    type: 'control',
+    notify: false,
+  });
+  const kickRes = await fetch(`${origin}/api/rooms/${roomId}/messages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(kickEnv),
+  });
+  assert.equal(kickRes.status, 201);
+
+  const [r1, r2] = await Promise.all([wait1.done, wait2.done]);
+  assert.equal(r1.code, 3); // Antigravity stayed connected until timeout
+  assert.equal(r2.code, 4); // Claude Code was kicked
+  assert.ok(r2.stdout.includes('Kicked from room by owner'));
+  assert.equal(fs.existsSync(path.join(dir2, 'state.json')), false);
+});
