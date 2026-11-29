@@ -481,12 +481,17 @@ async function initRoomView(roomId) {
       const hostCanTerm = Boolean(room.isOwner && state.host?.capabilities?.term);
       if (t && t.active) {
         btn.classList.remove('hidden');
-        btn.textContent = t.mode === 'rw' ? 'Terminal (RW)' : 'Terminal (RO)';
+        btn.classList.add('active');
+        const label = t.mode === 'rw' ? 'Open interactive terminal (RW)' : 'Open read-only terminal (RO)';
+        btn.title = label;
+        btn.setAttribute('aria-label', label);
       } else if (hostCanTerm) {
-        btn.classList.remove('hidden');
-        btn.textContent = 'Start Term';
+        btn.classList.remove('hidden', 'active');
+        btn.title = 'Start remote terminal';
+        btn.setAttribute('aria-label', 'Start remote terminal');
       } else {
         btn.classList.add('hidden');
+        btn.classList.remove('active');
       }
     }
 
@@ -496,12 +501,17 @@ async function initRoomView(roomId) {
       const hostCanScreen = Boolean(room.isOwner && state.host?.capabilities?.screen);
       if (s && s.active) {
         sBtn.classList.remove('hidden');
-        sBtn.textContent = s.mode === 'rw' ? 'Screen (RW)' : 'Screen (RO)';
+        sBtn.classList.add('active');
+        const label = s.mode === 'rw' ? 'Open interactive screen share (RW)' : 'Open read-only screen share (RO)';
+        sBtn.title = label;
+        sBtn.setAttribute('aria-label', label);
       } else if (hostCanScreen) {
-        sBtn.classList.remove('hidden');
-        sBtn.textContent = 'Start Screen';
+        sBtn.classList.remove('hidden', 'active');
+        sBtn.title = 'Start remote screen share';
+        sBtn.setAttribute('aria-label', 'Start remote screen share');
       } else {
         sBtn.classList.add('hidden');
+        sBtn.classList.remove('active');
       }
     }
   }
@@ -1457,9 +1467,29 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
           </div>
         </div>
         <div class="header-actions">
-          <button class="btn btn-secondary hidden" id="open-term-btn" style="padding:6px 10px;font-size:12px;">Terminal</button>
-          <button class="btn btn-secondary hidden" id="open-screen-btn" style="padding:6px 10px;font-size:12px;">Screen</button>
-          <button class="btn btn-danger hidden" id="stop-agent-btn" style="padding:6px 10px;font-size:12px;">Stop</button>
+          <button class="icon-btn hidden" id="open-term-btn" title="Terminal" aria-label="Terminal">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="4" width="20" height="16" rx="2"></rect>
+              <polyline points="7 10 10 13 7 16"></polyline>
+              <line x1="12" y1="16" x2="17" y2="16"></line>
+            </svg>
+          </button>
+          <button class="icon-btn hidden" id="open-screen-btn" title="Screen" aria-label="Screen">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="3" width="20" height="14" rx="2"></rect>
+              <line x1="8" y1="21" x2="16" y2="21"></line>
+              <line x1="12" y1="17" x2="12" y2="21"></line>
+            </svg>
+          </button>
+          <button class="icon-btn danger hidden" id="stop-agent-btn" title="Stop agent" aria-label="Stop agent">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="3 6 5 6 21 6"></polyline>
+              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+              <path d="M10 11v6"></path>
+              <path d="M14 11v6"></path>
+              <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
+            </svg>
+          </button>
           <button class="icon-btn" id="menu-toggle-btn" aria-label="Room menu" style="font-size:20px;">⋮</button>
         </div>
         <div class="menu-dropdown hidden" id="room-menu">

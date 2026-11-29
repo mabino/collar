@@ -263,10 +263,35 @@ button {
   justify-content: center;
   color: var(--text);
   background: transparent;
+  position: relative;
 }
 
 .icon-btn:hover {
   background: var(--surface-2);
+}
+
+.icon-btn.active {
+  color: var(--accent);
+  background: var(--accent-dim);
+}
+
+.icon-btn.active::after {
+  content: "";
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--green);
+}
+
+.icon-btn.danger {
+  color: #fca5a5;
+}
+
+.icon-btn.danger:hover {
+  background: rgba(239, 68, 68, 0.16);
 }
 
 /* Dropdown Menu */
