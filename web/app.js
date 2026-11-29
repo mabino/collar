@@ -423,6 +423,8 @@ async function initRoomView(roomId) {
     terminal: null,
     screen: null,
     host: null,
+    pendingOpenTerm: false,
+    pendingOpenScreen: false,
   };
 
   function b64ToBytes(b64) {
@@ -699,6 +701,10 @@ async function initRoomView(roomId) {
       state.terminal.title = payload.title || state.terminal.title;
       state.terminal.active = true;
       updateTerminalButton();
+      if (state.pendingOpenTerm && !state.terminal.open) {
+        state.pendingOpenTerm = false;
+        openTerminalDrawer();
+      }
       return;
     }
 
@@ -768,7 +774,10 @@ async function initRoomView(roomId) {
           </div>
         </div>
         <div class="screen-viewport">
-          <img id="screen-img" class="screen-img ${canControl ? 'interactive' : ''}" src="${s.lastFrameUrl || ''}" alt="Remote screen" />
+          <div id="screen-placeholder" class="${s.lastFrameUrl ? 'hidden' : ''}" style="color:var(--muted);font-size:13px;padding:16px;text-align:center;max-width:420px;line-height:1.5;">
+            ${escapeHtml(s.error || 'Waiting for first screen frame...')}
+          </div>
+          <img id="screen-img" class="screen-img ${canControl ? 'interactive' : ''} ${s.lastFrameUrl ? '' : 'hidden'}" src="${s.lastFrameUrl || ''}" alt="Remote screen" />
         </div>
         ${
           canControl
@@ -886,6 +895,25 @@ async function initRoomView(roomId) {
       state.screen.title = payload.title || state.screen.title;
       state.screen.active = true;
       updateTerminalButton();
+      if (state.pendingOpenScreen && !state.screen.open) {
+        state.pendingOpenScreen = false;
+        openScreenDrawer();
+      }
+      return;
+    }
+
+    if (payload.kind === 'screen_error' && state.screen && state.screen.sessionId === sid) {
+      state.screen.error = payload.error || 'Screen capture failed';
+      if (state.screen.open) {
+        const ph = document.getElementById('screen-placeholder');
+        if (ph) {
+          ph.textContent = state.screen.error;
+          ph.style.color = '#fca5a5';
+          ph.classList.remove('hidden');
+        }
+      } else {
+        showToast(state.screen.error);
+      }
       return;
     }
 
@@ -903,9 +931,15 @@ async function initRoomView(roomId) {
       }
       const url = `data:${payload.mime || 'image/jpeg'};base64,${payload.data}`;
       state.screen.lastFrameUrl = url;
+      state.screen.error = '';
       if (state.screen.open) {
         const img = document.getElementById('screen-img');
-        if (img) img.src = url;
+        const ph = document.getElementById('screen-placeholder');
+        if (img) {
+          img.src = url;
+          img.classList.remove('hidden');
+        }
+        if (ph) ph.classList.add('hidden');
       }
       return;
     }
@@ -1492,6 +1526,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     if (state.terminal?.active) {
       openTerminalDrawer();
     } else if (room.isOwner && state.host?.capabilities?.term) {
+      state.pendingOpenTerm = true;
       await sendScreenFrame({ kind: 'host_start_term', hostId: state.host.hostId });
       showToast('Starting remote terminal...');
     }
@@ -1501,6 +1536,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     if (state.screen?.active) {
       openScreenDrawer();
     } else if (room.isOwner && state.host?.capabilities?.screen) {
+      state.pendingOpenScreen = true;
       await sendScreenFrame({ kind: 'host_start_screen', hostId: state.host.hostId });
       showToast('Starting remote screen share...');
     }

@@ -1049,12 +1049,14 @@ async function opScreen({ mode = 'ro', fps = 4, maxWidth = 1280, quality = 65, t
     }
   })();
 
+  let reportedCaptureError = false;
   try {
     while (running) {
       const t0 = Date.now();
       try {
         const buf = await captureScreenFrame(tmpFile, maxWidth, quality, testFrame);
         if (buf && buf.length > 0) {
+          reportedCaptureError = false;
           const hash = createHash('sha256').update(buf).digest('hex');
           if (hash !== lastHash) {
             lastHash = hash;
@@ -1062,8 +1064,15 @@ async function opScreen({ mode = 'ro', fps = 4, maxWidth = 1280, quality = 65, t
             await sendScreen({ kind: 'screen_frame', mime: 'image/jpeg', data: lastFrameB64 });
           }
         }
-      } catch {
-        // Retry on transient capture error
+      } catch (err) {
+        if (!reportedCaptureError) {
+          reportedCaptureError = true;
+          const detail =
+            process.platform === 'darwin'
+              ? 'Screen capture failed on macOS. Grant Screen Recording permission to the host app/terminal in System Settings → Privacy & Security → Screen & System Audio Recording.'
+              : `Screen capture failed: ${err instanceof Error ? err.message : String(err)}`;
+          await sendScreen({ kind: 'screen_error', error: detail });
+        }
       }
       const waitMs = Math.max(50, intervalMs - (Date.now() - t0));
       if (running) await new Promise((r) => setTimeout(r, waitMs));
