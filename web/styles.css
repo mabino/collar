@@ -23,6 +23,8 @@ html, body {
   margin: 0;
   padding: 0;
   height: 100%;
+  width: 100%;
+  overflow-x: hidden;
   background: var(--bg);
   color: var(--text);
   font-family: var(--sans);
@@ -94,12 +96,13 @@ button {
 
 .input {
   width: 100%;
+  min-width: 0;
   padding: 12px 14px;
   border-radius: 10px;
   border: 1px solid var(--border);
   background: var(--bg);
   color: var(--text);
-  font-size: 15px;
+  font-size: 16px;
   outline: none;
 }
 
@@ -166,26 +169,31 @@ button {
   display: flex;
   flex-direction: column;
   height: 100dvh;
+  width: 100%;
   max-width: 780px;
   margin: 0 auto;
   border-left: 1px solid var(--border);
   border-right: 1px solid var(--border);
   background: var(--bg);
+  overflow: hidden;
 }
 
 .room-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 12px 16px;
+  padding: 12px 14px;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
-  gap: 12px;
+  gap: 8px;
   position: relative;
+  min-width: 0;
 }
 
 .room-title-wrap {
+  flex: 1;
   min-width: 0;
+  overflow: hidden;
   cursor: pointer;
 }
 
@@ -251,7 +259,8 @@ button {
 .header-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 .icon-btn {
@@ -570,13 +579,21 @@ details.mcp-details summary {
 .composer {
   display: flex;
   gap: 8px;
-  padding: 12px 16px;
+  padding: 10px 12px;
+  padding-bottom: max(10px, env(safe-area-inset-bottom));
   background: var(--surface);
   border-top: 1px solid var(--border);
+  width: 100%;
+  min-width: 0;
 }
 
 .composer input {
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.composer button {
+  flex-shrink: 0;
 }
 
 /* Modals */

@@ -13,6 +13,7 @@ import { generateQrSvg } from './qr.js';
 const STORAGE_KEY = 'collar.rooms.v1';
 const DEVICE_KEY = 'collar.device.v1';
 const CREATE_TOKEN_KEY = 'collar.createToken.v1';
+const PROFILE_NAME_KEY = 'collar.profileName.v1';
 const BASE = (window.__COLLAR_BASE_PATH__ || '').replace(/\/+$/, '');
 const BASE_ORIGIN = `${window.location.origin}${BASE}`;
 const HOME_HREF = `${BASE}/`;
@@ -179,7 +180,7 @@ async function renderLanding() {
                  <label class="field-label" for="room-name-input">Room name</label>
                  <input id="room-name-input" class="input" type="text" placeholder="great-experimental-room" required maxlength="64" autocomplete="off" />
                  <label class="field-label" for="owner-name-input" style="margin-top: 12px;">Your display name (optional)</label>
-                 <input id="owner-name-input" class="input" type="text" placeholder="You" maxlength="40" autocomplete="off" />
+                 <input id="owner-name-input" class="input" type="text" value="${escapeHtml(localStorage.getItem(PROFILE_NAME_KEY) || '')}" placeholder="You" maxlength="40" autocomplete="off" />
                  ${
                    needsPasscode
                      ? `<label class="field-label" for="create-token-input" style="margin-top: 12px;">Creation passcode</label>
@@ -303,6 +304,8 @@ async function renderLanding() {
         else localStorage.removeItem(CREATE_TOKEN_KEY);
       }
 
+      const ownerNameInput = document.getElementById('owner-name-input').value.trim();
+      if (ownerNameInput) localStorage.setItem(PROFILE_NAME_KEY, ownerNameInput);
       const device = getDeviceInfo();
       saveRoomRecord({
         roomId: data.id,
@@ -331,11 +334,13 @@ async function initRoomView(roomId) {
   let ownerFingerprint = '';
   let pairedIdentity = null;
   let pairedRoomName = '';
+  let pairedOwnerName = '';
 
   if (rawHash.startsWith('pair=')) {
     const params = new URLSearchParams(rawHash);
     const pairVal = params.get('pair') || '';
     pairedRoomName = params.get('name') || '';
+    pairedOwnerName = params.get('owner') || '';
     const [sec, pub, seed] = pairVal.split('.');
     if (sec && pub && seed) {
       roomSecret = sec;
@@ -352,13 +357,18 @@ async function initRoomView(roomId) {
 
   const savedMap = loadRoomsMap();
   let room = savedMap[roomId];
+  let shouldPromptName = false;
+  const savedProfileName = localStorage.getItem(PROFILE_NAME_KEY) || '';
 
   if (pairedIdentity) {
     const device = getDeviceInfo();
+    const resolvedName = pairedOwnerName || room?.displayName || savedProfileName || '';
+    if (resolvedName) localStorage.setItem(PROFILE_NAME_KEY, resolvedName);
+    else shouldPromptName = true;
     room = {
       roomId,
       roomName: pairedRoomName || room?.roomName || `room-${roomId.slice(0, 6)}`,
-      displayName: room?.displayName || 'Owner',
+      displayName: resolvedName || 'Owner',
       roomSecret,
       ownerFingerprint,
       isOwner: true,
@@ -375,10 +385,11 @@ async function initRoomView(roomId) {
     }
     const guestIdentity = await generateEd25519Identity();
     const device = getDeviceInfo();
+    shouldPromptName = true;
     room = {
       roomId,
       roomName: `room-${roomId.slice(0, 6)}`,
-      displayName: 'Guest',
+      displayName: savedProfileName || 'Guest',
       roomSecret,
       ownerFingerprint,
       isOwner: false,
@@ -390,6 +401,13 @@ async function initRoomView(roomId) {
   } else {
     roomSecret = room.roomSecret;
     ownerFingerprint = room.ownerFingerprint;
+    if (room.displayName === 'Owner' || room.displayName === 'Guest') {
+      if (savedProfileName) {
+        room.displayName = savedProfileName;
+      } else {
+        shouldPromptName = true;
+      }
+    }
     room.updatedAt = Date.now();
     saveRoomRecord(room);
   }
@@ -1539,12 +1557,42 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     document.getElementById('active-modal')?.remove();
   }
 
+  function showNamePromptModal() {
+    openModal(
+      'Identify yourself',
+      `
+        <p style="font-size:13px;color:var(--muted);margin:0 0 12px;">
+          Choose the display name shown next to your messages in this room.
+        </p>
+        <form id="identify-form" style="display:flex;flex-direction:column;gap:10px;">
+          <input id="identify-name-input" class="input" type="text" value="${escapeHtml(room.displayName === 'Owner' || room.displayName === 'Guest' ? '' : room.displayName)}" placeholder="Your name (e.g. Michael)" required maxlength="40" autocomplete="name" />
+          <button class="btn btn-primary" type="submit">Continue</button>
+        </form>
+      `
+    );
+    document.getElementById('identify-name-input')?.focus();
+    document.getElementById('identify-form')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const val = document.getElementById('identify-name-input').value.trim();
+      if (!val) return;
+      room.displayName = val;
+      localStorage.setItem(PROFILE_NAME_KEY, val);
+      saveRoomRecord(room);
+      closeModal();
+      showToast(`Signed in as ${val}`);
+    });
+  }
+
   function showDetailsModal() {
     openModal(
       `${room.roomName} (you)`,
       `
         <div style="display:flex;flex-direction:column;gap:12px;">
           <div><span class="badge ${room.isOwner ? 'badge-ok' : ''}">${room.isOwner ? 'Owner' : 'Guest'}</span></div>
+          <form id="rename-self-form" style="display:flex;gap:8px;align-items:center;">
+            <input id="rename-self-input" class="input" style="padding:8px 10px;" type="text" value="${escapeHtml(room.displayName || '')}" placeholder="Your display name" maxlength="40" required />
+            <button class="btn btn-secondary" type="submit" style="padding:8px 12px;">Save</button>
+          </form>
           <div>
             <div class="field-label">Key fingerprint</div>
             <div class="fingerprint">${escapeHtml(formatFingerprint(ownerFingerprint))}</div>
@@ -1555,6 +1603,15 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         </div>
       `
     );
+    document.getElementById('rename-self-form')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const val = document.getElementById('rename-self-input').value.trim();
+      if (!val) return;
+      room.displayName = val;
+      localStorage.setItem(PROFILE_NAME_KEY, val);
+      saveRoomRecord(room);
+      showToast(`Display name updated to ${val}`);
+    });
   }
 
   function showPhoneQrModal() {
@@ -1562,9 +1619,13 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       showToast('Only the room owner can pair phone devices');
       return;
     }
+    const ownerParam =
+      room.displayName && room.displayName !== 'Owner'
+        ? `&owner=${encodeURIComponent(room.displayName)}`
+        : '';
     const pairUrl = `${BASE_ORIGIN}/r/${roomId}#pair=${encodeURIComponent(
       `${roomSecret}.${room.identity.pubKey}.${room.identity.privSeed}`
-    )}&name=${encodeURIComponent(room.roomName)}`;
+    )}&name=${encodeURIComponent(room.roomName)}${ownerParam}`;
     const svg = generateQrSvg(pairUrl);
     openModal(
       'Use on your phone',
@@ -1872,6 +1933,27 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
 
   renderStream();
   connectWs();
+  if (shouldPromptName) {
+    // Check if the user is already authenticated via SSO before prompting for a name
+    try {
+      const cfgRes = await fetch(`${BASE}/api/config`, { cache: 'no-store' });
+      if (cfgRes.ok) {
+        const cfg = await cfgRes.json();
+        if (cfg.authEmail) {
+          const derived = cfg.authEmail.split('@')[0];
+          room.displayName = derived;
+          localStorage.setItem(PROFILE_NAME_KEY, derived);
+          saveRoomRecord(room);
+          shouldPromptName = false;
+        }
+      }
+    } catch {
+      // Not SSO-authenticated; fall through to name prompt
+    }
+    if (shouldPromptName) {
+      showNamePromptModal();
+    }
+  }
 }
 
 // ─── Router ──────────────────────────────────────────────────────────────────

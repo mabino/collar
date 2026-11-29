@@ -160,11 +160,11 @@ function buildMatrix(version, codewords) {
     setFunc(i, 6, i % 2 === 0);
   }
 
-  // Alignment patterns
+  // Alignment patterns (skip only the 3 corners overlapping finder patterns)
   const align = VERSION_TABLE[version][4];
   for (const r of align) {
     for (const c of align) {
-      if (isFunc[r][c]) continue;
+      if ((r <= 8 && c <= 8) || (r <= 8 && c >= size - 8) || (r >= size - 8 && c <= 8)) continue;
       for (let dr = -2; dr <= 2; dr++) {
         for (let dc = -2; dc <= 2; dc++) {
           const dist = Math.max(Math.abs(dr), Math.abs(dc));
@@ -185,10 +185,12 @@ function buildMatrix(version, codewords) {
     if (!isFunc[size - 1 - i][8]) setFunc(size - 1 - i, 8, false);
   }
 
-  // Version info for version >= 7
+  // Version info for version >= 7 (ISO/IEC 18004 BCH(18,6) with generator 0x1f25)
   if (version >= 7) {
-    let rem = version;
-    for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1f25);
+    let rem = version << 12;
+    for (let i = 17; i >= 12; i--) {
+      if ((rem >>> i) & 1) rem ^= 0x1f25 << (i - 12);
+    }
     const bits = (version << 12) | rem;
     for (let i = 0; i < 18; i++) {
       const dark = ((bits >>> i) & 1) === 1;
@@ -222,10 +224,12 @@ function buildMatrix(version, codewords) {
     }
   }
 
-  // Format bits for EC Level L (01) and Mask 0 (000) => data = 0b01000 = 8
+  // Format bits for EC Level L (01) and Mask 0 (000) => BCH(15,5) with generator 0x537, XOR 0x5412 => 0x77c4
   const fmtData = (0b01 << 3) | 0;
-  let rem = fmtData;
-  for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >>> 9) * 0x537);
+  let rem = fmtData << 10;
+  for (let i = 14; i >= 10; i--) {
+    if ((rem >>> i) & 1) rem ^= 0x537 << (i - 10);
+  }
   const fmtBits = ((fmtData << 10) | rem) ^ 0x5412;
 
   for (let i = 0; i <= 5; i++) setFunc(8, i, ((fmtBits >>> (14 - i)) & 1) === 1);
