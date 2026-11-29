@@ -24,7 +24,7 @@ Open `http://localhost:8787` (use HTTPS via Caddy, Nginx, or Tailscale Serve for
 
 ## Usage Example
 
-1. **Create a room** in the web UI (e.g., `deploy-bot`). Copy the generated agent prompt or scan **Use on your phone** to open it on mobile.
+1. **Create a room** in the web UI (e.g., `deploy-bot`). Copy the generated agent prompt or use **Use on another device** (QR code or pairing link) to open it on your phone or another computer.
 2. **Connect your agent** (zero-dependency single file):
    ```sh
    curl -fsSO http://localhost:8787/collar.mjs

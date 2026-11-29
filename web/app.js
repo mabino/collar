@@ -312,6 +312,7 @@ async function renderLanding() {
                              : `<div style="flex:1;min-width:0;">
                                   <strong style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(r.roomName)}</strong>
                                   <div style="font-size: 12px; color: var(--muted);">${escapeHtml(sub)}</div>
+                                  <div style="font-size: 12px; color: var(--muted); margin-top: 4px;">The room key stays on the device that created this room. Open the room there, then use Copy Link to join, or Use on another device to add this device as owner.</div>
                                 </div>`
                          }
                          ${
@@ -1766,7 +1767,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
 
   function showPhoneQrModal() {
     if (!room.isOwner) {
-      showToast('Only the room owner can pair phone devices');
+      showToast('Only the room owner can pair other devices');
       return;
     }
     const ownerParam =
@@ -1778,10 +1779,10 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     )}&name=${encodeURIComponent(room.roomName)}${ownerParam}`;
     const svg = generateQrSvg(pairUrl);
     openModal(
-      'Use on your phone',
+      'Use on another device',
       `
         <p style="font-size:13px;color:var(--muted);margin:0;">
-          Scan this QR code with your phone or tablet camera. It transfers your encrypted room key and owner identity locally without touching the server.
+          Scan this QR code with your phone or tablet camera, or copy the pairing link and open it in a browser on another computer. It transfers your encrypted room key and owner identity without touching the server, so only send the link over a private channel.
         </p>
         <div class="qr-wrap">${svg}</div>
         <button class="btn btn-secondary btn-full" id="copy-pair-link-btn">Copy pairing link</button>
@@ -1972,7 +1973,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         <div class="menu-dropdown hidden" id="room-menu">
           <button class="menu-item" data-menu="agents">Connected agents</button>
           <button class="menu-item" data-menu="invite">Invite a friend</button>
-          <button class="menu-item" data-menu="phone">Use on your phone</button>
+          <button class="menu-item" data-menu="phone">Use on another device</button>
           <button class="menu-item" data-menu="devices">Your devices</button>
           <button class="menu-item" data-menu="agent">Bring in an agent</button>
           <button class="menu-item" data-menu="notify">Turn on notifications</button>
