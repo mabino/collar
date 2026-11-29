@@ -134,6 +134,69 @@ function verifyAndDecrypt(state, envelope) {
   }
 }
 
+// ─── Replay & Type-Binding Checks ────────────────────────────────────────────
+// The relay is untrusted: anyone who knows a room id can re-post a captured, validly
+// signed envelope. Each consumer therefore rejects envelopes whose payload kind does
+// not match the channel they arrived on, whose signature was already seen, or whose
+// signed timestamp is stale.
+
+const EPHEMERAL_MAX_AGE_MS = 2 * 60_000;
+const STORED_MAX_SKEW_MS = 10 * 60_000;
+const SEEN_SIG_LIMIT = 2000;
+const liveSeenSigs = new Set();
+
+function isEphemeralKind(kind) {
+  return kind === 'presence' || /^(term|screen|host)_/.test(String(kind || ''));
+}
+
+function acceptEnvelope(state, dec, { history = false } = {}) {
+  const { payload, envelope } = dec;
+  const ephemeralType = envelope.type === 'term' || envelope.type === 'screen' || envelope.type === 'presence';
+  if (isEphemeralKind(payload.kind) !== ephemeralType) return false;
+
+  const sigKey = String(envelope.signature || '').slice(0, 43);
+  if (!sigKey || liveSeenSigs.has(sigKey)) return false;
+  if (!ephemeralType && Array.isArray(state.seenSigs) && state.seenSigs.includes(sigKey)) return false;
+
+  const ts = Number(payload.ts);
+  if (!Number.isFinite(ts)) return false;
+  if (ephemeralType) {
+    if (Math.abs(Date.now() - ts) > EPHEMERAL_MAX_AGE_MS) return false;
+  } else {
+    if (envelope.createdAt && envelope.createdAt - ts > STORED_MAX_SKEW_MS) return false;
+    if (!history && state.joinedAt && ts < state.joinedAt - STORED_MAX_SKEW_MS) return false;
+  }
+
+  liveSeenSigs.add(sigKey);
+  if (liveSeenSigs.size > SEEN_SIG_LIMIT * 5) liveSeenSigs.delete(liveSeenSigs.values().next().value);
+  if (!ephemeralType) {
+    state.seenSigs = Array.isArray(state.seenSigs) ? state.seenSigs : [];
+    state.seenSigs.push(sigKey);
+    if (state.seenSigs.length > SEEN_SIG_LIMIT) state.seenSigs.splice(0, state.seenSigs.length - SEEN_SIG_LIMIT);
+  }
+  return true;
+}
+
+// Strip control characters, Unicode line/paragraph separators, and bidi overrides so a sender
+// cannot forge extra output lines or reorder text to impersonate a trusted label.
+// eslint-disable-next-line no-control-regex
+const UNSAFE_CHARS_RE = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u200B-\u200F\u2028-\u202E\u2060-\u2069\uFEFF]/g;
+
+function sanitizeName(raw) {
+  return String(raw ?? '')
+    .replace(/[\t\n]/g, ' ')
+    .replace(UNSAFE_CHARS_RE, '')
+    .replace(/\[(owner|allowed|unverified[^\]]*)\]/gi, '($1)')
+    .trim()
+    .slice(0, 40);
+}
+
+function sanitizeTextLines(raw) {
+  return String(raw ?? '')
+    .split(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/)
+    .map((l) => l.replace(UNSAFE_CHARS_RE, ''));
+}
+
 // ─── State & URL Parsing ─────────────────────────────────────────────────────
 
 function detectDefaultAgentName() {
@@ -298,13 +361,12 @@ function formatLine(state, decrypted) {
   const { payload, senderFingerprint, envelope } = decrypted;
   const time = formatTime(envelope.createdAt);
   const label = getTrustLabel(state, senderFingerprint, payload.senderRole);
-  const name = (payload.senderName || senderFingerprint.slice(0, 8)).replace(/[\r\n]+/g, ' ');
+  const name = sanitizeName(payload.senderName) || senderFingerprint.slice(0, 8);
   const directed =
     payload.to === state.identity.fingerprint && !isTrusted(state, senderFingerprint)
       ? ', to you'
       : '';
-  const text = String(payload.text ?? '');
-  const lines = text.split(/\r?\n/);
+  const lines = sanitizeTextLines(payload.text);
   const first = `${time}  ${label} ${name}${directed}: ${lines[0]}`;
   if (lines.length === 1) return first;
   const rest = lines.slice(1).map((l) => `       | ${l}`);
@@ -441,6 +503,8 @@ async function opJoin(rawUrl, name) {
     identity,
     lastSeq: existing && existing.roomId === parsed.roomId ? existing.lastSeq || 0 : 0,
     allowed: existing && existing.roomId === parsed.roomId ? existing.allowed || [] : [],
+    seenSigs: existing && existing.roomId === parsed.roomId ? existing.seenSigs || [] : [],
+    joinedAt: existing && existing.roomId === parsed.roomId && existing.joinedAt ? existing.joinedAt : Date.now(),
   };
 
   // Verify room exists and owner fingerprint matches server record
@@ -456,7 +520,7 @@ async function opJoin(rawUrl, name) {
   const hist = await apiRequest(state, 'GET', `/api/rooms/${state.roomId}/messages?after=${state.lastSeq}&limit=500`);
   for (const env of hist.messages || []) {
     const dec = verifyAndDecrypt(state, env);
-    if (dec) updateAllowedList(state, dec);
+    if (dec && acceptEnvelope(state, dec, { history: true })) updateAllowedList(state, dec);
     if (env.seq > state.lastSeq) state.lastSeq = env.seq;
   }
 
@@ -788,7 +852,7 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
           }
           if (evt.event !== 'term') continue;
           const dec = verifyAndDecrypt(state, evt.data);
-          if (!dec) continue;
+          if (!dec || !acceptEnvelope(state, dec)) continue;
           if (dec.senderFingerprint === state.identity.fingerprint) continue;
           const p = dec.payload;
           if (p.sessionId && p.sessionId !== sessionId) continue;
@@ -806,6 +870,7 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
             }
           } else if (
             p.kind === 'term_in' &&
+            p.sessionId === sessionId &&
             mode === 'rw' &&
             dec.senderFingerprint === state.ownerFingerprint &&
             typeof p.data === 'string'
@@ -813,6 +878,7 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
             writePtyIn(Buffer.from(p.data, 'base64'));
           } else if (
             p.kind === 'term_resize' &&
+            p.sessionId === sessionId &&
             mode === 'rw' &&
             dec.senderFingerprint === state.ownerFingerprint
           ) {
@@ -1087,7 +1153,7 @@ async function opScreen({ mode = 'ro', fps = 4, maxWidth = 1280, quality = 65, t
           }
           if (evt.event !== 'screen') continue;
           const dec = verifyAndDecrypt(state, evt.data);
-          if (!dec) continue;
+          if (!dec || !acceptEnvelope(state, dec)) continue;
           if (dec.senderFingerprint === state.identity.fingerprint) continue;
           const p = dec.payload;
           if (p.sessionId && p.sessionId !== sessionId) continue;
@@ -1099,6 +1165,7 @@ async function opScreen({ mode = 'ro', fps = 4, maxWidth = 1280, quality = 65, t
             }
           } else if (
             p.kind === 'screen_input' &&
+            p.sessionId === sessionId &&
             mode === 'rw' &&
             dec.senderFingerprint === state.ownerFingerprint
           ) {
@@ -1269,7 +1336,7 @@ async function opHost({ allowTerm = true, allowScreen = false, rw = false, fps =
           }
           if (evt.event !== 'screen' && evt.event !== 'term' && evt.event !== 'message') continue;
           const dec = verifyAndDecrypt(state, evt.data);
-          if (!dec) continue;
+          if (!dec || !acceptEnvelope(state, dec)) continue;
           if (dec.senderFingerprint === state.identity.fingerprint) continue;
           const p = dec.payload;
 
@@ -1448,7 +1515,7 @@ async function opAttach(rawUrl, { ro = false, headless = false } = {}) {
           }
           if (evt.event !== 'term' && evt.event !== 'screen') continue;
           const dec = verifyAndDecrypt(state, evt.data);
-          if (!dec) continue;
+          if (!dec || !acceptEnvelope(state, dec)) continue;
           if (dec.senderFingerprint === state.identity.fingerprint) continue;
           const p = dec.payload;
 
@@ -1516,17 +1583,27 @@ async function opInbox() {
   const state = loadState();
   const res = await apiRequest(state, 'GET', `/api/rooms/${state.roomId}/messages?after=${state.lastSeq}&limit=500`);
   const lines = [];
+  let untrustedHidden = 0;
   let maxSeq = state.lastSeq;
 
   for (const env of res.messages || []) {
     if (env.seq > maxSeq) maxSeq = env.seq;
     const dec = verifyAndDecrypt(state, env);
-    if (!dec) continue;
+    if (!dec || !acceptEnvelope(state, dec)) continue;
     updateAllowedList(state, dec);
     if (dec.senderFingerprint === state.identity.fingerprint) continue;
     if (dec.payload.kind === 'say' || dec.payload.kind === 'stop' || dec.payload.kind === 'answer') {
+      if (!isTrusted(state, dec.senderFingerprint)) {
+        untrustedHidden++;
+        continue;
+      }
       lines.push(formatLine(state, dec));
     }
+  }
+  if (untrustedHidden > 0) {
+    lines.push(
+      `(${untrustedHidden} message(s) from unverified senders withheld; the owner can Allow a sender to let you read them.)`
+    );
   }
 
   state.lastSeq = maxSeq;
@@ -1584,7 +1661,7 @@ async function opAskOrApprove({ mode, text, options, detail, careful, timeoutMs 
         saveState(state);
       }
       const dec = verifyAndDecrypt(state, env);
-      if (!dec) continue;
+      if (!dec || !acceptEnvelope(state, dec)) continue;
       updateAllowedList(state, dec);
       if (dec.senderFingerprint === state.identity.fingerprint) continue;
       if (!isTrusted(state, dec.senderFingerprint)) continue;
@@ -1663,7 +1740,7 @@ async function opWait(durationMs) {
           if (env.seq > afterSeq) afterSeq = env.seq;
 
           const dec = verifyAndDecrypt(state, env);
-          if (!dec) continue;
+          if (!dec || !acceptEnvelope(state, dec)) continue;
           updateAllowedList(state, dec);
           if (dec.senderFingerprint === state.identity.fingerprint) {
             state.lastSeq = afterSeq;
@@ -1708,10 +1785,13 @@ async function opWait(durationMs) {
             }
           }
 
+          // Only the pinned owner and owner-allowed members can wake the agent. Messages from
+          // unverified members (even when @-addressed to this agent) are never delivered as
+          // instructions; the owner must Allow the sender first.
           if (
             (dec.payload.kind === 'say' || dec.payload.kind === 'answer') &&
             !directedToOther &&
-            (trusted || directedToMe)
+            trusted
           ) {
             state.lastSeq = afterSeq;
             saveState(state);

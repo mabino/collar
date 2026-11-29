@@ -193,6 +193,74 @@ export class CollarDB {
     };
   }
 
+  hasSignature(roomId: string, signature: string): boolean {
+    return Boolean(
+      this.db
+        .prepare('SELECT 1 FROM messages WHERE room_id = ? AND signature = ? LIMIT 1')
+        .get(roomId, signature)
+    );
+  }
+
+  /**
+   * Keeps a room within its storage quota by deleting its oldest messages.
+   * Returns the number of messages removed.
+   */
+  enforceRoomQuota(roomId: string, maxMessages: number, maxBytes: number): number {
+    let removed = 0;
+    const tx = this.db.transaction(() => {
+      if (maxMessages > 0) {
+        removed += this.db
+          .prepare(
+            `DELETE FROM messages WHERE room_id = ? AND seq <= (
+               SELECT seq FROM messages WHERE room_id = ? ORDER BY seq DESC LIMIT 1 OFFSET ?
+             )`
+          )
+          .run(roomId, roomId, maxMessages).changes;
+      }
+      if (maxBytes > 0) {
+        const row = this.db
+          .prepare('SELECT COALESCE(SUM(LENGTH(ciphertext)), 0) AS bytes FROM messages WHERE room_id = ?')
+          .get(roomId) as { bytes: number };
+        let excess = row.bytes - maxBytes;
+        if (excess > 0) {
+          const oldest = this.db
+            .prepare('SELECT seq, LENGTH(ciphertext) AS len FROM messages WHERE room_id = ? ORDER BY seq ASC')
+            .all(roomId) as Array<{ seq: number; len: number }>;
+          let cutoff = 0;
+          for (const r of oldest) {
+            cutoff = r.seq;
+            excess -= r.len;
+            if (excess <= 0) break;
+          }
+          removed += this.db
+            .prepare('DELETE FROM messages WHERE room_id = ? AND seq <= ?')
+            .run(roomId, cutoff).changes;
+        }
+      }
+    });
+    tx();
+    return removed;
+  }
+
+  deletePushSubscriptionsWhere(predicate: (endpoint: string) => boolean): number {
+    const rows = this.db.prepare('SELECT id, endpoint FROM push_subscriptions').all() as Array<{
+      id: number;
+      endpoint: string;
+    }>;
+    const del = this.db.prepare('DELETE FROM push_subscriptions WHERE id = ?');
+    let n = 0;
+    const tx = this.db.transaction(() => {
+      for (const r of rows) {
+        if (predicate(r.endpoint)) {
+          del.run(r.id);
+          n++;
+        }
+      }
+    });
+    tx();
+    return n;
+  }
+
   pruneExpiredRooms(ttlMs: number, now = Date.now()): string[] {
     if (ttlMs <= 0) return [];
     const cutoff = now - ttlMs;

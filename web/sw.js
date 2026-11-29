@@ -49,6 +49,36 @@ function getRoomKeyRecord(roomId) {
   });
 }
 
+function b64uEncode(bytes) {
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+// Verify the sender's Ed25519 signature over sha256(roomId \n iv \n ciphertext), mirroring the
+// relay and web client, and return the sender fingerprint (first 12 bytes of sha256(pubkey)).
+async function verifyEnvelope(roomId, envelope) {
+  const rawPub = b64uDecode(envelope.senderPubKey || '');
+  const sig = b64uDecode(envelope.signature || '');
+  if (rawPub.length !== 32 || sig.length !== 64) throw new Error('bad key or signature');
+  const pubKey = await crypto.subtle.importKey('raw', rawPub, { name: 'Ed25519' }, false, ['verify']);
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    textEnc.encode(`${roomId}\n${envelope.iv}\n${envelope.ciphertext}`)
+  );
+  const ok = await crypto.subtle.verify({ name: 'Ed25519' }, pubKey, sig, digest);
+  if (!ok) throw new Error('invalid signature');
+  const fpDigest = new Uint8Array(await crypto.subtle.digest('SHA-256', rawPub));
+  return b64uEncode(fpDigest.subarray(0, 12));
+}
+
+// Strip control characters, line separators, and bidi overrides from display strings.
+// eslint-disable-next-line no-control-regex
+const UNSAFE_CHARS_RE = /[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u2028-\u202E\u2060-\u2069\uFEFF]/g;
+function cleanDisplay(str, max) {
+  return String(str ?? '').replace(UNSAFE_CHARS_RE, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
 async function decryptEnvelope(roomId, roomSecret, envelope) {
   const ikm = b64uDecode(roomSecret);
   const baseKey = await crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveKey']);
@@ -75,9 +105,11 @@ async function decryptEnvelope(roomId, roomSecret, envelope) {
   return JSON.parse(textDec.decode(plainBuf));
 }
 
-function summarizePayload(payload) {
-  const sender = payload.senderName || (payload.senderRole === 'agent' ? 'Agent' : 'Member');
-  const rawText = String(payload.text || '').replace(/\s+/g, ' ').trim();
+function summarizePayload(payload, isOwner) {
+  const name = cleanDisplay(payload.senderName, 40) || (payload.senderRole === 'agent' ? 'Agent' : 'Member');
+  // Label by verified key, like the room UI: only the pinned owner key is shown unlabeled.
+  const sender = isOwner ? name : `${name} (${payload.senderRole === 'agent' ? 'agent' : 'unverified'})`;
+  const rawText = cleanDisplay(payload.text, 400);
   const preview = rawText.length > 160 ? `${rawText.slice(0, 157)}…` : rawText;
 
   if (payload.kind === 'ask') {
@@ -121,8 +153,9 @@ self.addEventListener('push', (event) => {
           }
           if (data.envelope && rec.roomSecret) {
             try {
+              const senderFingerprint = await verifyEnvelope(roomId, data.envelope);
               const payload = await decryptEnvelope(roomId, rec.roomSecret, data.envelope);
-              const summary = summarizePayload(payload);
+              const summary = summarizePayload(payload, senderFingerprint === rec.ownerFingerprint);
               title = rec.roomName ? `${rec.roomName} · ${summary.sender}` : summary.sender;
               body = summary.body;
             } catch {

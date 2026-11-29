@@ -14,7 +14,45 @@ const STORAGE_KEY = 'collar.rooms.v1';
 const DEVICE_KEY = 'collar.device.v1';
 const CREATE_TOKEN_KEY = 'collar.createToken.v1';
 const PROFILE_NAME_KEY = 'collar.profileName.v1';
-const BASE = (window.__COLLAR_BASE_PATH__ || '').replace(/\/+$/, '');
+// Download collar.mjs and refuse to continue unless it matches the SHA-256 this page was served with.
+function clientDownloadCommand() {
+  const fetchCmd = `curl -fsSO ${BASE_ORIGIN}/collar.mjs`;
+  if (!CLIENT_SHA256) return fetchCmd;
+  return `${fetchCmd} && node -e 'const h=require("crypto").createHash("sha256").update(require("fs").readFileSync("collar.mjs")).digest("hex");if(h!=="${CLIENT_SHA256}"){console.error("collar.mjs checksum mismatch: "+h);process.exit(1)}'`;
+}
+
+// ─── Replay & type-binding checks (the relay is untrusted) ───────────────────
+const EPHEMERAL_MAX_AGE_MS = 2 * 60_000;
+const STORED_MAX_SKEW_MS = 10 * 60_000;
+
+function isEphemeralKind(kind) {
+  return kind === 'presence' || /^(term|screen|host)_/.test(String(kind || ''));
+}
+
+// Accept a decrypted envelope only if its payload kind matches the channel it arrived on,
+// its signature has not been seen before, and its signed timestamp is plausible.
+function acceptEnvelope(dec, seenSignatures) {
+  const { payload, envelope } = dec;
+  const ephemeralType = envelope.type === 'term' || envelope.type === 'screen' || envelope.type === 'presence';
+  if (isEphemeralKind(payload.kind) !== ephemeralType) return false;
+  if (seenSignatures.has(envelope.signature)) return false;
+  const ts = Number(payload.ts);
+  if (ephemeralType) {
+    if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > EPHEMERAL_MAX_AGE_MS) return false;
+  } else if (Number.isFinite(ts) && envelope.createdAt && envelope.createdAt - ts > STORED_MAX_SKEW_MS) {
+    return false;
+  }
+  seenSignatures.add(envelope.signature);
+  if (seenSignatures.size > 20000) seenSignatures.delete(seenSignatures.values().next().value);
+  return true;
+}
+
+function readMeta(name) {
+  const value = document.querySelector(`meta[name="${name}"]`)?.getAttribute('content') || '';
+  return value.startsWith('{{') ? '' : value;
+}
+const BASE = readMeta('collar-base-path').replace(/\/+$/, '');
+const CLIENT_SHA256 = /^[0-9a-f]{64}$/.test(readMeta('collar-client-sha256')) ? readMeta('collar-client-sha256') : '';
 const BASE_ORIGIN = `${window.location.origin}${BASE}`;
 const HOME_HREF = `${BASE}/`;
 
@@ -499,6 +537,7 @@ async function initRoomView(roomId) {
     canonicalUrl,
     messages: [],
     seenIds: new Set(),
+    seenSignatures: new Set(),
     answeredIds: new Set(),
     allowed: new Set(),
     agents: new Map(), // fingerprint -> { name, state, lastSeen }
@@ -1184,9 +1223,9 @@ async function initRoomView(roomId) {
   }
 
   function agentPromptText() {
-    return `Join my Collar room so I can message you from my phone. Run this (it downloads one file, collar.mjs, with no dependencies, then joins):
+    return `Join my Collar room so I can message you from my phone. Run this (it downloads one file, collar.mjs, with no dependencies, checks its SHA-256, then joins):
 
-curl -fsSO ${BASE_ORIGIN}/collar.mjs && node collar.mjs join "${canonicalUrl}"
+${clientDownloadCommand()} && node collar.mjs join "${canonicalUrl}"
 
 Then do what it prints to stay reachable without tying up this session, and act on what I say there. Guide: ${BASE_ORIGIN}/agents.md`;
   }
@@ -1207,7 +1246,7 @@ Then do what it prints to stay reachable without tying up this session, and act 
         <details class="mcp-details">
           <summary>Prefer MCP?</summary>
           <p style="font-size: 13px; color: var(--muted); margin: 10px 0 8px;">Save the client, then add it:</p>
-          <div class="prompt-box">curl -fsSO ${BASE_ORIGIN}/collar.mjs
+          <div class="prompt-box">${escapeHtml(clientDownloadCommand())}
 claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
           <p style="font-size: 13px; color: var(--muted); margin: 0;">Then ask your agent to call <code>collar_join</code> with this room's link.</p>
         </details>
@@ -2144,17 +2183,17 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         }
         if (frame.event === 'term') {
           const dec = await verifyAndDecrypt({ roomId, roomSecret, envelope: frame.data });
-          if (dec) handleTermFrame(dec);
+          if (dec && acceptEnvelope(dec, state.seenSignatures)) handleTermFrame(dec);
           return;
         }
         if (frame.event === 'screen') {
           const dec = await verifyAndDecrypt({ roomId, roomSecret, envelope: frame.data });
-          if (dec) handleScreenFrame(dec);
+          if (dec && acceptEnvelope(dec, state.seenSignatures)) handleScreenFrame(dec);
           return;
         }
         if (frame.event === 'message' || frame.event === 'presence') {
           const dec = await verifyAndDecrypt({ roomId, roomSecret, envelope: frame.data });
-          if (dec) handleDecrypted(dec, frame.event === 'presence');
+          if (dec && acceptEnvelope(dec, state.seenSignatures)) handleDecrypted(dec, frame.event === 'presence');
         }
       } catch {
         // ignore malformed frames
@@ -2192,6 +2231,76 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
   }
 }
 
+// ─── Room import (one-time migration from a previous origin) ────────────────
+// A previous deployment's page hands its saved rooms over in the URL fragment (never sent to
+// any server). Records are validated, never overwrite existing rooms, and need confirmation.
+
+const B64U_RE = /^[A-Za-z0-9_-]+$/;
+
+async function validateImportedRoom(r) {
+  if (!r || typeof r !== 'object') return null;
+  if (typeof r.roomId !== 'string' || !/^[A-Za-z0-9_-]{12,64}$/.test(r.roomId)) return null;
+  if (typeof r.roomSecret !== 'string' || !B64U_RE.test(r.roomSecret) || r.roomSecret.length > 64) return null;
+  if (typeof r.ownerFingerprint !== 'string' || !/^[A-Za-z0-9_-]{16}$/.test(r.ownerFingerprint)) return null;
+  const id = r.identity;
+  if (!id || typeof id.pubKey !== 'string' || typeof id.privSeed !== 'string') return null;
+  if (!B64U_RE.test(id.pubKey) || !B64U_RE.test(id.privSeed) || id.pubKey.length > 64 || id.privSeed.length > 64) return null;
+  const fingerprint = await computeFingerprint(id.pubKey);
+  // Prove the private seed matches the public key before trusting the identity.
+  const probe = await encryptAndSign({
+    roomId: r.roomId,
+    roomSecret: r.roomSecret,
+    identity: { pubKey: id.pubKey, privSeed: id.privSeed, fingerprint },
+    payload: { kind: 'probe', ts: Date.now() },
+  });
+  const check = await verifyAndDecrypt({ roomId: r.roomId, roomSecret: r.roomSecret, envelope: probe });
+  if (!check || check.senderFingerprint !== fingerprint) return null;
+  return {
+    roomId: r.roomId,
+    roomName: typeof r.roomName === 'string' ? r.roomName.slice(0, 80) : '',
+    displayName: typeof r.displayName === 'string' ? r.displayName.slice(0, 40) : '',
+    roomSecret: r.roomSecret,
+    ownerFingerprint: r.ownerFingerprint,
+    isOwner: fingerprint === r.ownerFingerprint,
+    identity: { pubKey: id.pubKey, privSeed: id.privSeed, fingerprint },
+    devices: {},
+    updatedAt: Date.now(),
+  };
+}
+
+async function importRoomsFromHash() {
+  const raw = window.location.hash.slice('#import='.length);
+  history.replaceState(null, '', `${BASE}/`);
+  try {
+    const json = new TextDecoder().decode(b64uDecode(raw));
+    const data = JSON.parse(json);
+    if (!data || data.v !== 1 || !Array.isArray(data.rooms)) throw new Error('Unrecognized import format');
+    const existing = loadRoomsMap();
+    const fresh = [];
+    for (const r of data.rooms.slice(0, 200)) {
+      if (!r || existing[r.roomId]) continue;
+      const rec = await validateImportedRoom(r).catch(() => null);
+      if (rec) fresh.push(rec);
+    }
+    if (fresh.length === 0) {
+      showToast('No new rooms to import');
+      return;
+    }
+    const owned = fresh.filter((r) => r.isOwner).length;
+    const ok = confirm(
+      `Import ${fresh.length} saved room(s) (${owned} you own) from your previous Collar address?\n\nOnly continue if you just came from your own Collar migration page.`
+    );
+    if (!ok) return;
+    for (const rec of fresh) saveRoomRecord(rec);
+    if (typeof data.profileName === 'string' && data.profileName && !localStorage.getItem(PROFILE_NAME_KEY)) {
+      localStorage.setItem(PROFILE_NAME_KEY, data.profileName.slice(0, 40));
+    }
+    showToast(`Imported ${fresh.length} room(s)`);
+  } catch {
+    showToast('Room import failed');
+  }
+}
+
 // ─── Router ──────────────────────────────────────────────────────────────────
 
 const relPath = BASE && window.location.pathname.startsWith(BASE)
@@ -2200,6 +2309,8 @@ const relPath = BASE && window.location.pathname.startsWith(BASE)
 const roomMatch = relPath.match(/^\/r\/([A-Za-z0-9_-]{12,64})$/);
 if (roomMatch) {
   initRoomView(roomMatch[1]);
+} else if (window.location.hash.startsWith('#import=')) {
+  importRoomsFromHash().finally(() => renderLanding());
 } else {
   renderLanding();
 }

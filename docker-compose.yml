@@ -3,6 +3,14 @@ services:
     build: .
     container_name: collar
     restart: unless-stopped
+    # Least privilege: no capabilities, no privilege escalation, read-only root (data lives in /data).
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=16m
+    mem_limit: 512m
     ports:
       - "${PORT:-8787}:${PORT:-8787}"
     environment:
@@ -11,10 +19,17 @@ services:
       DATA_DIR: /data
       # Optional: mount under a subpath when behind a reverse proxy (e.g. /collar)
       # BASE_PATH: "/collar"
-      # Optional: gate POST /api/rooms with a passcode and/or trusted proxy email header
+      # Optional: fixed public origin for generated links & CSP (X-Forwarded-Host is never trusted)
+      # PUBLIC_ORIGIN: "https://collar.example.com"
+      # Optional: gate POST /api/rooms with a passcode and/or trusted proxy email header.
+      # The email header is ignored unless configured; set TRUSTED_PROXY_SECRET so only your
+      # proxy (sending X-Collar-Proxy-Secret) can assert identities.
       # CREATE_ROOM_TOKEN: ""
       # CREATE_ROOM_ALLOWED_EMAILS: "you@example.com"
       # CREATE_ROOM_EMAIL_HEADER: "x-auth-email"
+      # TRUSTED_PROXY_SECRET: ""
+      # Optional: extra Web Push hosts beyond FCM/Mozilla/Apple/Windows
+      # PUSH_ALLOWED_HOSTS: ""
       # Optional: auto-expire inactive rooms after N days (0 or unset = never expire)
       # ROOM_TTL_DAYS: "30"
       # Optional: provide fixed VAPID keys, or leave unset to auto-generate & persist in SQLite

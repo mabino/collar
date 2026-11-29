@@ -13,6 +13,12 @@ import {
   verifyEnvelopeSignature,
   verifyRoomCloseSignature,
 } from './crypto.js';
+import {
+  RateLimiter,
+  ReplayGuard,
+  isAllowedPushEndpoint,
+  parsePushHostPatterns,
+} from './security.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -72,13 +78,46 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   });
 }
 
-function getRequestOrigin(req: IncomingMessage): string {
-  const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || 'http';
-  const host =
-    (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim() ||
-    req.headers.host ||
-    `localhost:${process.env.PORT || 8787}`;
+function deriveRequestOrigin(req: IncomingMessage): string {
+  // X-Forwarded-Host is deliberately ignored: it is client-controllable unless every
+  // proxy overwrites it. Set PUBLIC_ORIGIN for a fixed, trusted origin.
+  const rawProto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim().toLowerCase();
+  const proto = rawProto === 'https' ? 'https' : 'http';
+  const rawHost = req.headers.host || `localhost:${process.env.PORT || 8787}`;
+  const host = /^[A-Za-z0-9.-]+(:\d{1,5})?$|^\[[0-9A-Fa-f:.]+\](:\d{1,5})?$/.test(rawHost)
+    ? rawHost
+    : `localhost:${process.env.PORT || 8787}`;
   return `${proto}://${host}`;
+}
+
+function normalizePublicOrigin(raw?: string): string {
+  if (!raw) return '';
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return '';
+    return u.origin;
+  } catch {
+    return '';
+  }
+}
+
+function readSecret(value?: string, file?: string): string {
+  if (value && value.trim()) return value.trim();
+  if (file && file.trim()) {
+    try {
+      return fs.readFileSync(file.trim(), 'utf8').trim();
+    } catch {
+      throw new Error(`Unable to read secret file ${file}`);
+    }
+  }
+  return '';
+}
+
+function envNumber(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
 export interface CollarAppOptions {
@@ -88,6 +127,52 @@ export interface CollarAppOptions {
   createRoomAllowedEmails?: string;
   createRoomEmailHeader?: string;
   roomTtlDays?: number;
+  /** Shared secret a trusted reverse proxy sends as X-Collar-Proxy-Secret; required before trusting the email header. */
+  trustedProxySecret?: string;
+  /** Fixed public origin (e.g. https://collar.example.com) used in generated links and CSP. */
+  publicOrigin?: string;
+  /** Extra comma-separated Web Push host patterns (e.g. "push.example.com,*.push.example.net"). */
+  pushAllowedHosts?: string;
+  limits?: Partial<CollarLimits>;
+}
+
+export interface CollarLimits {
+  /** Max ciphertext length (chars) for stored messages. */
+  maxStoredCiphertext: number;
+  /** Max stored messages per room; the oldest are pruned beyond this. */
+  roomMaxMessages: number;
+  /** Max total stored ciphertext (chars) per room; the oldest are pruned beyond this. */
+  roomMaxBytes: number;
+  /** Stored-message rate per room (per second) and burst. */
+  storedRatePerSec: number;
+  storedBurst: number;
+  /** Ephemeral (presence/term/screen) frame rate per room (per second) and burst. */
+  ephemeralRatePerSec: number;
+  ephemeralBurst: number;
+  /** Max concurrent SSE + WebSocket subscribers per room and overall. */
+  maxRoomConnections: number;
+  maxTotalConnections: number;
+  /** Max WebSocket frame size in bytes. */
+  wsMaxPayload: number;
+  /** Max push subscriptions per room. */
+  maxPushSubscriptionsPerRoom: number;
+}
+
+function resolveLimits(overrides: Partial<CollarLimits> = {}): CollarLimits {
+  return {
+    maxStoredCiphertext: envNumber('MAX_STORED_CIPHERTEXT', 256 * 1024),
+    roomMaxMessages: envNumber('ROOM_MAX_MESSAGES', 5000),
+    roomMaxBytes: envNumber('ROOM_MAX_BYTES', 50 * 1024 * 1024),
+    storedRatePerSec: envNumber('ROOM_MESSAGE_RATE', 10),
+    storedBurst: envNumber('ROOM_MESSAGE_BURST', 60),
+    ephemeralRatePerSec: envNumber('ROOM_FRAME_RATE', 100),
+    ephemeralBurst: envNumber('ROOM_FRAME_BURST', 400),
+    maxRoomConnections: envNumber('MAX_ROOM_CONNECTIONS', 64),
+    maxTotalConnections: envNumber('MAX_TOTAL_CONNECTIONS', 2000),
+    wsMaxPayload: envNumber('WS_MAX_PAYLOAD', 1024 * 1024),
+    maxPushSubscriptionsPerRoom: envNumber('MAX_PUSH_SUBSCRIPTIONS_PER_ROOM', 50),
+    ...overrides,
+  };
 }
 
 function normalizeBasePath(raw?: string): string {
@@ -95,6 +180,10 @@ function normalizeBasePath(raw?: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
   if (!trimmed || trimmed === '/') return '';
   return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+}
+
+function escapeAttr(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 function safeTokenEquals(a: string, b: string): boolean {
@@ -138,13 +227,19 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
       .map((e) => e.trim().toLowerCase())
       .filter(Boolean)
   );
-  const emailHeader = (
-    options.createRoomEmailHeader ??
-    process.env.CREATE_ROOM_EMAIL_HEADER ??
-    'x-auth-email'
-  )
+  // The identity header is only trusted when explicitly configured (or implied by an email
+  // allowlist), and — when a proxy secret is set — only on requests carrying that secret.
+  const configuredEmailHeader = (options.createRoomEmailHeader ?? process.env.CREATE_ROOM_EMAIL_HEADER ?? '')
     .trim()
     .toLowerCase();
+  const emailHeader = configuredEmailHeader || (allowedEmails.size > 0 ? 'x-auth-email' : '');
+  const trustedProxySecret = readSecret(
+    options.trustedProxySecret ?? process.env.TRUSTED_PROXY_SECRET,
+    process.env.TRUSTED_PROXY_SECRET_FILE
+  );
+  const publicOrigin = normalizePublicOrigin(options.publicOrigin ?? process.env.PUBLIC_ORIGIN);
+  const limits = resolveLimits(options.limits);
+  const pushHostPatterns = parsePushHostPatterns(options.pushAllowedHosts ?? process.env.PUSH_ALLOWED_HOSTS);
   const roomCreationGated = Boolean(createRoomToken || allowedEmails.size > 0);
   const rawTtlDays = options.roomTtlDays ?? Number(process.env.ROOM_TTL_DAYS || 0);
   const roomTtlDays = Number.isFinite(rawTtlDays) && rawTtlDays > 0 ? rawTtlDays : 0;
@@ -152,7 +247,76 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
 
   const db = new CollarDB(dbPath);
   const hub = new RoomHub();
-  const push = new PushService(db);
+  const push = new PushService(db, pushHostPatterns);
+  const replayGuard = new ReplayGuard();
+  const storedLimiter = new RateLimiter(limits.storedRatePerSec, limits.storedBurst);
+  const ephemeralLimiter = new RateLimiter(limits.ephemeralRatePerSec, limits.ephemeralBurst);
+
+  // Remove any push subscriptions registered before endpoint validation existed.
+  const purgedSubs = db.deletePushSubscriptionsWhere((ep) => !isAllowedPushEndpoint(ep, pushHostPatterns));
+  if (purgedSubs > 0) console.log(`Removed ${purgedSubs} push subscription(s) with non-allowlisted endpoints`);
+
+  const clientSha256 = fs.existsSync(clientFile)
+    ? createHash('sha256').update(fs.readFileSync(clientFile)).digest('hex')
+    : '';
+
+  function getRequestOrigin(req: IncomingMessage): string {
+    return publicOrigin || deriveRequestOrigin(req);
+  }
+
+  function contentSecurityPolicy(req: IncomingMessage): string {
+    const origin = new URL(getRequestOrigin(req));
+    const wsOrigin = `${origin.protocol === 'https:' ? 'wss' : 'ws'}://${origin.host}`;
+    return [
+      "default-src 'none'",
+      "script-src 'self'",
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data: blob:",
+      "font-src 'self' data:",
+      `connect-src 'self' ${wsOrigin}`,
+      "worker-src 'self'",
+      "manifest-src 'self'",
+      "base-uri 'none'",
+      "form-action 'self'",
+      "frame-ancestors 'none'",
+      "object-src 'none'",
+    ].join('; ');
+  }
+
+  function setSecurityHeaders(req: IncomingMessage, res: ServerResponse): void {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+    res.setHeader('Content-Security-Policy', contentSecurityPolicy(req));
+  }
+
+  let totalConnections = 0;
+  const roomConnections = new Map<string, number>();
+  function tryAcquireConnection(roomId: string): (() => void) | null {
+    const current = roomConnections.get(roomId) || 0;
+    if (current >= limits.maxRoomConnections || totalConnections >= limits.maxTotalConnections) return null;
+    roomConnections.set(roomId, current + 1);
+    totalConnections++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      totalConnections--;
+      const n = (roomConnections.get(roomId) || 1) - 1;
+      if (n <= 0) roomConnections.delete(roomId);
+      else roomConnections.set(roomId, n);
+    };
+  }
+
+  const sweepTimer = setInterval(() => {
+    replayGuard.sweep();
+    storedLimiter.sweep();
+    ephemeralLimiter.sweep();
+  }, 60_000);
+  sweepTimer.unref();
 
   function pruneNow(): void {
     if (roomTtlMs <= 0) return;
@@ -172,6 +336,12 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
   pruneTimer?.unref();
 
   function getAuthEmail(req: IncomingMessage): string | null {
+    if (!emailHeader) return null;
+    if (trustedProxySecret) {
+      const rawSecret = req.headers['x-collar-proxy-secret'];
+      const provided = (Array.isArray(rawSecret) ? rawSecret[0] : rawSecret || '').trim();
+      if (!provided || !safeTokenEquals(provided, trustedProxySecret)) return null;
+    }
     const raw = req.headers[emailHeader];
     const val = Array.isArray(raw) ? raw[0] : raw;
     const cleaned = val?.trim().toLowerCase();
@@ -230,16 +400,34 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
       typeof ciphertext !== 'string' ||
       typeof iv !== 'string' ||
       typeof senderPubKey !== 'string' ||
-      typeof signature !== 'string'
+      typeof signature !== 'string' ||
+      iv.length > 64 ||
+      senderPubKey.length > 64 ||
+      signature.length > 128
     ) {
       return { ok: false, status: 400, error: 'Invalid message envelope' };
+    }
+
+    const ephemeral = type === 'presence' || type === 'term' || type === 'screen';
+    if (!ephemeral && ciphertext.length > limits.maxStoredCiphertext) {
+      return { ok: false, status: 413, error: 'Message too large' };
+    }
+
+    const limiter = ephemeral ? ephemeralLimiter : storedLimiter;
+    if (!limiter.take(roomId)) {
+      return { ok: false, status: 429, error: 'Rate limit exceeded for this room' };
     }
 
     if (!verifyEnvelopeSignature({ roomId, iv, ciphertext, senderPubKey, signature })) {
       return { ok: false, status: 403, error: 'Invalid Ed25519 signature' };
     }
 
-    if (type === 'presence' || type === 'term' || type === 'screen') {
+    // Replay protection: identical signature == identical (roomId, iv, ciphertext) from the same key.
+    if (db.hasSignature(roomId, signature) || !replayGuard.checkAndRemember(roomId, signature)) {
+      return { ok: false, status: 409, error: 'Replayed envelope rejected' };
+    }
+
+    if (ephemeral) {
       const envelope: MessageEnvelope = {
         seq: 0,
         id,
@@ -267,10 +455,13 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         signature,
         notify,
       });
+      db.enforceRoomQuota(roomId, limits.roomMaxMessages, limits.roomMaxBytes);
       hub.broadcast(roomId, { event: 'message', data: envelope });
       if (notify) {
         const senderDeviceId =
-          typeof body.senderDeviceId === 'string' ? body.senderDeviceId : undefined;
+          typeof body.senderDeviceId === 'string' && body.senderDeviceId.length <= 128
+            ? body.senderDeviceId
+            : undefined;
         void push.notifyRoom(
           roomId,
           envelope.id,
@@ -286,7 +477,11 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Database error';
       if (msg.includes('UNIQUE constraint failed')) {
-        return { ok: false, status: 409, error: 'Duplicate message id' };
+        return {
+          ok: false,
+          status: 409,
+          error: msg.includes('signature') ? 'Replayed envelope rejected' : 'Duplicate message id',
+        };
       }
       return { ok: false, status: 500, error: 'Failed to store message' };
     }
@@ -315,6 +510,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
     const method = req.method || 'GET';
     const url = new URL(req.url || '/', getRequestOrigin(req));
     const pathname = url.pathname;
+    setSecurityHeaders(req, res);
 
     try {
       // Health check
@@ -378,6 +574,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
           return sendJson(res, 200, { ok: true, alreadyClosed: true });
         }
         db.closeRoom(roomId);
+        replayGuard.forgetRoom(roomId);
         const closedAt = Date.now();
         hub.broadcast(roomId, { event: 'room_closed', data: { roomId, closedAt } });
         hub.closeRoomConnections(roomId);
@@ -452,6 +649,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
           }
 
           db.closeRoom(roomId);
+          replayGuard.forgetRoom(roomId);
           const closedAt = Date.now();
           hub.broadcast(roomId, { event: 'room_closed', data: { roomId, closedAt } });
           hub.closeRoomConnections(roomId);
@@ -481,6 +679,10 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
           if (!room) return sendJson(res, 404, { error: 'Room not found' });
           if (room.closed_at !== null) return sendJson(res, 410, { error: 'Room is closed' });
 
+          const release = tryAcquireConnection(roomId);
+          if (!release) return sendJson(res, 503, { error: 'Too many connections' });
+          res.on('close', release);
+
           const after = Number(url.searchParams.get('after') || '0') || 0;
           res.writeHead(200, {
             'Content-Type': 'text/event-stream; charset=utf-8',
@@ -508,9 +710,26 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
           if (!room || room.closed_at !== null) return sendJson(res, 404, { error: 'Room not found' });
           const body = await readJsonBody(req);
           const sub = body.subscription as { endpoint?: string; keys?: { p256dh?: string; auth?: string } } | undefined;
-          const deviceId = typeof body.deviceId === 'string' ? body.deviceId : 'unknown';
-          if (!sub?.endpoint || !sub?.keys?.p256dh || !sub?.keys?.auth) {
+          const deviceId =
+            typeof body.deviceId === 'string' && body.deviceId.length <= 128 ? body.deviceId : 'unknown';
+          if (
+            !sub?.endpoint ||
+            typeof sub.keys?.p256dh !== 'string' ||
+            typeof sub.keys?.auth !== 'string' ||
+            sub.keys.p256dh.length > 256 ||
+            sub.keys.auth.length > 128
+          ) {
             return sendJson(res, 400, { error: 'Invalid push subscription' });
+          }
+          if (!isAllowedPushEndpoint(sub.endpoint, pushHostPatterns)) {
+            return sendJson(res, 400, { error: 'Push endpoint is not a recognized Web Push service' });
+          }
+          const existingSubs = db.getPushSubscriptions(roomId);
+          if (
+            existingSubs.length >= limits.maxPushSubscriptionsPerRoom &&
+            !existingSubs.some((s) => s.endpoint === sub.endpoint)
+          ) {
+            return sendJson(res, 429, { error: 'Too many push subscriptions for this room' });
           }
           db.savePushSubscription({
             roomId,
@@ -549,10 +768,20 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         return sendJson(res, 404, { error: 'collar.mjs not found' });
       }
 
+      if (method === 'GET' && pathname === '/collar.mjs.sha256') {
+        if (!clientSha256) return sendJson(res, 404, { error: 'collar.mjs not found' });
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-cache' });
+        res.end(`${clientSha256}  collar.mjs\n`);
+        return;
+      }
+
       if (method === 'GET' && pathname === '/agents.md') {
         if (fs.existsSync(agentsMdFile)) {
           const origin = `${getRequestOrigin(req)}${basePath}`;
-          const md = fs.readFileSync(agentsMdFile, 'utf8').replaceAll('{{ORIGIN}}', origin);
+          const md = fs
+            .readFileSync(agentsMdFile, 'utf8')
+            .replaceAll('{{ORIGIN}}', origin)
+            .replaceAll('{{CLIENT_SHA256}}', clientSha256);
           res.writeHead(200, {
             'Content-Type': 'text/markdown; charset=utf-8',
             'Cache-Control': 'no-cache',
@@ -597,8 +826,9 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         if (fs.existsSync(indexPath)) {
           const html = fs
             .readFileSync(indexPath, 'utf8')
-            .replaceAll('{{BASE_PATH}}', basePath)
-            .replaceAll('{{ASSET_V}}', assetVersion);
+            .replaceAll('{{BASE_PATH}}', escapeAttr(basePath))
+            .replaceAll('{{ASSET_V}}', assetVersion)
+            .replaceAll('{{CLIENT_SHA256}}', clientSha256);
           res.writeHead(200, {
             'Content-Type': 'text/html; charset=utf-8',
             'Cache-Control': 'no-store, no-cache, must-revalidate',
@@ -618,17 +848,20 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
 
       sendJson(res, 404, { error: 'Not found' });
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Internal server error';
+      const msg = err instanceof Error ? err.message : '';
       const status = msg === 'Payload too large' ? 413 : msg === 'Invalid JSON' ? 400 : 500;
+      if (status === 500) console.error('Unhandled request error:', err);
       if (!res.headersSent) {
-        sendJson(res, status, { error: msg });
+        // Only well-known client errors are echoed; internal error details stay in server logs.
+        sendJson(res, status, { error: status === 500 ? 'Internal server error' : msg });
       }
     }
   });
 
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({ server, path: '/ws', maxPayload: limits.wsMaxPayload });
 
   wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
+    ws.on('error', () => ws.terminate());
     const url = new URL(req.url || '/ws', 'http://localhost');
     const roomId = url.searchParams.get('room') || '';
     const after = Number(url.searchParams.get('after') || '0') || 0;
@@ -648,6 +881,13 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
       ws.close(4000, 'Room closed');
       return;
     }
+
+    const release = tryAcquireConnection(roomId);
+    if (!release) {
+      ws.close(1013, 'Too many connections');
+      return;
+    }
+    ws.on('close', release);
 
     const missed = db.getMessages(roomId, after, 500);
     for (const msg of missed) {
@@ -679,6 +919,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
     push,
     async close() {
       if (pruneTimer) clearInterval(pruneTimer);
+      clearInterval(sweepTimer);
       for (const client of wss.clients) {
         client.terminate();
       }

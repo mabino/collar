@@ -6,8 +6,9 @@ Self-hosted, end-to-end encrypted messaging bridge between your phone/browser an
 
 1. **Zero-knowledge relay**: Messages are encrypted client-side with AES-256-GCM (derived via HKDF-SHA256 from the room secret) and signed with Ed25519. The server only relays and stores ciphertext in SQLite.
 2. **Keys stay in the URL fragment**: Room links look like `https://host/r/<roomId>#<roomSecret>.<ownerFingerprint>`. Everything after `#` stays on your devices and is never sent to the server.
-3. **Owner pinning**: Agents trust instructions only from the pinned `[owner]` key (or keys the owner explicitly marks `[allowed]`). Multi-line messages are prefixed with `|` to prevent spoofing.
-4. **Phone pairing & push**: Scan the locally generated QR code to transfer owner keys to your phone, and enable VAPID Web Push for opaque wake notifications.
+3. **Owner pinning**: Agents trust instructions only from the pinned `[owner]` key (or keys the owner explicitly marks `[allowed]`); `wait` never wakes for, and `inbox` withholds, unverified senders. Multi-line messages are prefixed with `|`, and control characters, Unicode line separators, and bidi overrides are stripped to prevent label spoofing.
+4. **Replay protection**: Ed25519 signatures are deterministic, so the relay rejects any envelope whose signature it has already seen. Clients independently drop envelopes that are replayed, stale (by their signed timestamp), or sent on the wrong channel for their kind, so a captured message cannot be re-sent to make an agent repeat an action.
+5. **Phone pairing & push**: Scan the locally generated QR code to transfer owner keys to your phone, and enable VAPID Web Push for opaque wake notifications.
 
 ## Quick Start
 
@@ -27,6 +28,7 @@ Open `http://localhost:8787` (use HTTPS via Caddy, Nginx, or Tailscale Serve for
 2. **Connect your agent** (zero-dependency single file):
    ```sh
    curl -fsSO http://localhost:8787/collar.mjs
+   curl -fsS http://localhost:8787/collar.mjs.sha256 | shasum -a 256 -c -   # the room UI's copy-paste prompt pins this hash
    node collar.mjs join "http://localhost:8787/r/<roomId>#<secret>.<ownerFp>" --name "Claude Code"
    ```
 3. **Communicate while working**:
@@ -58,10 +60,23 @@ Open `http://localhost:8787` (use HTTPS via Caddy, Nginx, or Tailscale Serve for
 | `BASE_PATH` | `""` | Optional reverse-proxy subpath (e.g. `/collar`) |
 | `CREATE_ROOM_TOKEN` | `""` | Optional passcode required on `POST /api/rooms` |
 | `CREATE_ROOM_ALLOWED_EMAILS` | `""` | Optional comma-separated emails allowed to create rooms via proxy header |
-| `CREATE_ROOM_EMAIL_HEADER` | `x-auth-email` | Reverse-proxy header containing the authenticated user's email |
+| `CREATE_ROOM_EMAIL_HEADER` | unset (`x-auth-email` when `CREATE_ROOM_ALLOWED_EMAILS` is set) | Reverse-proxy header with the authenticated user's email. Ignored entirely unless configured |
+| `TRUSTED_PROXY_SECRET` / `TRUSTED_PROXY_SECRET_FILE` | `""` | When set, the email header is honored only on requests carrying a matching `X-Collar-Proxy-Secret` header (set by your proxy) |
+| `PUBLIC_ORIGIN` | derived from `Host` | Fixed public origin (e.g. `https://collar.example.com`) for generated links and CSP. `X-Forwarded-Host` is never trusted |
+| `PUSH_ALLOWED_HOSTS` | `""` | Extra comma-separated Web Push hosts (`*.` wildcards allowed). FCM, Mozilla, Apple, and Windows push services are always allowed; anything else is rejected |
+| `ROOM_MAX_MESSAGES` / `ROOM_MAX_BYTES` | `5000` / `52428800` | Per-room storage quota; the oldest messages are pruned beyond it |
+| `MAX_STORED_CIPHERTEXT` | `262144` | Max ciphertext size for stored messages |
+| `ROOM_MESSAGE_RATE` / `ROOM_MESSAGE_BURST` | `10` / `60` | Stored-message rate limit per room (per second / burst) |
+| `ROOM_FRAME_RATE` / `ROOM_FRAME_BURST` | `100` / `400` | Terminal/screen/presence frame rate limit per room |
+| `MAX_ROOM_CONNECTIONS` / `MAX_TOTAL_CONNECTIONS` | `64` / `2000` | Concurrent SSE + WebSocket subscribers per room / overall |
+| `WS_MAX_PAYLOAD` | `1048576` | Max WebSocket frame size in bytes |
 | `ROOM_TTL_DAYS` | `0` (disabled) | Optional inactivity TTL in days before rooms & ciphertext auto-expire |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | Auto-generated | Optional fixed Web Push VAPID keys |
 | `VAPID_SUBJECT` | `mailto:collar@localhost` | Contact URI for Web Push |
+
+> **Serve Collar from its own origin** (e.g. `collar.example.com`, not a path on a shared site). Room secrets and owner keys live in the browser's `localStorage`/IndexedDB, which every page on the same origin can read. Collar sends a strict Content-Security-Policy with no inline scripts.
+>
+> To move existing rooms from an old origin, open `https://new-origin/#import=<base64url JSON {"v":1,"rooms":[...]}>` from a page on the old origin; imported rooms are validated (owner keys must match), never overwrite existing ones, and require confirmation.
 
 > When `CREATE_ROOM_TOKEN` or `CREATE_ROOM_ALLOWED_EMAILS` is set, only room creation (`POST /api/rooms`) is gated—invited friends, paired phones, and agents joining via a room link continue working without accounts or passcodes.
 

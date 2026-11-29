@@ -1,11 +1,15 @@
 import webpush from 'web-push';
 import type { CollarDB } from './db.js';
+import { isAllowedPushEndpoint } from './security.js';
 
 export class PushService {
   public readonly publicKey: string;
   private readonly enabled: boolean;
 
-  constructor(private readonly db: CollarDB) {
+  constructor(
+    private readonly db: CollarDB,
+    private readonly allowedHostPatterns: string[]
+  ) {
     let publicKey = process.env.VAPID_PUBLIC_KEY;
     let privateKey = process.env.VAPID_PRIVATE_KEY;
     const subject = process.env.VAPID_SUBJECT || 'mailto:collar@localhost';
@@ -41,7 +45,13 @@ export class PushService {
     if (!this.enabled) return;
     const subs = this.db
       .getPushSubscriptions(roomId)
-      .filter((s) => !excludeDeviceId || s.device_id !== excludeDeviceId);
+      .filter((s) => !excludeDeviceId || s.device_id !== excludeDeviceId)
+      .filter((s) => {
+        // Defense in depth: never deliver to a non-allowlisted endpoint, even if one predates validation.
+        if (isAllowedPushEndpoint(s.endpoint, this.allowedHostPatterns)) return true;
+        this.db.deletePushSubscription(roomId, s.endpoint);
+        return false;
+      });
     if (subs.length === 0) return;
 
     // Never include plaintext in push payloads; optionally include the E2EE ciphertext envelope
