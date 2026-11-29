@@ -1216,6 +1216,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
   }
 
   async function sendPayload(payload, type = 'msg', notify = true) {
+    const deviceId = getDeviceInfo().deviceId;
     const env = await encryptAndSign({
       roomId,
       roomSecret,
@@ -1224,7 +1225,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         ...payload,
         senderName: room.displayName || (room.isOwner ? 'Owner' : 'Guest'),
         senderRole: 'human',
-        deviceId: getDeviceInfo().deviceId,
+        deviceId,
         ts: Date.now(),
       },
       type,
@@ -1233,7 +1234,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     const res = await fetch(`${BASE}/api/rooms/${roomId}/messages`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(env),
+      body: JSON.stringify({ ...env, senderDeviceId: deviceId }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));

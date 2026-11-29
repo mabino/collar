@@ -35,10 +35,13 @@ export class PushService {
   async notifyRoom(
     roomId: string,
     messageId: string,
-    envelope?: { iv: string; ciphertext: string; senderPubKey: string }
+    envelope?: { iv: string; ciphertext: string; senderPubKey: string },
+    excludeDeviceId?: string
   ): Promise<void> {
     if (!this.enabled) return;
-    const subs = this.db.getPushSubscriptions(roomId);
+    const subs = this.db
+      .getPushSubscriptions(roomId)
+      .filter((s) => !excludeDeviceId || s.device_id !== excludeDeviceId);
     if (subs.length === 0) return;
 
     // Never include plaintext in push payloads; optionally include the E2EE ciphertext envelope
