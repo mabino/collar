@@ -300,7 +300,7 @@ test('Room creation gating (token + trusted email header) and BASE_PATH support'
   // Base path reflected in HTML, manifest, and agents.md
   const html = await fetch(`${origin}/`).then((r) => r.text());
   assert.ok(html.includes('window.__COLLAR_BASE_PATH__ = "/collar"'));
-  assert.ok(html.includes('src="/collar/app.js"'));
+  assert.ok(html.includes('src="/collar/app.js?v='));
 
   const manifest = await fetch(`${origin}/manifest.webmanifest`).then((r) => r.json());
   assert.equal(manifest.start_url, '/collar/');

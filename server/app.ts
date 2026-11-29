@@ -117,6 +117,14 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
   const webDir = path.join(projectRoot, 'web');
   const clientFile = path.join(projectRoot, 'client', 'collar.mjs');
   const agentsMdFile = path.join(projectRoot, 'docs', 'agents.md');
+  const assetVersion = (() => {
+    const h = createHash('sha256');
+    for (const f of ['app.js', 'styles.css', 'crypto.js', 'qr.js']) {
+      const p = path.join(webDir, f);
+      if (fs.existsSync(p)) h.update(fs.readFileSync(p));
+    }
+    return h.digest('hex').slice(0, 10);
+  })();
 
   const dbPath =
     options.dbPath ?? path.join(process.env.DATA_DIR || path.join(projectRoot, 'data'), 'collar.sqlite');
@@ -273,7 +281,11 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
     }
   }
 
-  function serveStaticFile(res: ServerResponse, filePath: string, cacheControl = 'no-cache'): boolean {
+  function serveStaticFile(
+    res: ServerResponse,
+    filePath: string,
+    cacheControl = 'no-store, no-cache, must-revalidate'
+  ): boolean {
     if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
       return false;
     }
@@ -568,16 +580,17 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         return;
       }
 
-      // Web UI routes (inject BASE_PATH so subpath deployments work seamlessly)
+      // Web UI routes (inject BASE_PATH and content-hash asset version so CDN/browsers never serve stale JS)
       if (method === 'GET' && (pathname === '/' || /^\/r\/[A-Za-z0-9_-]{12,64}$/.test(pathname))) {
         const indexPath = path.join(webDir, 'index.html');
         if (fs.existsSync(indexPath)) {
           const html = fs
             .readFileSync(indexPath, 'utf8')
-            .replaceAll('{{BASE_PATH}}', basePath);
+            .replaceAll('{{BASE_PATH}}', basePath)
+            .replaceAll('{{ASSET_V}}', assetVersion);
           res.writeHead(200, {
             'Content-Type': 'text/html; charset=utf-8',
-            'Cache-Control': 'no-cache',
+            'Cache-Control': 'no-store, no-cache, must-revalidate',
           });
           res.end(html);
           return;

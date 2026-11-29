@@ -7,7 +7,7 @@
     <title>Collar — E2EE Agent Messaging</title>
     <link rel="manifest" href="{{BASE_PATH}}/manifest.webmanifest" />
     <link rel="icon" href="{{BASE_PATH}}/icon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="{{BASE_PATH}}/styles.css" />
+    <link rel="stylesheet" href="{{BASE_PATH}}/styles.css?v={{ASSET_V}}" />
     <link rel="stylesheet" href="{{BASE_PATH}}/vendor/xterm/xterm.css" />
     <script>window.__COLLAR_BASE_PATH__ = "{{BASE_PATH}}";</script>
     <script defer src="{{BASE_PATH}}/vendor/xterm/xterm.js"></script>
@@ -16,6 +16,6 @@
   <body>
     <div id="app"></div>
     <div id="toast" class="toast hidden"></div>
-    <script type="module" src="{{BASE_PATH}}/app.js"></script>
+    <script type="module" src="{{BASE_PATH}}/app.js?v={{ASSET_V}}"></script>
   </body>
 </html>
