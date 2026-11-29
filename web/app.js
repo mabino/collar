@@ -1037,6 +1037,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
           });
         }
         renderHeaderStatus();
+        renderThinkingIndicator();
       }
       return;
     }
@@ -1088,6 +1089,24 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     const listening = list.find((a) => a.state === 'listening');
     if (listening) return { cls: 'listening', text: `${listening.name} · listening` };
     return { cls: 'working', text: `${list[0].name} · working` };
+  }
+
+  function renderThinkingIndicator() {
+    const stream = document.getElementById('room-stream');
+    if (!stream) return;
+    document.getElementById('thinking-indicator')?.remove();
+    const working = Array.from(state.agents.values()).filter((a) => a.state === 'working');
+    if (working.length === 0) return;
+    const names = working.map((a) => a.name).join(', ');
+    const el = document.createElement('div');
+    el.id = 'thinking-indicator';
+    el.className = 'thinking-bubble';
+    el.innerHTML = `
+      <span class="thinking-dots"><span></span><span></span><span></span></span>
+      <span>${escapeHtml(names)} ${working.length === 1 ? 'is' : 'are'} working…</span>
+    `;
+    stream.appendChild(el);
+    stream.scrollTop = stream.scrollHeight;
   }
 
   function renderHeaderStatus() {
@@ -1227,6 +1246,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     }
 
     stream.innerHTML = parts.join('');
+    renderThinkingIndicator();
     stream.scrollTop = stream.scrollHeight;
     bindStreamEvents(stream);
   }

@@ -38,6 +38,7 @@ Open `http://localhost:8787` (use HTTPS via Caddy, Nginx, or Tailscale Serve for
    node collar.mjs wait 24h                                       # listen in background
    node collar.mjs term --ro                                      # share read-only terminal in room
    node collar.mjs term --rw --tmux work                          # share interactive tmux (--rw: owner only)
+   node collar.mjs attach "<room-or-pairing-link>"                # attach from another Mac/Linux terminal (Ctrl+] detaches)
    node collar.mjs screen --rw --fps 5                            # share E2EE screen (--rw: owner control)
    node collar.mjs host --allow-term --allow-screen --rw          # on-demand Start/Stop buttons in room
    node collar.mjs leave                                          # announce departure & leave

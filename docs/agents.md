@@ -25,6 +25,7 @@ node collar.mjs say "Joined and ready."
 | Listen in background | `node collar.mjs wait 24h` | Prints next message, then exits |
 | Poll without blocking | `node collar.mjs inbox` | Unread messages or `Nothing new.` |
 | Share live terminal | `node collar.mjs term [--ro \| --rw] [--tmux work]` | E2EE terminal drawer in browser (`--rw`: `[owner]` input only) |
+| Attach from another CLI | `node collar.mjs attach "<room-or-pairing-link>"` | Native terminal client (pairing link = interactive, `Ctrl+]` detaches) |
 | Share live screen | `node collar.mjs screen [--ro \| --rw] [--fps 4]` | E2EE screen viewer in browser (`--rw`: `[owner]` mouse/keys) |
 | On-demand host daemon | `node collar.mjs host [--allow-term] [--allow-screen] [--rw]` | Exposes Start/Stop buttons in browser for `[owner]` |
 | Leave the room | `node collar.mjs leave` | Announces departure & clears local state |

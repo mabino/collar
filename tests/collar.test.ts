@@ -584,3 +584,44 @@ test('Authenticated my-rooms list/close and E2EE screen share frames', async (t)
   }).then((r) => r.json());
   assert.equal(afterClose.rooms.length, 0);
 });
+
+test('CLI-to-CLI E2EE terminal attach using owner pairing link', async (t) => {
+  const app: CollarApp = createApp({ dbPath: ':memory:' });
+  await new Promise<void>((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const { port } = app.server.address() as AddressInfo;
+  const origin = `http://127.0.0.1:${port}`;
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'collar-attach-test-'));
+
+  t.after(async () => {
+    await app.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  });
+
+  const owner = await webCrypto.generateEd25519Identity();
+  const roomSecret = webCrypto.randomB64u(16);
+
+  const created = await fetch(`${origin}/api/rooms`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ownerPubKey: owner.pubKey }),
+  }).then((r) => r.json());
+  const roomId = created.id as string;
+  const roomUrl = `${origin}/r/${roomId}#${roomSecret}.${owner.fingerprint}`;
+  const pairUrl = `${origin}/r/${roomId}#pair=${encodeURIComponent(`${roomSecret}.${owner.pubKey}.${owner.privSeed}`)}&name=cli-test`;
+
+  const joinRes = await runCli(['join', roomUrl, '--name', 'HostMac'], stateDir);
+  assert.equal(joinRes.code, 0, joinRes.stderr);
+
+  const termProc = spawnCli(['term', '--rw', '--headless', '--cmd', '/bin/sh'], stateDir);
+  await new Promise((r) => setTimeout(r, 350));
+
+  // Attach from a second CLI using the owner pairing link (no stateDir needed!)
+  const attachProc = spawnCli(['attach', pairUrl], os.tmpdir());
+  await new Promise((r) => setTimeout(r, 450));
+  attachProc.child.stdin?.write('echo ATTACH_CLI_WORKS\nexit\n');
+
+  const [termRes, attachRes] = await Promise.all([termProc.done, attachProc.done]);
+  assert.equal(termRes.code, 0, termRes.stderr);
+  assert.equal(attachRes.code, 0, attachRes.stderr);
+  assert.ok(attachRes.stdout.includes('ATTACH_CLI_WORKS'), `Unexpected stdout: ${attachRes.stdout}`);
+});

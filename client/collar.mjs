@@ -173,20 +173,37 @@ function parseRoomUrl(rawUrl) {
   const basePath = match[1].replace(/\/+$/, '');
   const roomId = match[2];
   let hash = u.hash.startsWith('#') ? u.hash.slice(1) : u.hash;
+  let ownerIdentity = null;
+  let roomSecret = '';
+  let ownerFingerprint = '';
+
   if (hash.startsWith('pair=')) {
-    hash = hash.slice(5).split('&')[0];
+    const params = new URLSearchParams(hash);
+    const pairVal = params.get('pair') || '';
+    const parts = pairVal.split('.');
+    if (parts.length < 3 || !parts[0] || !parts[1] || !parts[2]) {
+      throw new Error('Pairing URL is missing #pair=roomSecret.ownerPub.ownerPrivSeed');
+    }
+    roomSecret = parts[0];
+    ownerFingerprint = computeFingerprint(parts[1]);
+    ownerIdentity = { pubKey: parts[1], privSeed: parts[2], fingerprint: ownerFingerprint };
+  } else {
+    const parts = hash.split('.');
+    if (parts.length < 2 || !parts[0] || !parts[1]) {
+      throw new Error('Room URL is missing the #roomSecret.ownerFingerprint fragment');
+    }
+    roomSecret = parts[0];
+    ownerFingerprint = parts[1];
   }
-  const parts = hash.split('.');
-  if (parts.length < 2 || !parts[0] || !parts[1]) {
-    throw new Error('Room URL is missing the #roomSecret.ownerFingerprint fragment');
-  }
+
   const apiOrigin = `${u.origin}${basePath}`;
   return {
     origin: apiOrigin,
     roomId,
-    roomSecret: parts[0],
-    ownerFingerprint: parts[1],
-    canonicalUrl: `${apiOrigin}/r/${roomId}#${parts[0]}.${parts[1]}`,
+    roomSecret,
+    ownerFingerprint,
+    ownerIdentity,
+    canonicalUrl: `${apiOrigin}/r/${roomId}#${roomSecret}.${ownerFingerprint}`,
   };
 }
 
@@ -1245,6 +1262,201 @@ async function opHost({ allowTerm = true, allowScreen = false, rw = false, fps =
   }
 }
 
+async function opAttach(rawUrl, { ro = false, headless = false } = {}) {
+  let state;
+  let isOwnerKey = false;
+  if (rawUrl) {
+    const parsed = parseRoomUrl(rawUrl);
+    const identity = parsed.ownerIdentity || generateIdentity();
+    isOwnerKey = Boolean(parsed.ownerIdentity);
+    state = {
+      origin: parsed.origin,
+      roomId: parsed.roomId,
+      roomSecret: parsed.roomSecret,
+      ownerFingerprint: parsed.ownerFingerprint,
+      agentName: `CLI (${os.hostname()})`,
+      identity,
+      lastSeq: 0,
+    };
+  } else {
+    state = loadState();
+    isOwnerKey = state.identity.fingerprint === state.ownerFingerprint;
+  }
+
+  const canControl = isOwnerKey && !ro;
+  const ac = new AbortController();
+  let activeSessionId = '';
+  let attachedMode = 'ro';
+  let requestedStart = false;
+  let announced = false;
+  let interactive = false;
+
+  const sendTerm = (payloadObj) =>
+    sendEnvelope(
+      state,
+      {
+        ...payloadObj,
+        senderName: state.agentName,
+        senderRole: 'human',
+        ts: Date.now(),
+      },
+      'term',
+      false
+    ).catch(() => {});
+
+  const sendScreen = (payloadObj) =>
+    sendEnvelope(
+      state,
+      {
+        ...payloadObj,
+        senderName: state.agentName,
+        senderRole: 'human',
+        ts: Date.now(),
+      },
+      'screen',
+      false
+    ).catch(() => {});
+
+  const detach = (msg) => {
+    if (msg) process.stderr.write(`\r\n${msg}\r\n`);
+    ac.abort();
+  };
+
+  const onStdinData = (chunk) => {
+    const buf = Buffer.from(chunk);
+    // Ctrl+] (0x1d) detaches cleanly without killing the remote shell
+    if (buf.includes(0x1d)) {
+      detach('[Detached from Collar terminal]');
+      return;
+    }
+    if (!activeSessionId || !canControl || attachedMode !== 'rw') return;
+    void sendTerm({
+      kind: 'term_in',
+      sessionId: activeSessionId,
+      data: buf.toString('base64'),
+    });
+  };
+
+  const onResize = () => {
+    if (!activeSessionId || !canControl || attachedMode !== 'rw') return;
+    if (process.stdout.columns && process.stdout.rows) {
+      void sendTerm({
+        kind: 'term_resize',
+        sessionId: activeSessionId,
+        cols: process.stdout.columns,
+        rows: process.stdout.rows,
+      });
+    }
+  };
+
+  const onSig = () => detach('[Detached]');
+  process.on('SIGTERM', onSig);
+  if (!process.stdin.isTTY) {
+    process.on('SIGINT', onSig);
+  }
+
+  const enableInput = () => {
+    if (interactive || headless) return;
+    if (process.stdin.isTTY) {
+      process.stdin.setRawMode(true);
+      process.stdin.resume();
+      process.stdin.on('data', onStdinData);
+      process.stdout.on('resize', onResize);
+      interactive = true;
+    } else if (canControl) {
+      // Piped stdin support for scripted/automated attach
+      process.stdin.resume();
+      process.stdin.on('data', onStdinData);
+      interactive = true;
+    }
+  };
+
+  process.stderr.write(
+    `Connecting to room ${state.roomId} (${canControl ? 'owner key: interactive' : 'read-only'})...\n`
+  );
+
+  // Ask any active terminal or host daemon to announce itself
+  setTimeout(() => {
+    if (!ac.signal.aborted) {
+      void sendTerm({ kind: 'term_sync' });
+      void sendScreen({ kind: 'host_sync' });
+    }
+  }, 150);
+
+  try {
+    while (!ac.signal.aborted) {
+      try {
+        for await (const evt of streamRoomEvents(state, state.lastSeq, ac.signal)) {
+          if (evt.event === 'room_closed') {
+            detach('[Room closed by owner]');
+            break;
+          }
+          if (evt.event !== 'term' && evt.event !== 'screen') continue;
+          const dec = verifyAndDecrypt(state, evt.data);
+          if (!dec) continue;
+          if (dec.senderFingerprint === state.identity.fingerprint) continue;
+          const p = dec.payload;
+
+          if (p.kind === 'host_state' && !activeSessionId && canControl && p.capabilities?.term && !p.termActive && !requestedStart) {
+            requestedStart = true;
+            process.stderr.write(`Starting remote terminal on ${p.hostName || 'host'}...\n`);
+            await sendScreen({ kind: 'host_start_term', hostId: p.hostId });
+            continue;
+          }
+
+          if (p.kind === 'term_start' || p.kind === 'term_state') {
+            activeSessionId = p.sessionId || activeSessionId;
+            attachedMode = p.mode || attachedMode;
+            if (!announced) {
+              announced = true;
+              const rwLabel = canControl && attachedMode === 'rw' ? 'interactive' : 'read-only';
+              process.stderr.write(
+                `Attached to ${p.title || 'remote terminal'} (${rwLabel}). Press Ctrl+] to detach.\r\n`
+              );
+              enableInput();
+              onResize();
+            }
+            continue;
+          }
+
+          if (p.kind === 'term_out' && typeof p.data === 'string') {
+            if (!activeSessionId && p.sessionId) activeSessionId = p.sessionId;
+            if (!announced) {
+              announced = true;
+              enableInput();
+            }
+            process.stdout.write(Buffer.from(p.data, 'base64'));
+            continue;
+          }
+
+          if (p.kind === 'term_end' && (!activeSessionId || p.sessionId === activeSessionId)) {
+            detach('[Remote terminal ended]');
+            break;
+          }
+        }
+      } catch {
+        if (ac.signal.aborted) break;
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    }
+  } finally {
+    process.off('SIGTERM', onSig);
+    process.off('SIGINT', onSig);
+    if (interactive) {
+      process.stdin.off('data', onStdinData);
+      process.stdout.off('resize', onResize);
+      if (process.stdin.isTTY) {
+        try {
+          process.stdin.setRawMode(false);
+        } catch {
+          // ignore
+        }
+      }
+      process.stdin.pause();
+    }
+  }
+}
+
 async function opInbox() {
   const state = loadState();
   const res = await apiRequest(state, 'GET', `/api/rooms/${state.roomId}/messages?after=${state.lastSeq}&limit=500`);
@@ -1672,6 +1884,7 @@ Commands:
   wait [duration]                                   Listen for next message (default 24h)
   inbox                                             Check unread messages
   term [--ro | --rw] [--cmd "..."] [--tmux <name>]  Share live E2EE terminal in room
+  attach [room-or-pairing-url] [--ro]               Attach local terminal to a room's E2EE terminal
   screen [--ro | --rw] [--fps 4] [--max-width 1280] Share live E2EE screen in room
   host [--allow-term] [--allow-screen] [--rw]       Wait for owner to start/stop term or screen
   leave [reason]                                    Announce departure and leave room
@@ -1745,6 +1958,11 @@ Commands:
         headless: Boolean(flags.headless),
       });
       process.exit(res.exitCode);
+    } else if (cmd === 'attach') {
+      await opAttach(positionals[0] || undefined, {
+        ro: Boolean(flags.ro),
+        headless: Boolean(flags.headless),
+      });
     } else if (cmd === 'screen') {
       await opScreen({
         mode: flags.rw ? 'rw' : 'ro',
