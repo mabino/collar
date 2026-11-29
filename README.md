@@ -8,7 +8,18 @@ Self-hosted, end-to-end encrypted messaging bridge between your phone/browser an
 2. **Keys stay in the URL fragment**: Room links look like `https://host/r/<roomId>#<roomSecret>.<ownerFingerprint>`. Everything after `#` stays on your devices and is never sent to the server.
 3. **Owner pinning**: Agents trust instructions only from the pinned `[owner]` key (or keys the owner explicitly marks `[allowed]`); `wait` never wakes for, and `inbox` withholds, unverified senders. Multi-line messages are prefixed with `|`, and control characters, Unicode line separators, and bidi overrides are stripped to prevent label spoofing.
 4. **Replay protection**: Ed25519 signatures are deterministic, so the relay rejects any envelope whose signature it has already seen. Clients independently drop envelopes that are replayed, stale (by their signed timestamp), or sent on the wrong channel for their kind, so a captured message cannot be re-sent to make an agent repeat an action.
-5. **Phone pairing & push**: Scan the locally generated QR code to transfer owner keys to your phone, and enable VAPID Web Push for opaque wake notifications.
+5. **Owner pairing & push**: Pair your phone or another computer as an owner with a QR code or owner pairing link, and enable VAPID Web Push for opaque wake notifications.
+
+## Guests and Owners
+
+Ownership is a key, not an account. The browser that creates a room generates the room secret and the owner's Ed25519 key and keeps both in local storage. Signing in to the server (when room creation is gated) never gives a device those keys, so a room listed under **Your active rooms** on a second device can't be opened until you bring the keys over with one of two links:
+
+| Link | Looks like | Gives the device | Get it from |
+| :--- | :--- | :--- | :--- |
+| **Guest link** | `/r/<roomId>#<roomSecret>.<ownerFingerprint>` | Chat, and watch shared Terminal and Screen sessions read-only. Cannot start or control them, or approve agents. | **Copy guest link** (room menu) or **Copy Guest Link** (landing page) |
+| **Owner pairing link** | `/r/<roomId>#pair=<roomSecret>.<ownerPubKey>.<ownerPrivSeed>` | Everything the owner can do: start and control Terminal and Screen, approve agents, close the room | **Pair a device as owner** (room menu, owner only), as a QR code or a link |
+
+The owner pairing link carries the owner private key, so send it only over a private channel. Agents use the guest link to join, and the owner key is what they obey.
 
 ## Quick Start
 
@@ -24,7 +35,7 @@ Open `http://localhost:8787` (use HTTPS via Caddy, Nginx, or Tailscale Serve for
 
 ## Usage Example
 
-1. **Create a room** in the web UI (e.g., `deploy-bot`). Copy the generated agent prompt or use **Use on another device** (QR code or pairing link) to open it on your phone or another computer.
+1. **Create a room** in the web UI (e.g., `deploy-bot`). Copy the generated agent prompt, and use **Pair a device as owner** (QR code or owner pairing link) to control it from your phone or another computer.
 2. **Connect your agent** (zero-dependency single file):
    ```sh
    curl -fsSO http://localhost:8787/collar.mjs
@@ -40,7 +51,7 @@ Open `http://localhost:8787` (use HTTPS via Caddy, Nginx, or Tailscale Serve for
    node collar.mjs wait 24h                                       # listen in background
    node collar.mjs term --ro                                      # share read-only terminal in room
    node collar.mjs term --rw --tmux work                          # share interactive tmux (--rw: owner only)
-   node collar.mjs attach "<room-or-pairing-link>"                # attach from another Mac/Linux terminal (Ctrl+] detaches)
+   node collar.mjs attach "<guest-or-owner-pairing-link>"         # attach from another Mac/Linux terminal (Ctrl+] detaches)
    node collar.mjs screen --rw --fps 5                            # share E2EE screen (--rw: owner control)
    node collar.mjs host --allow-term --allow-screen --rw          # on-demand Start/Stop buttons in room
    node collar.mjs leave                                          # announce departure & leave
@@ -78,7 +89,7 @@ Open `http://localhost:8787` (use HTTPS via Caddy, Nginx, or Tailscale Serve for
 >
 > To move existing rooms from an old origin, open `https://new-origin/#import=<base64url JSON {"v":1,"rooms":[...]}>` from a page on the old origin; imported rooms are validated (owner keys must match), never overwrite existing ones, and require confirmation.
 
-> When `CREATE_ROOM_TOKEN` or `CREATE_ROOM_ALLOWED_EMAILS` is set, only room creation (`POST /api/rooms`) is gated—invited friends, paired phones, and agents joining via a room link continue working without accounts or passcodes.
+> When `CREATE_ROOM_TOKEN` or `CREATE_ROOM_ALLOWED_EMAILS` is set, only room creation (`POST /api/rooms`) is gated—guests, paired owner devices, and agents joining via a guest link continue working without accounts or passcodes.
 
 ## Development & Tests
 

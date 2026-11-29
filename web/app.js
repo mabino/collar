@@ -161,6 +161,91 @@ function formatTime(ts) {
   return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
+// ─── Full-screen Terminal / Screen panels ─────────────────────────────────────
+// Uses the Fullscreen API where the browser supports it on elements; otherwise (iPhone
+// Safari) the panel is maximized to fill the window with CSS.
+
+const ICON_EXPAND = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>';
+const ICON_COLLAPSE = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 14 10 14 10 20"></polyline><polyline points="20 10 14 10 14 4"></polyline><line x1="14" y1="10" x2="21" y2="3"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>';
+const FULLSCREEN_BTN_HTML = `<button class="icon-btn panel-fs-btn" data-panel-fullscreen aria-label="Full screen" title="Full screen">${ICON_EXPAND}</button>`;
+
+function fullscreenElement() {
+  return document.fullscreenElement || document.webkitFullscreenElement || null;
+}
+
+function setupPanelFullscreen(overlay, { lockEscape = false } = {}) {
+  const panel = overlay.querySelector('.term-panel');
+  const btn = overlay.querySelector('[data-panel-fullscreen]');
+  if (!panel || !btn) return;
+
+  const isOn = () => fullscreenElement() === panel || overlay.classList.contains('is-maximized');
+  const render = () => {
+    const on = isOn();
+    btn.innerHTML = on ? ICON_COLLAPSE : ICON_EXPAND;
+    btn.title = on ? 'Exit full screen' : 'Full screen';
+    btn.setAttribute('aria-label', btn.title);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  };
+
+  btn.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    if (isOn()) {
+      exitPanelFullscreen(overlay);
+      render();
+      return;
+    }
+    const request = panel.requestFullscreen || panel.webkitRequestFullscreen;
+    let native = false;
+    if (request) {
+      try {
+        await request.call(panel);
+        native = true;
+      } catch {
+        // fall back to filling the window
+      }
+    }
+    if (native) {
+      // Chromium: keep Esc for the remote session (vim, etc.); hold Esc to leave full screen.
+      if (lockEscape && navigator.keyboard?.lock) {
+        navigator.keyboard.lock(['Escape']).catch(() => {});
+      }
+    } else {
+      overlay.classList.add('is-maximized');
+    }
+    render();
+  });
+
+  const onChange = () => {
+    if (!overlay.isConnected) {
+      document.removeEventListener('fullscreenchange', onChange);
+      document.removeEventListener('webkitfullscreenchange', onChange);
+      return;
+    }
+    if (fullscreenElement() !== panel) navigator.keyboard?.unlock?.();
+    render();
+  };
+  document.addEventListener('fullscreenchange', onChange);
+  document.addEventListener('webkitfullscreenchange', onChange);
+
+  // Esc leaves the CSS-maximized fallback (native full screen handles Esc itself).
+  overlay.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && overlay.classList.contains('is-maximized') && !lockEscape) {
+      overlay.classList.remove('is-maximized');
+      render();
+    }
+  });
+}
+
+function exitPanelFullscreen(overlay) {
+  overlay.classList.remove('is-maximized');
+  const fs = fullscreenElement();
+  if (fs && overlay.contains(fs)) {
+    navigator.keyboard?.unlock?.();
+    const exit = document.exitFullscreen || document.webkitExitFullscreen;
+    exit?.call(document)?.catch?.(() => {});
+  }
+}
+
 // ─── Landing View ────────────────────────────────────────────────────────────
 
 async function renderLanding() {
@@ -247,7 +332,7 @@ async function renderLanding() {
           ? `<div class="card" style="border-color: var(--amber);">
                <strong>Room creation is restricted</strong>
                <p style="color: var(--muted); font-size: 13px; margin: 6px 0 0;">
-                 Only authorized accounts can create new rooms on this server. If someone invited you to a room, open their room link directly.
+                 Only authorized accounts can create new rooms on this server. If someone sent you a guest link or an owner pairing link, paste it below or open it directly.
                </p>
              </div>`
           : `<div class="card">
@@ -280,9 +365,9 @@ async function renderLanding() {
 
       <div class="card">
         <form id="join-link-form">
-          <label class="field-label" for="join-link-input">Open or pair an existing room</label>
+          <label class="field-label" for="join-link-input">Open a guest link or owner pairing link</label>
           <div style="display:flex;gap:8px;">
-            <input id="join-link-input" class="input" type="url" placeholder="Paste room or pairing link..." required autocomplete="off" />
+            <input id="join-link-input" class="input" type="url" placeholder="Paste a guest link or owner pairing link..." required autocomplete="off" />
             <button type="submit" class="btn btn-secondary" style="flex-shrink:0;">Open</button>
           </div>
         </form>
@@ -300,7 +385,7 @@ async function renderLanding() {
                      const href = r.local
                        ? `${BASE}/r/${encodeURIComponent(r.roomId)}#${encodeURIComponent(r.local.roomSecret)}.${encodeURIComponent(r.local.ownerFingerprint)}`
                        : '';
-                     const sub = `${r.local ? (r.local.isOwner ? 'Owner' : 'Guest') : 'Other device'} · ${formatFingerprint(r.ownerFingerprint)}${r.lastActivityAt ? ` · ${formatTime(r.lastActivityAt)}` : ''}`;
+                     const sub = `${r.local ? (r.local.isOwner ? 'Owner' : 'Guest') : 'Owner key on another device'} · ${formatFingerprint(r.ownerFingerprint)}${r.lastActivityAt ? ` · ${formatTime(r.lastActivityAt)}` : ''}`;
                      return `
                        <div class="saved-room-item" style="gap: 10px;">
                          ${
@@ -312,12 +397,12 @@ async function renderLanding() {
                              : `<div style="flex:1;min-width:0;">
                                   <strong style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(r.roomName)}</strong>
                                   <div style="font-size: 12px; color: var(--muted);">${escapeHtml(sub)}</div>
-                                  <div style="font-size: 12px; color: var(--muted); margin-top: 4px;">The room key stays on the device that created this room. Open the room there, then use Copy Link to join, or Use on another device to add this device as owner.</div>
+                                  <div style="font-size: 12px; color: var(--muted); margin-top: 4px;">This browser doesn't have the room's keys: they never leave the device that created the room. To start and control Terminal and Screen here, open the room on that device and choose <strong>Pair a device as owner</strong> from the room menu. A <strong>guest link</strong> only lets this device chat and watch.</div>
                                 </div>`
                          }
                          ${
                            canOpen
-                             ? `<button class="btn btn-secondary" style="padding:6px 10px;font-size:12px;" data-copy-room-link="${escapeHtml(r.roomId)}">Copy Link</button>`
+                             ? `<button class="btn btn-secondary" style="padding:6px 10px;font-size:12px;" data-copy-room-link="${escapeHtml(r.roomId)}" title="Guests can chat and watch shared sessions, but cannot start or control Terminal or Screen">Copy Guest Link</button>`
                              : ''
                          }
                          ${
@@ -346,9 +431,9 @@ async function renderLanding() {
       const fullUrl = `${window.location.origin}${BASE}/r/${encodeURIComponent(targetId)}#${encodeURIComponent(loc.roomSecret)}.${encodeURIComponent(loc.ownerFingerprint)}`;
       try {
         await navigator.clipboard.writeText(fullUrl);
-        showToast('Room link copied');
+        showToast('Guest link copied (chat and watch only)');
       } catch {
-        window.prompt('Copy room link:', fullUrl);
+        window.prompt('Copy guest link:', fullUrl);
       }
     });
   });
@@ -399,10 +484,10 @@ async function renderLanding() {
     try {
       const u = new URL(raw, window.location.origin);
       const m = u.pathname.match(/\/r\/([A-Za-z0-9_-]{12,64})$/);
-      if (!m || !u.hash) throw new Error('Invalid room or pairing link');
+      if (!m || !u.hash) throw new Error('Invalid guest or owner pairing link');
       window.location.href = `${BASE}/r/${m[1]}${u.hash}`;
     } catch {
-      showToast('Paste a full Collar room or pairing link (including #...)');
+      showToast('Paste a full Collar guest or owner pairing link (including #...)');
     }
   });
 
@@ -508,7 +593,7 @@ async function initRoomView(roomId) {
       updatedAt: Date.now(),
     };
     saveRoomRecord(room);
-    showToast('Paired as room owner on this device');
+    showToast('Paired as owner: this device can now start and control Terminal and Screen');
   } else if (!room) {
     if (!roomSecret || !ownerFingerprint) {
       appEl.innerHTML = `<main class="landing"><div class="card"><h2>Missing room key</h2><p style="color:var(--muted)">This link is missing the #key fragment needed to decrypt messages.</p><a class="btn btn-primary" href="${HOME_HREF}">Go home</a></div></main>`;
@@ -699,7 +784,10 @@ async function initRoomView(roomId) {
 
   function closeTerminalDrawer() {
     const overlay = document.getElementById('term-overlay');
-    if (overlay) overlay.remove();
+    if (overlay) {
+      exitPanelFullscreen(overlay);
+      overlay.remove();
+    }
     const t = state.openTermId ? state.terminals.get(state.openTermId) : null;
     if (t) {
       t.open = false;
@@ -738,6 +826,7 @@ async function initRoomView(roomId) {
           </div>
           <div style="display:flex;align-items:center;gap:6px;">
             ${hostManaged ? '<button class="btn btn-danger" id="stop-host-term-btn" style="padding:5px 10px;font-size:12px;">Stop Term</button>' : ''}
+            ${FULLSCREEN_BTN_HTML}
             <button class="icon-btn" id="close-term-btn" aria-label="Close terminal">✕</button>
           </div>
         </div>
@@ -761,6 +850,7 @@ async function initRoomView(roomId) {
       </div>
     `;
     document.body.appendChild(overlay);
+    setupPanelFullscreen(overlay, { lockEscape: canControl });
     document.getElementById('close-term-btn')?.addEventListener('click', closeTerminalDrawer);
     document.getElementById('stop-host-term-btn')?.addEventListener('click', async () => {
       await sendScreenFrame({ kind: 'host_stop_term', hostId: t.hostId });
@@ -805,6 +895,18 @@ async function initRoomView(roomId) {
         term.write(chunk);
       }
 
+      if (!canControl && fitAddon) {
+        const ro = new ResizeObserver(() => {
+          try {
+            if (t.xterm) fitAddon.fit();
+          } catch {
+            // ignore
+          }
+        });
+        ro.observe(viewport);
+        t.resizeObs = ro;
+      }
+
       if (canControl) {
         const encoder = new TextEncoder();
         term.onData((data) => {
@@ -816,7 +918,7 @@ async function initRoomView(roomId) {
         });
 
         const sendSize = () => {
-          if (!fitAddon) return;
+          if (!fitAddon || !t.xterm) return;
           try {
             fitAddon.fit();
             void sendTermFrame({
@@ -946,7 +1048,11 @@ async function initRoomView(roomId) {
   }
 
   function closeScreenDrawer() {
-    document.getElementById('screen-overlay')?.remove();
+    const overlay = document.getElementById('screen-overlay');
+    if (overlay) {
+      exitPanelFullscreen(overlay);
+      overlay.remove();
+    }
     const s = state.openScreenId ? state.screens.get(state.openScreenId) : null;
     if (s) s.open = false;
     state.openScreenId = null;
@@ -974,6 +1080,7 @@ async function initRoomView(roomId) {
           </div>
           <div style="display:flex;align-items:center;gap:6px;">
             ${hostManaged ? '<button class="btn btn-danger" id="stop-host-screen-btn" style="padding:5px 10px;font-size:12px;">Stop Share</button>' : ''}
+            ${FULLSCREEN_BTN_HTML}
             <button class="icon-btn" id="close-screen-btn" aria-label="Close screen">✕</button>
           </div>
         </div>
@@ -1004,6 +1111,7 @@ async function initRoomView(roomId) {
       </div>
     `;
     document.body.appendChild(overlay);
+    setupPanelFullscreen(overlay, { lockEscape: canControl });
     s.open = true;
 
     document.getElementById('close-screen-btn')?.addEventListener('click', closeScreenDrawer);
@@ -1745,11 +1853,15 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
             <button class="btn btn-secondary" type="submit" style="padding:8px 12px;">Save</button>
           </form>
           <div>
-            <div class="field-label">Key fingerprint</div>
+            <div class="field-label">Owner key fingerprint</div>
             <div class="fingerprint">${escapeHtml(formatFingerprint(ownerFingerprint))}</div>
           </div>
           <p style="font-size:13px;color:var(--muted);margin:0;line-height:1.5;">
-            The room link names this key as the owner. Agents always listen to it.
+            ${
+              room.isOwner
+                ? 'This device holds the owner key. Agents always listen to it, and only it can start and control Terminal and Screen or approve agents. Add your other devices with <strong>Pair a device as owner</strong> in the room menu.'
+                : 'You joined with a guest link, so this device can chat and watch shared sessions read-only, but cannot start or control Terminal or Screen. Ownership is a key, not an account: to control sessions from here, open the room on the owner\'s device and choose <strong>Pair a device as owner</strong>.'
+            }
           </p>
         </div>
       `
@@ -1767,7 +1879,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
 
   function showPhoneQrModal() {
     if (!room.isOwner) {
-      showToast('Only the room owner can pair other devices');
+      showToast('Only the owner can pair a device as owner');
       return;
     }
     const ownerParam =
@@ -1779,18 +1891,18 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     )}&name=${encodeURIComponent(room.roomName)}${ownerParam}`;
     const svg = generateQrSvg(pairUrl);
     openModal(
-      'Use on another device',
+      'Pair a device as owner',
       `
         <p style="font-size:13px;color:var(--muted);margin:0;">
-          Scan this QR code with your phone or tablet camera, or copy the pairing link and open it in a browser on another computer. It transfers your encrypted room key and owner identity without touching the server, so only send the link over a private channel.
+          Scan this QR code with your phone or tablet, or copy the owner pairing link and open it in a browser on another computer. That device becomes an owner: it can start and control Terminal and Screen and approve agents. The link carries your owner private key directly to the device (the server never sees it), so send it only over a private channel. To let someone just chat and watch, use <strong>Copy guest link</strong> instead.
         </p>
         <div class="qr-wrap">${svg}</div>
-        <button class="btn btn-secondary btn-full" id="copy-pair-link-btn">Copy pairing link</button>
+        <button class="btn btn-secondary btn-full" id="copy-pair-link-btn">Copy owner pairing link</button>
       `
     );
     document.getElementById('copy-pair-link-btn')?.addEventListener('click', async () => {
       await navigator.clipboard.writeText(pairUrl);
-      showToast('Pairing link copied');
+      showToast('Owner pairing link copied: keep it private');
     });
   }
 
@@ -1937,7 +2049,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         <div class="room-title-wrap" id="room-details-trigger" title="Room details">
           <div class="room-title-row">
             <h1 class="room-title">${escapeHtml(room.roomName)} <span style="font-weight:400;color:var(--muted);">(you)</span></h1>
-            <span class="badge ${room.isOwner ? 'badge-ok' : ''}">${room.isOwner ? 'Owner' : 'Guest'}</span>
+            <span class="badge ${room.isOwner ? 'badge-ok' : ''}" title="${room.isOwner ? 'This device holds the owner key' : 'Joined with a guest link: chat and watch only'}">${room.isOwner ? 'Owner' : 'Guest'}</span>
           </div>
           <div class="room-sub">
             <span class="dot" id="status-dot"></span>
@@ -1972,8 +2084,8 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         </div>
         <div class="menu-dropdown hidden" id="room-menu">
           <button class="menu-item" data-menu="agents">Connected agents</button>
-          <button class="menu-item" data-menu="invite">Invite a friend</button>
-          <button class="menu-item" data-menu="phone">Use on another device</button>
+          <button class="menu-item" data-menu="invite" title="Anyone with this link can chat and watch shared sessions, but cannot start or control Terminal or Screen">Copy guest link</button>
+          ${room.isOwner ? '<button class="menu-item" data-menu="phone" title="Make your phone or another computer an owner of this room">Pair a device as owner</button>' : ''}
           <button class="menu-item" data-menu="devices">Your devices</button>
           <button class="menu-item" data-menu="agent">Bring in an agent</button>
           <button class="menu-item" data-menu="notify">Turn on notifications</button>
@@ -2017,7 +2129,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         showAgentsModal();
       } else if (action === 'invite') {
         await navigator.clipboard.writeText(canonicalUrl);
-        showToast('Invite link copied');
+        showToast('Guest link copied (chat and watch only)');
       } else if (action === 'phone') {
         showPhoneQrModal();
       } else if (action === 'devices') {
