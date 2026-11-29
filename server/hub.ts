@@ -6,6 +6,7 @@ export type HubEvent =
   | { event: 'message'; data: MessageEnvelope }
   | { event: 'presence'; data: MessageEnvelope }
   | { event: 'term'; data: MessageEnvelope }
+  | { event: 'screen'; data: MessageEnvelope }
   | { event: 'room_closed'; data: { roomId: string; closedAt: number } };
 
 interface RoomSubscribers {

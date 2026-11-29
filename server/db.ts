@@ -10,13 +10,14 @@ export interface RoomRecord {
   created_at: number;
   closed_at: number | null;
   last_activity_at: number | null;
+  creator_email: string | null;
 }
 
 export interface MessageEnvelope {
   seq: number;
   id: string;
   roomId: string;
-  type: 'msg' | 'status' | 'presence' | 'control' | 'term';
+  type: 'msg' | 'status' | 'presence' | 'control' | 'term' | 'screen';
   ciphertext: string;
   iv: string;
   senderPubKey: string;
@@ -92,13 +93,18 @@ export class CollarDB {
     }
   }
 
-  createRoom(id: string, ownerPubKey: string, ownerFingerprint: string): RoomRecord {
+  createRoom(
+    id: string,
+    ownerPubKey: string,
+    ownerFingerprint: string,
+    creatorEmail: string | null = null
+  ): RoomRecord {
     const now = Date.now();
     this.db
       .prepare(
-        'INSERT INTO rooms (id, owner_pub_key, owner_fingerprint, created_at, last_activity_at) VALUES (?, ?, ?, ?, ?)'
+        'INSERT INTO rooms (id, owner_pub_key, owner_fingerprint, created_at, last_activity_at, creator_email) VALUES (?, ?, ?, ?, ?, ?)'
       )
-      .run(id, ownerPubKey, ownerFingerprint, now, now);
+      .run(id, ownerPubKey, ownerFingerprint, now, now, creatorEmail);
     return {
       id,
       owner_pub_key: ownerPubKey,
@@ -106,11 +112,23 @@ export class CollarDB {
       created_at: now,
       closed_at: null,
       last_activity_at: now,
+      creator_email: creatorEmail,
     };
   }
 
   getRoom(id: string): RoomRecord | undefined {
     return this.db.prepare('SELECT * FROM rooms WHERE id = ?').get(id) as RoomRecord | undefined;
+  }
+
+  getRoomsByCreator(creatorEmail: string): RoomRecord[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM rooms
+         WHERE creator_email = ? AND closed_at IS NULL
+         ORDER BY COALESCE(last_activity_at, created_at) DESC
+         LIMIT 100`
+      )
+      .all(creatorEmail) as RoomRecord[];
   }
 
   closeRoom(id: string): boolean {

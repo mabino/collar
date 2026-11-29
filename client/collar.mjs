@@ -16,7 +16,7 @@ import {
   sign as cryptoSign,
   verify as cryptoVerify,
 } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -822,6 +822,420 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
   return { exitCode };
 }
 
+function execFileAsync(bin, args, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    execFile(bin, args, { timeout: timeoutMs }, (err, stdout, stderr) => {
+      if (err) reject(err);
+      else resolve({ stdout, stderr });
+    });
+  });
+}
+
+const MAC_INPUT_PY = `
+import json, sys
+ev = json.loads(sys.argv[1])
+action = ev.get("action", "")
+try:
+    import Quartz
+    bounds = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
+    w, h = bounds.size.width, bounds.size.height
+    x = max(0.0, min(w - 1.0, float(ev.get("nx", 0.5)) * w))
+    y = max(0.0, min(h - 1.0, float(ev.get("ny", 0.5)) * h))
+    pt = (x, y)
+    if action in ("click", "dblclick"):
+        clicks = 2 if action == "dblclick" else 1
+        for c in range(1, clicks + 1):
+            d = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseDown, pt, Quartz.kCGMouseButtonLeft)
+            u = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseUp, pt, Quartz.kCGMouseButtonLeft)
+            Quartz.CGEventSetIntegerValueField(d, Quartz.kCGMouseEventClickState, c)
+            Quartz.CGEventSetIntegerValueField(u, Quartz.kCGMouseEventClickState, c)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, d)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, u)
+    elif action == "rightclick":
+        d = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventRightMouseDown, pt, Quartz.kCGMouseButtonRight)
+        u = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventRightMouseUp, pt, Quartz.kCGMouseButtonRight)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, d)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, u)
+    elif action == "scroll":
+        dy = int(ev.get("dy", 0))
+        s = Quartz.CGEventCreateScrollWheelEvent(None, Quartz.kCGScrollEventUnitLine, 1, -dy)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, s)
+except Exception:
+    sys.exit(1)
+`;
+
+async function dispatchScreenInput(ev) {
+  const action = ev.action;
+  if (process.platform === 'darwin') {
+    if (action === 'text' && typeof ev.text === 'string' && ev.text.length > 0) {
+      const escaped = ev.text.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      await execFileAsync('osascript', [
+        '-e',
+        `tell application "System Events" to keystroke "${escaped}"`,
+      ]).catch(() => {});
+      return;
+    }
+    if (action === 'key' && typeof ev.key === 'string') {
+      const keyCodes = {
+        Enter: 36,
+        Return: 36,
+        Escape: 53,
+        Tab: 48,
+        Backspace: 51,
+        Delete: 117,
+        ArrowUp: 126,
+        ArrowDown: 125,
+        ArrowLeft: 123,
+        ArrowRight: 124,
+        Space: 49,
+      };
+      const code = keyCodes[ev.key];
+      if (code !== undefined) {
+        await execFileAsync('osascript', [
+          '-e',
+          `tell application "System Events" to key code ${code}`,
+        ]).catch(() => {});
+      }
+      return;
+    }
+    if (action === 'click' || action === 'dblclick' || action === 'rightclick' || action === 'scroll') {
+      await execFileAsync('python3', ['-c', MAC_INPUT_PY, JSON.stringify(ev)]).catch(() => {});
+    }
+    return;
+  }
+
+  // Linux X11 fallback via xdotool
+  if (process.platform === 'linux') {
+    if (action === 'text' && typeof ev.text === 'string') {
+      await execFileAsync('xdotool', ['type', '--delay', '10', ev.text]).catch(() => {});
+    } else if (action === 'key' && typeof ev.key === 'string') {
+      const map = { Enter: 'Return', Backspace: 'BackSpace', ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right' };
+      await execFileAsync('xdotool', ['key', map[ev.key] || ev.key]).catch(() => {});
+    } else if (action === 'click' || action === 'rightclick' || action === 'dblclick') {
+      try {
+        const { stdout } = await execFileAsync('xdotool', ['getdisplaygeometry']);
+        const [w, h] = stdout.trim().split(/\s+/).map(Number);
+        if (w && h) {
+          const x = Math.round(Math.max(0, Math.min(1, Number(ev.nx) || 0.5)) * w);
+          const y = Math.round(Math.max(0, Math.min(1, Number(ev.ny) || 0.5)) * h);
+          const btn = action === 'rightclick' ? '3' : '1';
+          const args = ['mousemove', String(x), String(y), 'click'];
+          if (action === 'dblclick') args.push('--repeat', '2');
+          args.push(btn);
+          await execFileAsync('xdotool', args);
+        }
+      } catch {
+        // ignore if xdotool unavailable
+      }
+    }
+  }
+}
+
+async function captureScreenFrame(tmpFile, maxWidth, quality, testFrameB64) {
+  if (testFrameB64) {
+    return Buffer.from(testFrameB64, 'base64');
+  }
+  if (process.platform === 'darwin') {
+    await execFileAsync('screencapture', ['-x', '-t', 'jpg', '-C', tmpFile], 5000);
+    await execFileAsync(
+      'sips',
+      ['-Z', String(maxWidth), '-s', 'format', 'jpeg', '-s', 'formatOptions', String(quality), tmpFile, '--out', tmpFile],
+      5000
+    ).catch(() => {});
+    return fs.readFileSync(tmpFile);
+  }
+  // Linux: try scrot, grim, or ffmpeg
+  try {
+    await execFileAsync('scrot', ['-o', '-q', String(quality), tmpFile], 5000);
+    return fs.readFileSync(tmpFile);
+  } catch {
+    await execFileAsync('grim', ['-t', 'jpeg', '-q', String(quality), tmpFile], 5000);
+    return fs.readFileSync(tmpFile);
+  }
+}
+
+async function opScreen({ mode = 'ro', fps = 4, maxWidth = 1280, quality = 65, title, testFrame }) {
+  const state = loadState();
+  const sessionId = b64uEncode(randomBytes(8));
+  const targetFps = Math.max(1, Math.min(15, Number(fps) || 4));
+  const intervalMs = Math.round(1000 / targetFps);
+  const sessionTitle = title || `${state.agentName} — Screen (${os.hostname()})`;
+  const tmpFile = path.join(os.tmpdir(), `collar-screen-${process.pid}-${sessionId}.jpg`);
+
+  const sendScreen = async (payloadObj) => {
+    try {
+      await sendEnvelope(
+        state,
+        {
+          ...payloadObj,
+          sessionId,
+          senderName: state.agentName,
+          senderRole: 'agent',
+          ts: Date.now(),
+        },
+        'screen',
+        false
+      );
+    } catch {
+      // best-effort ephemeral frame
+    }
+  };
+
+  await sendEnvelope(
+    state,
+    {
+      kind: 'status',
+      text: `${state.agentName} started screen sharing (${mode === 'rw' ? 'interactive' : 'read-only'})`,
+      senderName: state.agentName,
+      senderRole: 'agent',
+      ts: Date.now(),
+    },
+    'status',
+    false
+  );
+  await sendScreen({ kind: 'screen_start', mode, title: sessionTitle, fps: targetFps });
+
+  let running = true;
+  let lastHash = '';
+  let lastFrameB64 = '';
+  const ac = new AbortController();
+
+  const stop = () => {
+    running = false;
+    ac.abort();
+  };
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
+
+  const heartbeat = setInterval(() => {
+    if (running) {
+      void sendScreen({ kind: 'screen_state', mode, title: sessionTitle, fps: targetFps });
+    }
+  }, 12_000);
+
+  // Listen for screen_sync and owner-only screen_input
+  const sseLoop = (async () => {
+    while (running && !ac.signal.aborted) {
+      try {
+        for await (const evt of streamRoomEvents(state, state.lastSeq, ac.signal)) {
+          if (evt.event === 'room_closed') {
+            stop();
+            break;
+          }
+          if (evt.event !== 'screen') continue;
+          const dec = verifyAndDecrypt(state, evt.data);
+          if (!dec) continue;
+          if (dec.senderFingerprint === state.identity.fingerprint) continue;
+          const p = dec.payload;
+          if (p.sessionId && p.sessionId !== sessionId) continue;
+
+          if (p.kind === 'screen_sync') {
+            await sendScreen({ kind: 'screen_state', mode, title: sessionTitle, fps: targetFps });
+            if (lastFrameB64) {
+              await sendScreen({ kind: 'screen_frame', mime: 'image/jpeg', data: lastFrameB64 });
+            }
+          } else if (
+            p.kind === 'screen_input' &&
+            mode === 'rw' &&
+            dec.senderFingerprint === state.ownerFingerprint
+          ) {
+            await dispatchScreenInput(p);
+          }
+        }
+      } catch {
+        if (!running || ac.signal.aborted) break;
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    }
+  })();
+
+  try {
+    while (running) {
+      const t0 = Date.now();
+      try {
+        const buf = await captureScreenFrame(tmpFile, maxWidth, quality, testFrame);
+        if (buf && buf.length > 0) {
+          const hash = createHash('sha256').update(buf).digest('hex');
+          if (hash !== lastHash) {
+            lastHash = hash;
+            lastFrameB64 = buf.toString('base64');
+            await sendScreen({ kind: 'screen_frame', mime: 'image/jpeg', data: lastFrameB64 });
+          }
+        }
+      } catch {
+        // Retry on transient capture error
+      }
+      const waitMs = Math.max(50, intervalMs - (Date.now() - t0));
+      if (running) await new Promise((r) => setTimeout(r, waitMs));
+    }
+  } finally {
+    clearInterval(heartbeat);
+    ac.abort();
+    await sseLoop.catch(() => {});
+    process.off('SIGINT', stop);
+    process.off('SIGTERM', stop);
+    try {
+      fs.rmSync(tmpFile, { force: true });
+    } catch {
+      // ignore
+    }
+    await sendScreen({ kind: 'screen_end' });
+    await sendEnvelope(
+      state,
+      {
+        kind: 'status',
+        text: `${state.agentName} stopped screen sharing`,
+        senderName: state.agentName,
+        senderRole: 'agent',
+        ts: Date.now(),
+      },
+      'status',
+      false
+    );
+  }
+}
+
+async function opHost({ allowTerm = true, allowScreen = false, rw = false, fps = 4, maxWidth = 1280, tmux, cmd }) {
+  const state = loadState();
+  const scriptPath = path.resolve(fileURLToPath(import.meta.url));
+  const hostId = state.identity.fingerprint;
+  const hostName = `${state.agentName} (${os.hostname()})`;
+
+  let termChild = null;
+  let screenChild = null;
+  let running = true;
+  const ac = new AbortController();
+
+  const sendHostState = async () => {
+    try {
+      await sendEnvelope(
+        state,
+        {
+          kind: 'host_state',
+          hostId,
+          hostName,
+          capabilities: { term: Boolean(allowTerm), screen: Boolean(allowScreen), rw: Boolean(rw) },
+          termActive: Boolean(termChild && termChild.exitCode === null),
+          screenActive: Boolean(screenChild && screenChild.exitCode === null),
+          senderName: state.agentName,
+          senderRole: 'agent',
+          ts: Date.now(),
+        },
+        'screen',
+        false
+      );
+    } catch {
+      // best-effort
+    }
+  };
+
+  const stopChild = (child) => {
+    if (child && child.exitCode === null) {
+      child.kill('SIGTERM');
+    }
+  };
+
+  const startTermChild = () => {
+    if (!allowTerm) return;
+    if (termChild && termChild.exitCode === null) return;
+    const args = [scriptPath, 'term', '--headless', rw ? '--rw' : '--ro'];
+    if (tmux) args.push('--tmux', String(tmux));
+    if (cmd) args.push('--cmd', String(cmd));
+    termChild = spawn(process.execPath, args, {
+      env: { ...process.env, COLLAR_STATE_DIR: getStateDir() },
+      stdio: 'ignore',
+    });
+    termChild.on('exit', () => {
+      termChild = null;
+      void sendHostState();
+    });
+    void sendHostState();
+  };
+
+  const startScreenChild = () => {
+    if (!allowScreen) return;
+    if (screenChild && screenChild.exitCode === null) return;
+    const args = [
+      scriptPath,
+      'screen',
+      rw ? '--rw' : '--ro',
+      '--fps',
+      String(fps),
+      '--max-width',
+      String(maxWidth),
+    ];
+    screenChild = spawn(process.execPath, args, {
+      env: { ...process.env, COLLAR_STATE_DIR: getStateDir() },
+      stdio: 'ignore',
+    });
+    screenChild.on('exit', () => {
+      screenChild = null;
+      void sendHostState();
+    });
+    void sendHostState();
+  };
+
+  const shutdown = () => {
+    running = false;
+    ac.abort();
+    stopChild(termChild);
+    stopChild(screenChild);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+
+  await sendHostState();
+  const heartbeat = setInterval(() => void sendHostState(), 15_000);
+
+  try {
+    while (running && !ac.signal.aborted) {
+      try {
+        for await (const evt of streamRoomEvents(state, state.lastSeq, ac.signal)) {
+          if (evt.event === 'room_closed') {
+            shutdown();
+            break;
+          }
+          if (evt.event !== 'screen' && evt.event !== 'term') continue;
+          const dec = verifyAndDecrypt(state, evt.data);
+          if (!dec) continue;
+          if (dec.senderFingerprint === state.identity.fingerprint) continue;
+          const p = dec.payload;
+
+          if (p.kind === 'host_sync' || p.kind === 'term_sync' || p.kind === 'screen_sync') {
+            await sendHostState();
+            continue;
+          }
+
+          // Only the pinned room owner may start/stop remote sessions
+          if (dec.senderFingerprint !== state.ownerFingerprint) continue;
+          if (p.hostId && p.hostId !== hostId) continue;
+
+          if (p.kind === 'host_start_term') startTermChild();
+          else if (p.kind === 'host_stop_term') {
+            stopChild(termChild);
+            termChild = null;
+            await sendHostState();
+          } else if (p.kind === 'host_start_screen') startScreenChild();
+          else if (p.kind === 'host_stop_screen') {
+            stopChild(screenChild);
+            screenChild = null;
+            await sendHostState();
+          }
+        }
+      } catch {
+        if (!running || ac.signal.aborted) break;
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    }
+  } finally {
+    clearInterval(heartbeat);
+    stopChild(termChild);
+    stopChild(screenChild);
+    process.off('SIGINT', shutdown);
+    process.off('SIGTERM', shutdown);
+  }
+}
+
 async function opInbox() {
   const state = loadState();
   const res = await apiRequest(state, 'GET', `/api/rooms/${state.roomId}/messages?after=${state.lastSeq}&limit=500`);
@@ -1249,6 +1663,8 @@ Commands:
   wait [duration]                                   Listen for next message (default 24h)
   inbox                                             Check unread messages
   term [--ro | --rw] [--cmd "..."] [--tmux <name>]  Share live E2EE terminal in room
+  screen [--ro | --rw] [--fps 4] [--max-width 1280] Share live E2EE screen in room
+  host [--allow-term] [--allow-screen] [--rw]       Wait for owner to start/stop term or screen
   leave [reason]                                    Announce departure and leave room
   mcp                                               Run as MCP stdio server`);
     process.exit(0);
@@ -1320,6 +1736,26 @@ Commands:
         headless: Boolean(flags.headless),
       });
       process.exit(res.exitCode);
+    } else if (cmd === 'screen') {
+      await opScreen({
+        mode: flags.rw ? 'rw' : 'ro',
+        fps: flags.fps ? Number(flags.fps) : 4,
+        maxWidth: flags['max-width'] ? Number(flags['max-width']) : 1280,
+        quality: flags.quality ? Number(flags.quality) : 65,
+        title: typeof flags.title === 'string' ? flags.title : undefined,
+        testFrame: typeof flags['test-frame'] === 'string' ? flags['test-frame'] : undefined,
+      });
+    } else if (cmd === 'host') {
+      const hasExplicit = Boolean(flags['allow-term'] || flags['allow-screen']);
+      await opHost({
+        allowTerm: hasExplicit ? Boolean(flags['allow-term']) : true,
+        allowScreen: hasExplicit ? Boolean(flags['allow-screen']) : true,
+        rw: Boolean(flags.rw),
+        fps: flags.fps ? Number(flags.fps) : 4,
+        maxWidth: flags['max-width'] ? Number(flags['max-width']) : 1280,
+        tmux: typeof flags.tmux === 'string' ? flags.tmux : undefined,
+        cmd: typeof flags.cmd === 'string' ? flags.cmd : undefined,
+      });
     } else if (cmd === 'leave') {
       const reason = positionals.join(' ').trim() || undefined;
       const res = await opLeave(reason);

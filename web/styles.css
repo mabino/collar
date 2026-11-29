@@ -640,3 +640,44 @@ details.mcp-details summary {
 .term-key:active {
   border-color: var(--accent);
 }
+
+/* E2EE Screen Share Viewer */
+.screen-viewport {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #020617;
+  padding: 8px;
+  overflow: hidden;
+}
+
+.screen-img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 6px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.screen-img.interactive {
+  cursor: crosshair;
+}
+
+.screen-input-bar {
+  display: flex;
+  gap: 6px;
+  padding: 8px 10px;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.screen-input-bar input {
+  flex: 1 1 180px;
+  padding: 7px 10px;
+  font-size: 13px;
+}

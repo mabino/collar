@@ -493,3 +493,94 @@ test('E2EE terminal screen share & owner-only remote control', async (t) => {
   const persisted = await fetch(`${origin}/api/rooms/${roomId}/messages?after=0`).then((r) => r.json());
   assert.ok(persisted.messages.every((m: { type: string }) => m.type !== 'term'));
 });
+
+test('Authenticated my-rooms list/close and E2EE screen share frames', async (t) => {
+  const app: CollarApp = createApp({
+    dbPath: ':memory:',
+    createRoomAllowedEmails: 'mabino@gmail.com,other@example.com',
+  });
+  await new Promise<void>((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const { port } = app.server.address() as AddressInfo;
+  const origin = `http://127.0.0.1:${port}`;
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'collar-screen-test-'));
+
+  t.after(async () => {
+    await app.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  });
+
+  // Unauthenticated /api/my-rooms rejected
+  const unauthMy = await fetch(`${origin}/api/my-rooms`);
+  assert.equal(unauthMy.status, 401);
+
+  const owner = await webCrypto.generateEd25519Identity();
+  const roomSecret = webCrypto.randomB64u(16);
+
+  const created = await fetch(`${origin}/api/rooms`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Auth-Email': 'mabino@gmail.com' },
+    body: JSON.stringify({ ownerPubKey: owner.pubKey }),
+  }).then((r) => r.json());
+  const roomId = created.id as string;
+
+  // Lists room for creator
+  const myRooms = await fetch(`${origin}/api/my-rooms`, {
+    headers: { 'X-Auth-Email': 'mabino@gmail.com' },
+  }).then((r) => r.json());
+  assert.equal(myRooms.rooms.length, 1);
+  assert.equal(myRooms.rooms[0].id, roomId);
+
+  // Other user cannot close it
+  const badClose = await fetch(`${origin}/api/my-rooms/close`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Auth-Email': 'other@example.com' },
+    body: JSON.stringify({ roomId }),
+  });
+  assert.equal(badClose.status, 403);
+
+  // E2EE screen share frame delivery (ephemeral, not persisted)
+  const roomUrl = `${origin}/r/${roomId}#${roomSecret}.${owner.fingerprint}`;
+  const joinRes = await runCli(['join', roomUrl, '--name', 'ScreenHost'], stateDir);
+  assert.equal(joinRes.code, 0, joinRes.stderr);
+
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?room=${roomId}`);
+  await new Promise<void>((resolve) => ws.once('open', () => resolve()));
+  t.after(() => ws.close());
+
+  const sampleB64 = Buffer.from('FAKE_JPEG_FRAME_DATA').toString('base64');
+  let gotFrameData = '';
+  let resolveFrame!: () => void;
+  const frameP = new Promise<void>((r) => (resolveFrame = r));
+
+  ws.on('message', async (raw) => {
+    const frame = JSON.parse(raw.toString('utf8'));
+    if (frame.event !== 'screen') return;
+    const dec = await webCrypto.verifyAndDecrypt({ roomId, roomSecret, envelope: frame.data });
+    if (dec?.payload.kind === 'screen_frame') {
+      gotFrameData = dec.payload.data;
+      resolveFrame();
+    }
+  });
+
+  const screenProc = spawnCli(['screen', '--ro', '--fps', '5', '--test-frame', sampleB64], stateDir);
+  await frameP;
+  assert.equal(gotFrameData, sampleB64);
+  screenProc.child.kill('SIGTERM');
+  await screenProc.done;
+
+  const persisted = await fetch(`${origin}/api/rooms/${roomId}/messages?after=0`).then((r) => r.json());
+  assert.ok(persisted.messages.every((m: { type: string }) => m.type !== 'screen'));
+
+  // Creator closes room from /api/my-rooms/close
+  const okClose = await fetch(`${origin}/api/my-rooms/close`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Auth-Email': 'mabino@gmail.com' },
+    body: JSON.stringify({ roomId }),
+  });
+  assert.equal(okClose.status, 200);
+
+  const afterClose = await fetch(`${origin}/api/my-rooms`, {
+    headers: { 'X-Auth-Email': 'mabino@gmail.com' },
+  }).then((r) => r.json());
+  assert.equal(afterClose.rooms.length, 0);
+});

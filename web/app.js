@@ -81,7 +81,7 @@ function formatTime(ts) {
 // ─── Landing View ────────────────────────────────────────────────────────────
 
 async function renderLanding() {
-  const rooms = Object.values(loadRoomsMap()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  const localMap = loadRoomsMap();
   const cryptoOk = Boolean(window.crypto && window.crypto.subtle);
   let cfg = { roomCreationGated: false, tokenAccepted: false, emailAllowed: false, authEmail: null, canCreateRoom: true };
   try {
@@ -90,6 +90,48 @@ async function renderLanding() {
   } catch {
     // Fallback to open UI if config endpoint is unreachable
   }
+
+  let serverRooms = [];
+  if (cfg.authEmail) {
+    try {
+      const res = await fetch(`${BASE}/api/my-rooms`, { cache: 'no-store' });
+      if (res.ok) {
+        const data = await res.json();
+        serverRooms = Array.isArray(data.rooms) ? data.rooms : [];
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // Merge server-side authenticated rooms with locally saved rooms
+  const merged = new Map();
+  for (const sr of serverRooms) {
+    const loc = localMap[sr.id];
+    merged.set(sr.id, {
+      roomId: sr.id,
+      roomName: loc?.roomName || `Room ${sr.id.slice(0, 8)}`,
+      ownerFingerprint: sr.ownerFingerprint,
+      lastActivityAt: sr.lastActivityAt || sr.createdAt,
+      local: loc || null,
+      fromServer: true,
+    });
+  }
+  for (const loc of Object.values(localMap)) {
+    if (!merged.has(loc.roomId)) {
+      merged.set(loc.roomId, {
+        roomId: loc.roomId,
+        roomName: loc.roomName || loc.roomId,
+        ownerFingerprint: loc.ownerFingerprint,
+        lastActivityAt: loc.updatedAt || 0,
+        local: loc,
+        fromServer: false,
+      });
+    }
+  }
+  const allRooms = Array.from(merged.values()).sort(
+    (a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0)
+  );
 
   const savedToken = localStorage.getItem(CREATE_TOKEN_KEY) || '';
   const needsPasscode = cfg.roomCreationGated && !cfg.canCreateRoom && cfg.tokenAccepted;
@@ -154,21 +196,38 @@ async function renderLanding() {
       }
 
       ${
-        rooms.length > 0
+        allRooms.length > 0
           ? `<div class="card">
-               <div class="field-label">Rooms on this device</div>
+               <div class="field-label">${cfg.authEmail ? 'Your active rooms' : 'Rooms on this device'}</div>
                <div class="saved-rooms">
-                 ${rooms
-                   .map(
-                     (r) => `
-                   <a class="saved-room-item" href="${BASE}/r/${encodeURIComponent(r.roomId)}#${encodeURIComponent(r.roomSecret)}.${encodeURIComponent(r.ownerFingerprint)}">
-                     <div>
-                       <strong>${escapeHtml(r.roomName || r.roomId)}</strong>
-                       <div style="font-size: 12px; color: var(--muted);">${r.isOwner ? 'Owner' : 'Guest'} · ${escapeHtml(formatFingerprint(r.ownerFingerprint))}</div>
-                     </div>
-                     <span style="color: var(--muted);">→</span>
-                   </a>`
-                   )
+                 ${allRooms
+                   .map((r) => {
+                     const canOpen = Boolean(r.local);
+                     const canClose = Boolean(r.fromServer || r.local?.isOwner);
+                     const href = r.local
+                       ? `${BASE}/r/${encodeURIComponent(r.roomId)}#${encodeURIComponent(r.local.roomSecret)}.${encodeURIComponent(r.local.ownerFingerprint)}`
+                       : '';
+                     const sub = `${r.local ? (r.local.isOwner ? 'Owner' : 'Guest') : 'Other device'} · ${formatFingerprint(r.ownerFingerprint)}${r.lastActivityAt ? ` · ${formatTime(r.lastActivityAt)}` : ''}`;
+                     return `
+                       <div class="saved-room-item" style="gap: 10px;">
+                         ${
+                           canOpen
+                             ? `<a href="${href}" style="flex:1;min-width:0;color:inherit;">
+                                  <strong style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(r.roomName)}</strong>
+                                  <div style="font-size: 12px; color: var(--muted);">${escapeHtml(sub)}</div>
+                                </a>`
+                             : `<div style="flex:1;min-width:0;">
+                                  <strong style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(r.roomName)}</strong>
+                                  <div style="font-size: 12px; color: var(--muted);">${escapeHtml(sub)}</div>
+                                </div>`
+                         }
+                         ${
+                           canClose
+                             ? `<button class="btn btn-danger" style="padding:6px 10px;font-size:12px;" data-close-room="${escapeHtml(r.roomId)}" data-from-server="${r.fromServer ? '1' : '0'}">Close</button>`
+                             : ''
+                         }
+                       </div>`;
+                   })
                    .join('')}
                </div>
              </div>`
@@ -176,6 +235,44 @@ async function renderLanding() {
       }
     </main>
   `;
+
+  appEl.querySelectorAll('[data-close-room]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const targetId = btn.dataset.closeRoom;
+      const fromServer = btn.dataset.fromServer === '1';
+      if (!confirm('Close this room for everyone and erase all encrypted messages from the relay?')) {
+        return;
+      }
+      try {
+        let res;
+        if (fromServer) {
+          res = await fetch(`${BASE}/api/my-rooms/close`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ roomId: targetId }),
+          });
+        } else {
+          const loc = localMap[targetId];
+          if (!loc?.identity) throw new Error('Missing owner key');
+          const signature = await signRoomClose(targetId, loc.identity);
+          res = await fetch(`${BASE}/api/rooms/${encodeURIComponent(targetId)}/close`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ signature }),
+          });
+        }
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.error || 'Could not close room');
+        }
+        deleteRoomRecord(targetId);
+        showToast('Room closed');
+        void renderLanding();
+      } catch (err) {
+        showToast(err.message || 'Could not close room');
+      }
+    });
+  });
 
   const form = document.getElementById('create-room-form');
   form?.addEventListener('submit', async (e) => {
@@ -324,6 +421,8 @@ async function initRoomView(roomId) {
     menuOpen: false,
     modal: null,
     terminal: null,
+    screen: null,
+    host: null,
   };
 
   function b64ToBytes(b64) {
@@ -339,7 +438,7 @@ async function initRoomView(roomId) {
     return btoa(bin);
   }
 
-  async function sendTermFrame(payload) {
+  async function sendEphemeralFrame(type, payload) {
     const env = await encryptAndSign({
       roomId,
       roomSecret,
@@ -351,7 +450,7 @@ async function initRoomView(roomId) {
         deviceId: getDeviceInfo().deviceId,
         ts: Date.now(),
       },
-      type: 'term',
+      type,
       notify: false,
     });
     if (state.ws && state.ws.readyState === WebSocket.OPEN) {
@@ -365,16 +464,44 @@ async function initRoomView(roomId) {
     });
   }
 
+  function sendTermFrame(payload) {
+    return sendEphemeralFrame('term', payload);
+  }
+
+  function sendScreenFrame(payload) {
+    return sendEphemeralFrame('screen', payload);
+  }
+
   function updateTerminalButton() {
     const btn = document.getElementById('open-term-btn');
-    if (!btn) return;
-    const t = state.terminal;
-    if (!t || !t.active) {
-      btn.classList.add('hidden');
-      return;
+    if (btn) {
+      const t = state.terminal;
+      const hostCanTerm = Boolean(room.isOwner && state.host?.capabilities?.term);
+      if (t && t.active) {
+        btn.classList.remove('hidden');
+        btn.textContent = t.mode === 'rw' ? 'Terminal (RW)' : 'Terminal (RO)';
+      } else if (hostCanTerm) {
+        btn.classList.remove('hidden');
+        btn.textContent = 'Start Term';
+      } else {
+        btn.classList.add('hidden');
+      }
     }
-    btn.classList.remove('hidden');
-    btn.textContent = t.mode === 'rw' ? 'Terminal (RW)' : 'Terminal (RO)';
+
+    const sBtn = document.getElementById('open-screen-btn');
+    if (sBtn) {
+      const s = state.screen;
+      const hostCanScreen = Boolean(room.isOwner && state.host?.capabilities?.screen);
+      if (s && s.active) {
+        sBtn.classList.remove('hidden');
+        sBtn.textContent = s.mode === 'rw' ? 'Screen (RW)' : 'Screen (RO)';
+      } else if (hostCanScreen) {
+        sBtn.classList.remove('hidden');
+        sBtn.textContent = 'Start Screen';
+      } else {
+        sBtn.classList.add('hidden');
+      }
+    }
   }
 
   function closeTerminalDrawer() {
@@ -399,6 +526,7 @@ async function initRoomView(roomId) {
     if (!t) return;
     closeTerminalDrawer();
     const canControl = Boolean(room.isOwner && t.mode === 'rw' && t.active);
+    const hostManaged = Boolean(room.isOwner && state.host?.capabilities?.term);
 
     const overlay = document.createElement('div');
     overlay.className = 'term-overlay';
@@ -411,7 +539,10 @@ async function initRoomView(roomId) {
             <span class="label">${escapeHtml(t.title || 'Shared Terminal')}</span>
             <span class="badge ${canControl ? 'badge-warn' : ''}">${canControl ? 'Interactive' : 'Read-only'}</span>
           </div>
-          <button class="icon-btn" id="close-term-btn" aria-label="Close terminal">✕</button>
+          <div style="display:flex;align-items:center;gap:6px;">
+            ${hostManaged ? '<button class="btn btn-danger" id="stop-host-term-btn" style="padding:5px 10px;font-size:12px;">Stop Term</button>' : ''}
+            <button class="icon-btn" id="close-term-btn" aria-label="Close terminal">✕</button>
+          </div>
         </div>
         <div class="term-viewport" id="term-viewport"></div>
         ${
@@ -434,6 +565,10 @@ async function initRoomView(roomId) {
     `;
     document.body.appendChild(overlay);
     document.getElementById('close-term-btn')?.addEventListener('click', closeTerminalDrawer);
+    document.getElementById('stop-host-term-btn')?.addEventListener('click', async () => {
+      await sendScreenFrame({ kind: 'host_stop_term', hostId: state.host?.hostId });
+      closeTerminalDrawer();
+    });
     overlay.addEventListener('click', (e) => {
       if (e.target === overlay) closeTerminalDrawer();
     });
@@ -600,6 +735,186 @@ async function initRoomView(roomId) {
       updateTerminalButton();
       if (state.terminal.open && state.terminal.xterm) {
         state.terminal.xterm.write('\r\n\x1b[33m[Shared terminal ended]\x1b[0m\r\n');
+      }
+    }
+  }
+
+  function closeScreenDrawer() {
+    document.getElementById('screen-overlay')?.remove();
+    if (state.screen) state.screen.open = false;
+  }
+
+  function openScreenDrawer() {
+    const s = state.screen;
+    if (!s) return;
+    closeScreenDrawer();
+    const canControl = Boolean(room.isOwner && s.mode === 'rw' && s.active);
+    const hostManaged = Boolean(room.isOwner && state.host?.capabilities?.screen);
+
+    const overlay = document.createElement('div');
+    overlay.className = 'term-overlay';
+    overlay.id = 'screen-overlay';
+    overlay.innerHTML = `
+      <div class="term-panel">
+        <div class="term-bar">
+          <div class="term-bar-title">
+            <span class="dot ${s.active ? 'listening' : ''}"></span>
+            <span class="label">${escapeHtml(s.title || 'Shared Screen')}</span>
+            <span class="badge ${canControl ? 'badge-warn' : ''}">${canControl ? 'Interactive' : 'Read-only'}</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;">
+            ${hostManaged ? '<button class="btn btn-danger" id="stop-host-screen-btn" style="padding:5px 10px;font-size:12px;">Stop Share</button>' : ''}
+            <button class="icon-btn" id="close-screen-btn" aria-label="Close screen">✕</button>
+          </div>
+        </div>
+        <div class="screen-viewport">
+          <img id="screen-img" class="screen-img ${canControl ? 'interactive' : ''}" src="${s.lastFrameUrl || ''}" alt="Remote screen" />
+        </div>
+        ${
+          canControl
+            ? `<div class="screen-input-bar">
+                 <form id="screen-text-form" style="display:flex;gap:6px;flex:1 1 200px;">
+                   <input id="screen-text-input" class="input" type="text" placeholder="Type text to send..." autocomplete="off" />
+                   <button class="btn btn-primary" type="submit" style="padding:6px 12px;font-size:12px;">Send</button>
+                 </form>
+                 <button class="term-key" data-skey="Enter">Enter</button>
+                 <button class="term-key" data-skey="Escape">Esc</button>
+                 <button class="term-key" data-skey="Tab">Tab</button>
+                 <button class="term-key" data-skey="Backspace">⌫</button>
+                 <button class="term-key" data-skey="ArrowUp">↑</button>
+                 <button class="term-key" data-skey="ArrowDown">↓</button>
+                 <button class="term-key" data-skey="ArrowLeft">←</button>
+                 <button class="term-key" data-skey="ArrowRight">→</button>
+               </div>`
+            : ''
+        }
+      </div>
+    `;
+    document.body.appendChild(overlay);
+    s.open = true;
+
+    document.getElementById('close-screen-btn')?.addEventListener('click', closeScreenDrawer);
+    overlay.addEventListener('click', (e) => {
+      if (e.target === overlay) closeScreenDrawer();
+    });
+    document.getElementById('stop-host-screen-btn')?.addEventListener('click', async () => {
+      await sendScreenFrame({ kind: 'host_stop_screen', hostId: state.host?.hostId });
+      closeScreenDrawer();
+    });
+
+    if (canControl) {
+      const img = document.getElementById('screen-img');
+      const coords = (e) => {
+        const rect = img.getBoundingClientRect();
+        if (!rect.width || !rect.height) return null;
+        return {
+          nx: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
+          ny: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)),
+        };
+      };
+      img?.addEventListener('click', (e) => {
+        const c = coords(e);
+        if (c) void sendScreenFrame({ kind: 'screen_input', sessionId: s.sessionId, action: 'click', ...c });
+      });
+      img?.addEventListener('dblclick', (e) => {
+        const c = coords(e);
+        if (c) void sendScreenFrame({ kind: 'screen_input', sessionId: s.sessionId, action: 'dblclick', ...c });
+      });
+      img?.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        const c = coords(e);
+        if (c) void sendScreenFrame({ kind: 'screen_input', sessionId: s.sessionId, action: 'rightclick', ...c });
+      });
+      img?.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        const c = coords(e);
+        if (c) {
+          const dy = Math.sign(e.deltaY) * 3;
+          void sendScreenFrame({ kind: 'screen_input', sessionId: s.sessionId, action: 'scroll', dy, ...c });
+        }
+      }, { passive: false });
+
+      document.getElementById('screen-text-form')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const inp = document.getElementById('screen-text-input');
+        const text = inp.value;
+        if (!text) return;
+        inp.value = '';
+        await sendScreenFrame({ kind: 'screen_input', sessionId: s.sessionId, action: 'text', text });
+      });
+
+      document.querySelectorAll('[data-skey]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          void sendScreenFrame({ kind: 'screen_input', sessionId: s.sessionId, action: 'key', key: btn.dataset.skey });
+        });
+      });
+    }
+
+    if (!s.lastFrameUrl) {
+      void sendScreenFrame({ kind: 'screen_sync', sessionId: s.sessionId });
+    }
+  }
+
+  function handleScreenFrame(dec) {
+    const { payload } = dec;
+    if (payload.kind === 'host_state') {
+      state.host = {
+        hostId: payload.hostId,
+        hostName: payload.hostName,
+        capabilities: payload.capabilities || {},
+        termActive: Boolean(payload.termActive),
+        screenActive: Boolean(payload.screenActive),
+      };
+      updateTerminalButton();
+      return;
+    }
+
+    const sid = payload.sessionId;
+    if (!sid) return;
+
+    if (payload.kind === 'screen_start' || payload.kind === 'screen_state') {
+      const existing = state.screen && state.screen.sessionId === sid ? state.screen : null;
+      state.screen = existing || {
+        sessionId: sid,
+        mode: payload.mode || 'ro',
+        title: payload.title || `${payload.senderName || 'Host'} screen`,
+        active: true,
+        open: false,
+        lastFrameUrl: '',
+      };
+      state.screen.mode = payload.mode || state.screen.mode;
+      state.screen.title = payload.title || state.screen.title;
+      state.screen.active = true;
+      updateTerminalButton();
+      return;
+    }
+
+    if (payload.kind === 'screen_frame' && typeof payload.data === 'string') {
+      if (!state.screen || state.screen.sessionId !== sid) {
+        state.screen = {
+          sessionId: sid,
+          mode: 'ro',
+          title: `${payload.senderName || 'Host'} screen`,
+          active: true,
+          open: false,
+          lastFrameUrl: '',
+        };
+        updateTerminalButton();
+      }
+      const url = `data:${payload.mime || 'image/jpeg'};base64,${payload.data}`;
+      state.screen.lastFrameUrl = url;
+      if (state.screen.open) {
+        const img = document.getElementById('screen-img');
+        if (img) img.src = url;
+      }
+      return;
+    }
+
+    if (payload.kind === 'screen_end' && state.screen && state.screen.sessionId === sid) {
+      state.screen.active = false;
+      updateTerminalButton();
+      if (state.screen.open) {
+        showToast('Screen sharing stopped');
       }
     }
   }
@@ -1109,6 +1424,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         </div>
         <div class="header-actions">
           <button class="btn btn-secondary hidden" id="open-term-btn" style="padding:6px 10px;font-size:12px;">Terminal</button>
+          <button class="btn btn-secondary hidden" id="open-screen-btn" style="padding:6px 10px;font-size:12px;">Screen</button>
           <button class="btn btn-danger hidden" id="stop-agent-btn" style="padding:6px 10px;font-size:12px;">Stop</button>
           <button class="icon-btn" id="menu-toggle-btn" aria-label="Room menu" style="font-size:20px;">⋮</button>
         </div>
@@ -1172,7 +1488,23 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     });
   });
 
-  document.getElementById('open-term-btn').addEventListener('click', openTerminalDrawer);
+  document.getElementById('open-term-btn').addEventListener('click', async () => {
+    if (state.terminal?.active) {
+      openTerminalDrawer();
+    } else if (room.isOwner && state.host?.capabilities?.term) {
+      await sendScreenFrame({ kind: 'host_start_term', hostId: state.host.hostId });
+      showToast('Starting remote terminal...');
+    }
+  });
+
+  document.getElementById('open-screen-btn').addEventListener('click', async () => {
+    if (state.screen?.active) {
+      openScreenDrawer();
+    } else if (room.isOwner && state.host?.capabilities?.screen) {
+      await sendScreenFrame({ kind: 'host_start_screen', hostId: state.host.hostId });
+      showToast('Starting remote screen share...');
+    }
+  });
 
   document.getElementById('stop-agent-btn').addEventListener('click', async () => {
     await sendPayload({ kind: 'stop', text: 'Stop requested by owner' }, 'control', true);
@@ -1208,9 +1540,10 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
           // ignore
         }
       }
-      // Ask any active shared terminal in the room to announce its state
+      // Ask any active shared terminal, screen, or host daemon to announce its state
       try {
         await sendTermFrame({ kind: 'term_sync' });
+        await sendScreenFrame({ kind: 'host_sync' });
       } catch {
         // ignore
       }
@@ -1228,6 +1561,11 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         if (frame.event === 'term') {
           const dec = await verifyAndDecrypt({ roomId, roomSecret, envelope: frame.data });
           if (dec) handleTermFrame(dec);
+          return;
+        }
+        if (frame.event === 'screen') {
+          const dec = await verifyAndDecrypt({ roomId, roomSecret, envelope: frame.data });
+          if (dec) handleScreenFrame(dec);
           return;
         }
         if (frame.event === 'message' || frame.event === 'presence') {

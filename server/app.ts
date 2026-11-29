@@ -15,7 +15,7 @@ import {
 } from './crypto.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const MAX_BODY_BYTES = 256 * 1024;
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const ROOM_ID_RE = /^[A-Za-z0-9_-]{12,64}$/;
 
 function resolveProjectRoot(): string {
@@ -213,7 +213,12 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
     const notify = Boolean(body.notify);
 
     if (
-      (type !== 'msg' && type !== 'status' && type !== 'presence' && type !== 'control' && type !== 'term') ||
+      (type !== 'msg' &&
+        type !== 'status' &&
+        type !== 'presence' &&
+        type !== 'control' &&
+        type !== 'term' &&
+        type !== 'screen') ||
       typeof ciphertext !== 'string' ||
       typeof iv !== 'string' ||
       typeof senderPubKey !== 'string' ||
@@ -226,7 +231,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
       return { ok: false, status: 403, error: 'Invalid Ed25519 signature' };
     }
 
-    if (type === 'presence' || type === 'term') {
+    if (type === 'presence' || type === 'term' || type === 'screen') {
       const envelope: MessageEnvelope = {
         seq: 0,
         id,
@@ -313,6 +318,49 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         return sendJson(res, 200, { publicKey: push.publicKey });
       }
 
+      // Authenticated user's active rooms (created via trusted proxy email header)
+      if (method === 'GET' && pathname === '/api/my-rooms') {
+        const authEmail = getAuthEmail(req);
+        if (!authEmail) {
+          return sendJson(res, 401, { error: 'Authentication required' });
+        }
+        const rows = db.getRoomsByCreator(authEmail);
+        return sendJson(res, 200, {
+          email: authEmail,
+          rooms: rows.map((r) => ({
+            id: r.id,
+            ownerFingerprint: r.owner_fingerprint,
+            createdAt: r.created_at,
+            lastActivityAt: r.last_activity_at ?? r.created_at,
+          })),
+        });
+      }
+
+      if (method === 'POST' && pathname === '/api/my-rooms/close') {
+        const authEmail = getAuthEmail(req);
+        if (!authEmail) {
+          return sendJson(res, 401, { error: 'Authentication required' });
+        }
+        const body = await readJsonBody(req);
+        const roomId = typeof body.roomId === 'string' ? body.roomId : '';
+        if (!ROOM_ID_RE.test(roomId)) {
+          return sendJson(res, 400, { error: 'Invalid roomId' });
+        }
+        const room = db.getRoom(roomId);
+        if (!room) return sendJson(res, 404, { error: 'Room not found' });
+        if (room.creator_email !== authEmail) {
+          return sendJson(res, 403, { error: 'Not authorized to close this room' });
+        }
+        if (room.closed_at !== null) {
+          return sendJson(res, 200, { ok: true, alreadyClosed: true });
+        }
+        db.closeRoom(roomId);
+        const closedAt = Date.now();
+        hub.broadcast(roomId, { event: 'room_closed', data: { roomId, closedAt } });
+        hub.closeRoomConnections(roomId);
+        return sendJson(res, 200, { ok: true, closedAt });
+      }
+
       // Create room
       if (method === 'POST' && pathname === '/api/rooms') {
         const auth = isRoomCreationAuthorized(req);
@@ -341,7 +389,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         if (db.getRoom(roomId)) {
           return sendJson(res, 409, { error: 'Room already exists' });
         }
-        const room = db.createRoom(roomId, ownerPubKey, ownerFingerprint);
+        const room = db.createRoom(roomId, ownerPubKey, ownerFingerprint, auth.authEmail);
         return sendJson(res, 201, {
           id: room.id,
           ownerPubKey: room.owner_pub_key,
