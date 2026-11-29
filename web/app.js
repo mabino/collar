@@ -315,6 +315,11 @@ async function renderLanding() {
                                 </div>`
                          }
                          ${
+                           canOpen
+                             ? `<button class="btn btn-secondary" style="padding:6px 10px;font-size:12px;" data-copy-room-link="${escapeHtml(r.roomId)}">Copy Link</button>`
+                             : ''
+                         }
+                         ${
                            canClose
                              ? `<button class="btn btn-danger" style="padding:6px 10px;font-size:12px;" data-close-room="${escapeHtml(r.roomId)}" data-from-server="${r.fromServer ? '1' : '0'}">Close</button>`
                              : ''
@@ -328,6 +333,24 @@ async function renderLanding() {
       }
     </main>
   `;
+
+  appEl.querySelectorAll('[data-copy-room-link]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const targetId = btn.dataset.copyRoomLink;
+      const loc = localMap[targetId];
+      if (!loc?.roomSecret || !loc?.ownerFingerprint) {
+        showToast('Room key not available on this device');
+        return;
+      }
+      const fullUrl = `${window.location.origin}${BASE}/r/${encodeURIComponent(targetId)}#${encodeURIComponent(loc.roomSecret)}.${encodeURIComponent(loc.ownerFingerprint)}`;
+      try {
+        await navigator.clipboard.writeText(fullUrl);
+        showToast('Room link copied');
+      } catch {
+        window.prompt('Copy room link:', fullUrl);
+      }
+    });
+  });
 
   appEl.querySelectorAll('[data-close-room]').forEach((btn) => {
     btn.addEventListener('click', async () => {
