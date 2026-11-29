@@ -1219,7 +1219,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       } else if (!state.agents.has(senderFingerprint)) {
         state.agents.set(senderFingerprint, {
           name: payload.senderName || 'Agent',
-          state: 'working',
+          state: 'idle',
           lastSeen: envelope.createdAt || Date.now(),
         });
       }
@@ -1237,9 +1237,11 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
   function getActiveAgentSummary() {
     if (state.agents.size === 0) return { cls: '', text: 'Waiting for agent to join' };
     const list = Array.from(state.agents.values());
+    const working = list.find((a) => a.state === 'working');
+    if (working) return { cls: 'working', text: `${working.name} · working` };
     const listening = list.find((a) => a.state === 'listening');
     if (listening) return { cls: 'listening', text: `${listening.name} · listening` };
-    return { cls: 'working', text: `${list[0].name} · working` };
+    return { cls: '', text: `${list[0].name} · connected` };
   }
 
   function renderThinkingIndicator() {
