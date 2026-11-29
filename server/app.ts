@@ -213,7 +213,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
     const notify = Boolean(body.notify);
 
     if (
-      (type !== 'msg' && type !== 'status' && type !== 'presence' && type !== 'control') ||
+      (type !== 'msg' && type !== 'status' && type !== 'presence' && type !== 'control' && type !== 'term') ||
       typeof ciphertext !== 'string' ||
       typeof iv !== 'string' ||
       typeof senderPubKey !== 'string' ||
@@ -226,12 +226,12 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
       return { ok: false, status: 403, error: 'Invalid Ed25519 signature' };
     }
 
-    if (type === 'presence') {
+    if (type === 'presence' || type === 'term') {
       const envelope: MessageEnvelope = {
         seq: 0,
         id,
         roomId,
-        type: 'presence',
+        type,
         ciphertext,
         iv,
         senderPubKey,
@@ -239,7 +239,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         notify: false,
         createdAt: Date.now(),
       };
-      hub.broadcast(roomId, { event: 'presence', data: envelope });
+      hub.broadcast(roomId, { event: type, data: envelope });
       return { ok: true, envelope };
     }
 
@@ -458,6 +458,18 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
           }
           return sendJson(res, 200, { ok: true });
         }
+      }
+
+      // Self-hosted xterm.js assets for in-room E2EE terminal sharing
+      if (method === 'GET' && pathname.startsWith('/vendor/xterm/')) {
+        const vendorMap: Record<string, string> = {
+          '/vendor/xterm/xterm.js': path.join(projectRoot, 'node_modules/@xterm/xterm/lib/xterm.js'),
+          '/vendor/xterm/xterm.css': path.join(projectRoot, 'node_modules/@xterm/xterm/css/xterm.css'),
+          '/vendor/xterm/addon-fit.js': path.join(projectRoot, 'node_modules/@xterm/addon-fit/lib/addon-fit.js'),
+        };
+        const target = vendorMap[pathname];
+        if (target && serveStaticFile(res, target, 'public, max-age=86400')) return;
+        return sendJson(res, 404, { error: 'Vendor asset not found' });
       }
 
       // Agent script & protocol guide

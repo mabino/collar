@@ -323,7 +323,286 @@ async function initRoomView(roomId) {
     ws: null,
     menuOpen: false,
     modal: null,
+    terminal: null,
   };
+
+  function b64ToBytes(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function bytesToB64(bytes) {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+
+  async function sendTermFrame(payload) {
+    const env = await encryptAndSign({
+      roomId,
+      roomSecret,
+      identity: room.identity,
+      payload: {
+        ...payload,
+        senderName: room.displayName || (room.isOwner ? 'Owner' : 'Guest'),
+        senderRole: 'human',
+        deviceId: getDeviceInfo().deviceId,
+        ts: Date.now(),
+      },
+      type: 'term',
+      notify: false,
+    });
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      state.ws.send(JSON.stringify({ action: 'send', envelope: env }));
+      return;
+    }
+    await fetch(`${BASE}/api/rooms/${roomId}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(env),
+    });
+  }
+
+  function updateTerminalButton() {
+    const btn = document.getElementById('open-term-btn');
+    if (!btn) return;
+    const t = state.terminal;
+    if (!t || !t.active) {
+      btn.classList.add('hidden');
+      return;
+    }
+    btn.classList.remove('hidden');
+    btn.textContent = t.mode === 'rw' ? 'Terminal (RW)' : 'Terminal (RO)';
+  }
+
+  function closeTerminalDrawer() {
+    const overlay = document.getElementById('term-overlay');
+    if (overlay) overlay.remove();
+    if (state.terminal) {
+      state.terminal.open = false;
+      if (state.terminal.resizeObs) {
+        state.terminal.resizeObs.disconnect();
+        state.terminal.resizeObs = null;
+      }
+      if (state.terminal.xterm) {
+        state.terminal.xterm.dispose();
+        state.terminal.xterm = null;
+        state.terminal.fitAddon = null;
+      }
+    }
+  }
+
+  function openTerminalDrawer() {
+    const t = state.terminal;
+    if (!t) return;
+    closeTerminalDrawer();
+    const canControl = Boolean(room.isOwner && t.mode === 'rw' && t.active);
+
+    const overlay = document.createElement('div');
+    overlay.className = 'term-overlay';
+    overlay.id = 'term-overlay';
+    overlay.innerHTML = `
+      <div class="term-panel">
+        <div class="term-bar">
+          <div class="term-bar-title">
+            <span class="dot ${t.active ? 'listening' : ''}"></span>
+            <span class="label">${escapeHtml(t.title || 'Shared Terminal')}</span>
+            <span class="badge ${canControl ? 'badge-warn' : ''}">${canControl ? 'Interactive' : 'Read-only'}</span>
+          </div>
+          <button class="icon-btn" id="close-term-btn" aria-label="Close terminal">✕</button>
+        </div>
+        <div class="term-viewport" id="term-viewport"></div>
+        ${
+          canControl
+            ? `<div class="term-keys" id="term-keys">
+                 <button class="term-key" data-seq="\\x1b">Esc</button>
+                 <button class="term-key" data-seq="\\t">Tab</button>
+                 <button class="term-key" data-seq="\\x03">Ctrl+C</button>
+                 <button class="term-key" data-seq="\\x04">Ctrl+D</button>
+                 <button class="term-key" data-seq="\\x1a">Ctrl+Z</button>
+                 <button class="term-key" data-seq="\\x1b[A">↑</button>
+                 <button class="term-key" data-seq="\\x1b[B">↓</button>
+                 <button class="term-key" data-seq="\\x1b[D">←</button>
+                 <button class="term-key" data-seq="\\x1b[C">→</button>
+                 <button class="term-key" data-seq="\\r">Enter</button>
+               </div>`
+            : ''
+        }
+      </div>
+    `;
+    document.body.appendChild(overlay);
+    document.getElementById('close-term-btn')?.addEventListener('click', closeTerminalDrawer);
+    overlay.addEventListener('click', (e) => {
+      if (e.target === overlay) closeTerminalDrawer();
+    });
+
+    const viewport = document.getElementById('term-viewport');
+    const TermCtor = window.Terminal;
+    const FitCtor = window.FitAddon?.FitAddon;
+    t.open = true;
+
+    if (TermCtor && viewport) {
+      const term = new TermCtor({
+        cursorBlink: canControl,
+        disableStdin: !canControl,
+        convertEol: false,
+        fontSize: 13,
+        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+        theme: {
+          background: '#020617',
+          foreground: '#e2e8f0',
+          cursor: '#38bdf8',
+        },
+      });
+      const fitAddon = FitCtor ? new FitCtor() : null;
+      if (fitAddon) term.loadAddon(fitAddon);
+      term.open(viewport);
+      if (fitAddon) {
+        try {
+          fitAddon.fit();
+        } catch {
+          // ignore initial fit error
+        }
+      }
+      t.xterm = term;
+      t.fitAddon = fitAddon;
+
+      // Flush buffered output accumulated before opening
+      for (const chunk of t.chunks) {
+        term.write(chunk);
+      }
+
+      if (canControl) {
+        const encoder = new TextEncoder();
+        term.onData((data) => {
+          void sendTermFrame({
+            kind: 'term_in',
+            sessionId: t.sessionId,
+            data: bytesToB64(encoder.encode(data)),
+          });
+        });
+
+        const sendSize = () => {
+          if (!fitAddon) return;
+          try {
+            fitAddon.fit();
+            void sendTermFrame({
+              kind: 'term_resize',
+              sessionId: t.sessionId,
+              cols: term.cols,
+              rows: term.rows,
+            });
+          } catch {
+            // ignore
+          }
+        };
+
+        const ro = new ResizeObserver(() => sendSize());
+        ro.observe(viewport);
+        t.resizeObs = ro;
+        sendSize();
+        term.focus();
+
+        const keyMap = {
+          '\\x1b': '\x1b',
+          '\\t': '\t',
+          '\\x03': '\x03',
+          '\\x04': '\x04',
+          '\\x1a': '\x1a',
+          '\\x1b[A': '\x1b[A',
+          '\\x1b[B': '\x1b[B',
+          '\\x1b[D': '\x1b[D',
+          '\\x1b[C': '\x1b[C',
+          '\\r': '\r',
+        };
+        document.querySelectorAll('#term-keys .term-key').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const seq = keyMap[btn.dataset.seq] || '';
+            if (seq) {
+              void sendTermFrame({
+                kind: 'term_in',
+                sessionId: t.sessionId,
+                data: bytesToB64(encoder.encode(seq)),
+              });
+            }
+            term.focus();
+          });
+        });
+      }
+    } else if (viewport) {
+      viewport.innerHTML = '<pre style="color:#e2e8f0;margin:0;white-space:pre-wrap;font-size:12px;">Terminal renderer loading...</pre>';
+    }
+
+    if (t.chunks.length === 0) {
+      void sendTermFrame({ kind: 'term_sync', sessionId: t.sessionId });
+    }
+  }
+
+  function handleTermFrame(dec) {
+    const { payload } = dec;
+    const sid = payload.sessionId;
+    if (!sid) return;
+
+    if (payload.kind === 'term_start' || payload.kind === 'term_state') {
+      const existing = state.terminal && state.terminal.sessionId === sid ? state.terminal : null;
+      state.terminal = existing || {
+        sessionId: sid,
+        mode: payload.mode || 'ro',
+        title: payload.title || `${payload.senderName || 'Agent'} terminal`,
+        cols: payload.cols || 100,
+        rows: payload.rows || 30,
+        active: true,
+        open: false,
+        xterm: null,
+        fitAddon: null,
+        resizeObs: null,
+        chunks: [],
+      };
+      state.terminal.mode = payload.mode || state.terminal.mode;
+      state.terminal.title = payload.title || state.terminal.title;
+      state.terminal.active = true;
+      updateTerminalButton();
+      return;
+    }
+
+    if (payload.kind === 'term_out' && typeof payload.data === 'string') {
+      if (!state.terminal || state.terminal.sessionId !== sid) {
+        state.terminal = {
+          sessionId: sid,
+          mode: 'ro',
+          title: `${payload.senderName || 'Agent'} terminal`,
+          cols: 100,
+          rows: 30,
+          active: true,
+          open: false,
+          xterm: null,
+          fitAddon: null,
+          resizeObs: null,
+          chunks: [],
+        };
+        updateTerminalButton();
+      }
+      const bytes = b64ToBytes(payload.data);
+      state.terminal.chunks.push(bytes);
+      if (state.terminal.chunks.length > 200) {
+        state.terminal.chunks.splice(0, state.terminal.chunks.length - 200);
+      }
+      if (state.terminal.open && state.terminal.xterm) {
+        state.terminal.xterm.write(bytes);
+      }
+      return;
+    }
+
+    if (payload.kind === 'term_end' && state.terminal && state.terminal.sessionId === sid) {
+      state.terminal.active = false;
+      updateTerminalButton();
+      if (state.terminal.open && state.terminal.xterm) {
+        state.terminal.xterm.write('\r\n\x1b[33m[Shared terminal ended]\x1b[0m\r\n');
+      }
+    }
+  }
 
   function agentPromptText() {
     return `Join my Collar room so I can message you from my phone. Run this (it downloads one file, collar.mjs, with no dependencies, then joins):
@@ -829,6 +1108,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
           </div>
         </div>
         <div class="header-actions">
+          <button class="btn btn-secondary hidden" id="open-term-btn" style="padding:6px 10px;font-size:12px;">Terminal</button>
           <button class="btn btn-danger hidden" id="stop-agent-btn" style="padding:6px 10px;font-size:12px;">Stop</button>
           <button class="icon-btn" id="menu-toggle-btn" aria-label="Room menu" style="font-size:20px;">⋮</button>
         </div>
@@ -892,6 +1172,8 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     });
   });
 
+  document.getElementById('open-term-btn').addEventListener('click', openTerminalDrawer);
+
   document.getElementById('stop-agent-btn').addEventListener('click', async () => {
     await sendPayload({ kind: 'stop', text: 'Stop requested by owner' }, 'control', true);
     showToast('Stop signal sent');
@@ -926,6 +1208,12 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
           // ignore
         }
       }
+      // Ask any active shared terminal in the room to announce its state
+      try {
+        await sendTermFrame({ kind: 'term_sync' });
+      } catch {
+        // ignore
+      }
     });
 
     ws.addEventListener('message', async (evt) => {
@@ -935,6 +1223,11 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
           showToast('Room was closed by the owner');
           deleteRoomRecord(roomId);
           setTimeout(() => (window.location.href = HOME_HREF), 1200);
+          return;
+        }
+        if (frame.event === 'term') {
+          const dec = await verifyAndDecrypt({ roomId, roomSecret, envelope: frame.data });
+          if (dec) handleTermFrame(dec);
           return;
         }
         if (frame.event === 'message' || frame.event === 'presence') {

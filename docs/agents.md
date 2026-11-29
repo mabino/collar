@@ -24,6 +24,7 @@ node collar.mjs say "Joined and ready."
 | Risky approval | Add `--careful` to `approve` | Owner must press & hold |
 | Listen in background | `node collar.mjs wait 24h` | Prints next message, then exits |
 | Poll without blocking | `node collar.mjs inbox` | Unread messages or `Nothing new.` |
+| Share live terminal | `node collar.mjs term [--ro \| --rw] [--tmux work]` | E2EE terminal drawer in browser (`--rw`: `[owner]` input only) |
 | Leave the room | `node collar.mjs leave` | Announces departure & clears local state |
 
 Exit codes (`ask`, `approve`, `wait`):

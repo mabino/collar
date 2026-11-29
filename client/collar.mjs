@@ -16,6 +16,7 @@ import {
   sign as cryptoSign,
   verify as cryptoVerify,
 } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -478,6 +479,349 @@ async function opLeave(reason) {
   return { ok: true, text };
 }
 
+const PTY_HELPER_PY = `
+import base64, fcntl, os, pty, select, signal, struct, subprocess, sys, termios
+
+cols = int(sys.argv[1])
+rows = int(sys.argv[2])
+cmd = sys.argv[3:]
+
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+env = os.environ.copy()
+env.setdefault("TERM", "xterm-256color")
+env.setdefault("COLORTERM", "truecolor")
+
+def preexec():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+proc = subprocess.Popen(
+    cmd,
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    env=env,
+    preexec_fn=preexec,
+    close_fds=True,
+)
+os.close(slave)
+
+in_fd = sys.stdin.fileno()
+out = sys.stdout.buffer
+in_buf = b""
+
+try:
+    while True:
+        rlist, _, _ = select.select([master, in_fd], [], [], 0.25)
+        if master in rlist:
+            try:
+                data = os.read(master, 4096)
+            except OSError:
+                data = b""
+            if not data:
+                break
+            out.write(b"O:" + base64.b64encode(data) + b"\\n")
+            out.flush()
+        if in_fd in rlist:
+            chunk = os.read(in_fd, 4096)
+            if not chunk:
+                break
+            in_buf += chunk
+            while b"\\n" in in_buf:
+                line, in_buf = in_buf.split(b"\\n", 1)
+                if line.startswith(b"I:"):
+                    try:
+                        os.write(master, base64.b64decode(line[2:]))
+                    except OSError:
+                        pass
+                elif line.startswith(b"R:"):
+                    try:
+                        c_s, r_s = line[2:].decode().split(",")
+                        c_i = max(20, min(400, int(c_s)))
+                        r_i = max(5, min(200, int(r_s)))
+                        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", r_i, c_i, 0, 0))
+                        os.killpg(proc.pid, signal.SIGWINCH)
+                    except Exception:
+                        pass
+        if proc.poll() is not None:
+            # Drain any remaining buffered output
+            while True:
+                r2, _, _ = select.select([master], [], [], 0.05)
+                if master not in r2:
+                    break
+                try:
+                    data = os.read(master, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                out.write(b"O:" + base64.b64encode(data) + b"\\n")
+                out.flush()
+            break
+finally:
+    try:
+        os.close(master)
+    except OSError:
+        pass
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+    code = proc.wait()
+    out.write(f"E:{code}\\n".encode())
+    out.flush()
+`;
+
+async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = false }) {
+  const state = loadState();
+  const sessionId = b64uEncode(randomBytes(8));
+  const initCols = Number(cols) || (!headless && process.stdout.columns) || 100;
+  const initRows = Number(rows) || (!headless && process.stdout.rows) || 30;
+
+  let argv;
+  if (tmux) {
+    argv = ['tmux', 'new-session', '-A', '-s', String(tmux)];
+  } else if (cmd) {
+    argv = [process.env.SHELL || '/bin/sh', '-lc', String(cmd)];
+  } else {
+    argv = [process.env.SHELL || '/bin/sh', '-i'];
+  }
+
+  const sessionTitle =
+    title || `${state.agentName} — ${tmux ? `tmux:${tmux}` : cmd ? String(cmd) : path.basename(argv[0])}`;
+
+  const sendTerm = async (payloadObj) => {
+    try {
+      await sendEnvelope(
+        state,
+        {
+          ...payloadObj,
+          sessionId,
+          senderName: state.agentName,
+          senderRole: 'agent',
+          ts: Date.now(),
+        },
+        'term',
+        false
+      );
+    } catch {
+      // Best-effort ephemeral frame
+    }
+  };
+
+  let curCols = initCols;
+  let curRows = initRows;
+  let scrollback = Buffer.alloc(0);
+  const MAX_SCROLLBACK = 32 * 1024;
+  let pendingOut = [];
+  let pendingBytes = 0;
+  let flushTimer = null;
+
+  const flushOut = async () => {
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (pendingOut.length === 0) return;
+    const merged = Buffer.concat(pendingOut);
+    pendingOut = [];
+    pendingBytes = 0;
+    await sendTerm({ kind: 'term_out', data: merged.toString('base64') });
+  };
+
+  const queueOut = (buf) => {
+    scrollback = Buffer.concat([scrollback, buf]);
+    if (scrollback.length > MAX_SCROLLBACK) {
+      scrollback = scrollback.subarray(scrollback.length - MAX_SCROLLBACK);
+    }
+    pendingOut.push(buf);
+    pendingBytes += buf.length;
+    if (pendingBytes >= 8192) {
+      void flushOut();
+    } else if (!flushTimer) {
+      flushTimer = setTimeout(() => void flushOut(), 35);
+    }
+  };
+
+  // Announce terminal session in chat stream + ephemeral term_start
+  await sendEnvelope(
+    state,
+    {
+      kind: 'status',
+      text: `${state.agentName} started a shared terminal (${mode === 'rw' ? 'interactive' : 'read-only'})`,
+      senderName: state.agentName,
+      senderRole: 'agent',
+      ts: Date.now(),
+    },
+    'status',
+    false
+  );
+  await sendTerm({
+    kind: 'term_start',
+    mode,
+    cols: curCols,
+    rows: curRows,
+    title: sessionTitle,
+  });
+
+  const py = spawn('python3', ['-u', '-c', PTY_HELPER_PY, String(initCols), String(initRows), ...argv], {
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
+
+  const writePtyIn = (buf) => {
+    if (!py.stdin.destroyed && py.stdin.writable) {
+      py.stdin.write(`I:${buf.toString('base64')}\n`);
+    }
+  };
+  const resizePty = (c, r) => {
+    const nc = Math.max(20, Math.min(400, Number(c) || curCols));
+    const nr = Math.max(5, Math.min(200, Number(r) || curRows));
+    curCols = nc;
+    curRows = nr;
+    if (!py.stdin.destroyed && py.stdin.writable) {
+      py.stdin.write(`R:${nc},${nr}\n`);
+    }
+  };
+
+  // Interactive local terminal passthrough
+  const interactive = !headless && process.stdin.isTTY && process.stdout.isTTY;
+  const onLocalData = (chunk) => writePtyIn(Buffer.from(chunk));
+  const onLocalResize = () => {
+    if (process.stdout.columns && process.stdout.rows) {
+      resizePty(process.stdout.columns, process.stdout.rows);
+    }
+  };
+  if (interactive) {
+    process.stdin.setRawMode(true);
+    process.stdin.resume();
+    process.stdin.on('data', onLocalData);
+    process.stdout.on('resize', onLocalResize);
+  }
+
+  // Heartbeat so late-joining browsers see the live terminal button
+  const heartbeat = setInterval(() => {
+    void sendTerm({
+      kind: 'term_state',
+      mode,
+      cols: curCols,
+      rows: curRows,
+      title: sessionTitle,
+    });
+  }, 12_000);
+
+  // Listen for remote term_sync / term_in / term_resize via SSE
+  const sseAc = new AbortController();
+  const sseLoop = (async () => {
+    while (!sseAc.signal.aborted) {
+      try {
+        for await (const evt of streamRoomEvents(state, state.lastSeq, sseAc.signal)) {
+          if (evt.event === 'room_closed') {
+            sseAc.abort();
+            py.kill('SIGTERM');
+            break;
+          }
+          if (evt.event !== 'term') continue;
+          const dec = verifyAndDecrypt(state, evt.data);
+          if (!dec) continue;
+          if (dec.senderFingerprint === state.identity.fingerprint) continue;
+          const p = dec.payload;
+          if (p.sessionId && p.sessionId !== sessionId) continue;
+
+          if (p.kind === 'term_sync') {
+            await sendTerm({
+              kind: 'term_state',
+              mode,
+              cols: curCols,
+              rows: curRows,
+              title: sessionTitle,
+            });
+            if (scrollback.length > 0) {
+              await sendTerm({ kind: 'term_out', data: scrollback.toString('base64') });
+            }
+          } else if (
+            p.kind === 'term_in' &&
+            mode === 'rw' &&
+            dec.senderFingerprint === state.ownerFingerprint &&
+            typeof p.data === 'string'
+          ) {
+            writePtyIn(Buffer.from(p.data, 'base64'));
+          } else if (
+            p.kind === 'term_resize' &&
+            mode === 'rw' &&
+            dec.senderFingerprint === state.ownerFingerprint
+          ) {
+            resizePty(p.cols, p.rows);
+          }
+        }
+      } catch {
+        if (sseAc.signal.aborted) break;
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    }
+  })();
+
+  let exitCode = 0;
+  let pyBuf = '';
+  const pyDone = new Promise((resolve) => {
+    py.stdout.on('data', (chunk) => {
+      pyBuf += chunk.toString('utf8');
+      const lines = pyBuf.split('\n');
+      pyBuf = lines.pop() ?? '';
+      for (const line of lines) {
+        if (line.startsWith('O:')) {
+          const raw = Buffer.from(line.slice(2), 'base64');
+          if (interactive) process.stdout.write(raw);
+          queueOut(raw);
+        } else if (line.startsWith('E:')) {
+          exitCode = Number(line.slice(2)) || 0;
+        }
+      }
+    });
+    py.on('close', () => resolve());
+  });
+
+  const onSig = () => py.kill('SIGTERM');
+  process.on('SIGINT', onSig);
+  process.on('SIGTERM', onSig);
+
+  await pyDone;
+  clearInterval(heartbeat);
+  sseAc.abort();
+  await flushOut();
+  await sseLoop.catch(() => {});
+
+  process.off('SIGINT', onSig);
+  process.off('SIGTERM', onSig);
+  if (interactive) {
+    process.stdin.off('data', onLocalData);
+    process.stdout.off('resize', onLocalResize);
+    try {
+      process.stdin.setRawMode(false);
+    } catch {
+      // ignore
+    }
+    process.stdin.pause();
+  }
+
+  await sendTerm({ kind: 'term_end', exitCode });
+  await sendEnvelope(
+    state,
+    {
+      kind: 'status',
+      text: `${state.agentName} ended the shared terminal`,
+      senderName: state.agentName,
+      senderRole: 'agent',
+      ts: Date.now(),
+    },
+    'status',
+    false
+  );
+  return { exitCode };
+}
+
 async function opInbox() {
   const state = loadState();
   const res = await apiRequest(state, 'GET', `/api/rooms/${state.roomId}/messages?after=${state.lastSeq}&limit=500`);
@@ -904,6 +1248,7 @@ Commands:
   approve <action> [--detail "..."] [--careful]     Request approval (0=yes, 1=no)
   wait [duration]                                   Listen for next message (default 24h)
   inbox                                             Check unread messages
+  term [--ro | --rw] [--cmd "..."] [--tmux <name>]  Share live E2EE terminal in room
   leave [reason]                                    Announce departure and leave room
   mcp                                               Run as MCP stdio server`);
     process.exit(0);
@@ -962,6 +1307,18 @@ Commands:
       const durationMs = parseDurationMs(positionals[0], 24 * 3_600_000);
       const res = await opWait(durationMs);
       if (res.text) console.log(res.text);
+      process.exit(res.exitCode);
+    } else if (cmd === 'term') {
+      const mode = flags.rw ? 'rw' : 'ro';
+      const res = await opTerm({
+        mode,
+        cmd: typeof flags.cmd === 'string' ? flags.cmd : positionals.join(' ').trim() || undefined,
+        tmux: typeof flags.tmux === 'string' ? flags.tmux : undefined,
+        cols: flags.cols,
+        rows: flags.rows,
+        title: typeof flags.title === 'string' ? flags.title : undefined,
+        headless: Boolean(flags.headless),
+      });
       process.exit(res.exitCode);
     } else if (cmd === 'leave') {
       const reason = positionals.join(' ').trim() || undefined;

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import type { AddressInfo } from 'node:net';
+import { WebSocket } from 'ws';
 import { createApp, type CollarApp } from '../server/app.js';
 import * as webCrypto from '../web/crypto.js';
 import { generateQrSvg } from '../web/qr.js';
@@ -391,4 +392,104 @@ test('Room inactivity TTL pruning deletes expired rooms and keeps active ones', 
   assert.deepEqual(pruned, [r1.id]);
   assert.equal(app.db.getRoom(r1.id), undefined);
   assert.ok(app.db.getRoom(r2.id));
+});
+
+test('E2EE terminal screen share & owner-only remote control', async (t) => {
+  const app: CollarApp = createApp({ dbPath: ':memory:' });
+  await new Promise<void>((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const { port } = app.server.address() as AddressInfo;
+  const origin = `http://127.0.0.1:${port}`;
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'collar-term-test-'));
+
+  t.after(async () => {
+    await app.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  });
+
+  // Self-hosted xterm vendor assets served
+  for (const asset of ['/vendor/xterm/xterm.js', '/vendor/xterm/xterm.css', '/vendor/xterm/addon-fit.js']) {
+    const res = await fetch(`${origin}${asset}`);
+    assert.equal(res.status, 200, `Expected 200 for ${asset}`);
+  }
+
+  const owner = await webCrypto.generateEd25519Identity();
+  const guest = await webCrypto.generateEd25519Identity();
+  const roomSecret = webCrypto.randomB64u(16);
+
+  const created = await fetch(`${origin}/api/rooms`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ownerPubKey: owner.pubKey }),
+  }).then((r) => r.json());
+  const roomId = created.id as string;
+  const roomUrl = `${origin}/r/${roomId}#${roomSecret}.${owner.fingerprint}`;
+
+  const joinRes = await runCli(['join', roomUrl, '--name', 'TermHost'], stateDir);
+  assert.equal(joinRes.code, 0, joinRes.stderr);
+
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?room=${roomId}`);
+  await new Promise<void>((resolve) => ws.once('open', () => resolve()));
+  t.after(() => ws.close());
+
+  let sessionId = '';
+  let capturedOutput = '';
+  let gotEnd = false;
+  let resolveStarted!: () => void;
+  let resolveEnded!: () => void;
+  const startedP = new Promise<void>((r) => (resolveStarted = r));
+  const endedP = new Promise<void>((r) => (resolveEnded = r));
+
+  ws.on('message', async (raw) => {
+    const frame = JSON.parse(raw.toString('utf8'));
+    if (frame.event !== 'term') return;
+    const dec = await webCrypto.verifyAndDecrypt({ roomId, roomSecret, envelope: frame.data });
+    if (!dec) return;
+    if (dec.payload.kind === 'term_start' && !sessionId) {
+      sessionId = dec.payload.sessionId;
+      resolveStarted();
+    } else if (dec.payload.kind === 'term_out') {
+      capturedOutput += Buffer.from(dec.payload.data, 'base64').toString('utf8');
+    } else if (dec.payload.kind === 'term_end') {
+      gotEnd = true;
+      resolveEnded();
+    }
+  });
+
+  const termProc = spawnCli(['term', '--rw', '--headless', '--cmd', '/bin/sh'], stateDir);
+  await startedP;
+  assert.ok(sessionId);
+
+  // Guest input must be ignored
+  const guestIn = await webCrypto.encryptAndSign({
+    roomId,
+    roomSecret,
+    identity: guest,
+    payload: { kind: 'term_in', sessionId, data: Buffer.from('echo UNAUTHORIZED_GUEST\n').toString('base64') },
+    type: 'term',
+    notify: false,
+  });
+  ws.send(JSON.stringify({ action: 'send', envelope: guestIn }));
+  await new Promise((r) => setTimeout(r, 200));
+
+  // Owner input must execute and exit cleanly
+  const ownerIn = await webCrypto.encryptAndSign({
+    roomId,
+    roomSecret,
+    identity: owner,
+    payload: { kind: 'term_in', sessionId, data: Buffer.from('echo HELLO_E2EE_TERM\nexit\n').toString('base64') },
+    type: 'term',
+    notify: false,
+  });
+  ws.send(JSON.stringify({ action: 'send', envelope: ownerIn }));
+
+  await endedP;
+  const exitRes = await termProc.done;
+  assert.equal(exitRes.code, 0, exitRes.stderr);
+  assert.equal(gotEnd, true);
+  assert.ok(capturedOutput.includes('HELLO_E2EE_TERM'), `Unexpected output: ${capturedOutput}`);
+  assert.ok(!capturedOutput.includes('UNAUTHORIZED_GUEST'));
+
+  // Ephemeral term frames must NOT be stored in SQLite messages table
+  const persisted = await fetch(`${origin}/api/rooms/${roomId}/messages?after=0`).then((r) => r.json());
+  assert.ok(persisted.messages.every((m: { type: string }) => m.type !== 'term'));
 });

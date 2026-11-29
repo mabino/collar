@@ -36,6 +36,8 @@ Open `http://localhost:8787` (use HTTPS via Caddy, Nginx, or Tailscale Serve for
    node collar.mjs ask "Target region?" --options "us-east,eu"    # prints answer
    node collar.mjs approve "Run prod migration" --careful         # exit 0=yes, 1=no
    node collar.mjs wait 24h                                       # listen in background
+   node collar.mjs term --ro                                      # share read-only terminal in room
+   node collar.mjs term --rw --tmux work                          # share interactive tmux (--rw: owner only)
    node collar.mjs leave                                          # announce departure & leave
    ```
 4. **Or use as an MCP server**:

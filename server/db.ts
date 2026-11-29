@@ -16,7 +16,7 @@ export interface MessageEnvelope {
   seq: number;
   id: string;
   roomId: string;
-  type: 'msg' | 'status' | 'presence' | 'control';
+  type: 'msg' | 'status' | 'presence' | 'control' | 'term';
   ciphertext: string;
   iv: string;
   senderPubKey: string;
