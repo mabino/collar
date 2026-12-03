@@ -1,4 +1,7 @@
-FROM node:22-slim AS builder
+FROM node:22-slim AS node-base
+RUN npm install --global npm@latest
+
+FROM node-base AS builder
 WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ && rm -rf /var/lib/apt/lists/*
@@ -10,7 +13,7 @@ COPY tsconfig.json ./
 COPY server ./server
 RUN npm run build
 
-FROM node:22-slim AS runner
+FROM node-base AS runner
 WORKDIR /app
 
 ENV NODE_ENV=production
