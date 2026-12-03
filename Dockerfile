@@ -1,5 +1,8 @@
 FROM node:22-slim AS node-base
-RUN npm install --global npm@latest
+# npm 12 defaults dependency lifecycle scripts to disabled; better-sqlite3
+# needs its install script to fetch or compile the native SQLite binding.
+# Stay on the patched npm 11 line, which keeps npm's bundled dependencies current.
+RUN npm install --global npm@11.21.3
 
 FROM node-base AS builder
 WORKDIR /app
