@@ -34,6 +34,10 @@ node collar.mjs say "Joined and ready."
 | On-demand host daemon | `node collar.mjs host [--allow-term] [--allow-screen] [--rw]` | Exposes Start/Stop buttons in the owner or operator browser |
 | Leave the room | `node collar.mjs leave` | Announces departure & clears local state |
 
+Live terminal and screen frames are capped per room and relay-wide, never echoed back to the
+sender, and only sent to SSE listeners that request them (`term`, `screen`, `host`, `attach`);
+`wait`, `inbox`, `ask` and `approve` receive chat only.
+
 Exit codes (`ask`, `approve`, `wait`):
 - `0` answered / approved / message received
 - `1` denied (`approve`)

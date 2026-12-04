@@ -166,6 +166,16 @@ export interface CollarLimits {
   /** Ephemeral (presence/term/screen) frame rate per room (per second) and burst. */
   ephemeralRatePerSec: number;
   ephemeralBurst: number;
+  /** Live (term/screen) ciphertext bytes accepted per room per second, and burst. */
+  liveIngressBytesPerSec: number;
+  liveIngressBurstBytes: number;
+  /** Live-frame bytes the whole relay may fan out per second, and burst (hard egress ceiling). */
+  liveEgressBytesPerSec: number;
+  liveEgressBurstBytes: number;
+  /** Bytes queued on one connection before it stops receiving live frames. */
+  liveMaxBufferedBytes: number;
+  /** Rejected live frames within 10s after which a WebSocket sender is disconnected (1008). */
+  liveStrikeLimit: number;
   /** Max concurrent SSE + WebSocket subscribers per room and overall. */
   maxRoomConnections: number;
   maxTotalConnections: number;
@@ -184,6 +194,12 @@ function resolveLimits(overrides: Partial<CollarLimits> = {}): CollarLimits {
     storedBurst: envNumber('ROOM_MESSAGE_BURST', 60),
     ephemeralRatePerSec: envNumber('ROOM_FRAME_RATE', 100),
     ephemeralBurst: envNumber('ROOM_FRAME_BURST', 400),
+    liveIngressBytesPerSec: envNumber('ROOM_LIVE_BYTES_PER_SEC', 256 * 1024),
+    liveIngressBurstBytes: envNumber('ROOM_LIVE_BURST_BYTES', 1024 * 1024),
+    liveEgressBytesPerSec: envNumber('RELAY_LIVE_EGRESS_BYTES_PER_SEC', 512 * 1024),
+    liveEgressBurstBytes: envNumber('RELAY_LIVE_EGRESS_BURST_BYTES', 2 * 1024 * 1024),
+    liveMaxBufferedBytes: envNumber('LIVE_MAX_BUFFERED_BYTES', 256 * 1024),
+    liveStrikeLimit: envNumber('LIVE_STRIKE_LIMIT', 100),
     maxRoomConnections: envNumber('MAX_ROOM_CONNECTIONS', 64),
     maxTotalConnections: envNumber('MAX_TOTAL_CONNECTIONS', 2000),
     wsMaxPayload: envNumber('WS_MAX_PAYLOAD', 1024 * 1024),
@@ -263,11 +279,16 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
   const roomTtlMs = roomTtlDays > 0 ? Math.round(roomTtlDays * 86_400_000) : 0;
 
   const db = new CollarDB(dbPath);
-  const hub = new RoomHub();
+  const liveEgress = new RateLimiter(limits.liveEgressBytesPerSec, limits.liveEgressBurstBytes);
+  const hub = new RoomHub({
+    maxBufferedBytes: limits.liveMaxBufferedBytes,
+    takeEgress: (bytes) => liveEgress.take('relay', Date.now(), bytes),
+  });
   const push = new PushService(db, pushHostPatterns);
   const replayGuard = new ReplayGuard();
   const storedLimiter = new RateLimiter(limits.storedRatePerSec, limits.storedBurst);
   const ephemeralLimiter = new RateLimiter(limits.ephemeralRatePerSec, limits.ephemeralBurst);
+  const liveIngress = new RateLimiter(limits.liveIngressBytesPerSec, limits.liveIngressBurstBytes);
 
   // Remove any push subscriptions registered before endpoint validation existed.
   const purgedSubs = db.deletePushSubscriptionsWhere((ep) => !isAllowedPushEndpoint(ep, pushHostPatterns));
@@ -332,6 +353,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
     replayGuard.sweep();
     storedLimiter.sweep();
     ephemeralLimiter.sweep();
+    liveIngress.sweep();
   }, 60_000);
   sweepTimer.unref();
 
@@ -393,7 +415,8 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
 
   function validateAndAcceptMessage(
     roomId: string,
-    body: Record<string, unknown>
+    body: Record<string, unknown>,
+    origin?: object
   ): { ok: true; envelope: MessageEnvelope } | { ok: false; status: number; error: string } {
     const room = db.getRoom(roomId);
     if (!room) return { ok: false, status: 404, error: 'Room not found' };
@@ -459,6 +482,10 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
     if (!isMember(db, room, senderId)) {
       return { ok: false, status: 403, error: 'Invite required' };
     }
+    // Byte budget for live frames, checked only for members so outsiders cannot drain it.
+    if ((type === 'term' || type === 'screen') && !liveIngress.take(roomId, Date.now(), ciphertext.length)) {
+      return { ok: false, status: 429, error: 'Live frame bandwidth exceeded for this room' };
+    }
     noteSeen(db, roomId, senderId);
 
     // Replay protection: identical signature == identical (roomId, iv, ciphertext) from the same key.
@@ -480,7 +507,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         notify: false,
         createdAt: Date.now(),
       };
-      hub.broadcast(roomId, { event: type, data: envelope });
+      hub.broadcast(roomId, { event: type, data: envelope }, { exclude: origin });
       return { ok: true, envelope };
     }
 
@@ -871,6 +898,8 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
           res.on('close', release);
 
           const after = Number(url.searchParams.get('after') || '0') || 0;
+          // Live terminal/screen frames are opt-in on SSE: agents waiting for chat never pay for them.
+          const wantsLive = url.searchParams.get('live') === '1';
           res.writeHead(200, {
             'Content-Type': 'text/event-stream; charset=utf-8',
             'Cache-Control': 'no-cache, no-transform',
@@ -884,7 +913,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
             res.write(`event: message\ndata: ${JSON.stringify(msg)}\n\n`);
           }
 
-          hub.addSSE(roomId, res, caller);
+          hub.addSSE(roomId, res, caller, wantsLive);
           const keepalive = setInterval(() => {
             if (!res.writableEnded) res.write(`: ping\n\n`);
           }, 25000);
@@ -1099,11 +1128,23 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
 
     hub.addWebSocket(roomId, ws, caller);
 
+    // A sender that keeps blowing through the live-frame budget is disconnected, so the
+    // relay (and the VPS in front of it) stops paying ingress for frames it would drop.
+    let strikes: number[] = [];
     ws.on('message', (raw) => {
       try {
         const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
         if (parsed.action === 'send' && parsed.envelope && typeof parsed.envelope === 'object') {
-          const result = validateAndAcceptMessage(roomId, parsed.envelope as Record<string, unknown>);
+          const result = validateAndAcceptMessage(roomId, parsed.envelope as Record<string, unknown>, ws);
+          if (!result.ok && result.status === 429) {
+            const now = Date.now();
+            strikes = strikes.filter((t) => now - t < 10_000);
+            strikes.push(now);
+            if (strikes.length >= limits.liveStrikeLimit) {
+              ws.close(1008, 'Live frame bandwidth exceeded');
+              return;
+            }
+          }
           if (!result.ok) {
             ws.send(JSON.stringify({ event: 'error', data: { error: result.error, status: result.status } }));
           }

@@ -98,6 +98,10 @@ Open `http://localhost:8787` (use HTTPS via Caddy, Nginx, or Tailscale Serve for
 | `MAX_STORED_CIPHERTEXT` | `262144` | Max ciphertext size for stored messages |
 | `ROOM_MESSAGE_RATE` / `ROOM_MESSAGE_BURST` | `10` / `60` | Stored-message rate limit per room (per second / burst) |
 | `ROOM_FRAME_RATE` / `ROOM_FRAME_BURST` | `100` / `400` | Terminal/screen/presence frame rate limit per room |
+| `ROOM_LIVE_BYTES_PER_SEC` / `ROOM_LIVE_BURST_BYTES` | `262144` / `1048576` | Terminal/screen ciphertext bytes accepted per room (excess gets `429`) |
+| `RELAY_LIVE_EGRESS_BYTES_PER_SEC` / `RELAY_LIVE_EGRESS_BURST_BYTES` | `524288` / `2097152` | Hard ceiling on terminal/screen bytes the whole relay fans out; frames over it are dropped, chat never is |
+| `LIVE_MAX_BUFFERED_BYTES` | `262144` | A connection with this much unsent data skips live frames until it drains |
+| `LIVE_STRIKE_LIMIT` | `100` | Over-budget live frames within 10 s before a WebSocket sender is closed (`1008`) |
 | `MAX_ROOM_CONNECTIONS` / `MAX_TOTAL_CONNECTIONS` | `64` / `2000` | Concurrent SSE + WebSocket subscribers per room / overall |
 | `WS_MAX_PAYLOAD` | `1048576` | Max WebSocket frame size in bytes |
 | `ROOM_TTL_DAYS` | `0` (disabled) | Optional inactivity TTL in days before rooms & ciphertext auto-expire |

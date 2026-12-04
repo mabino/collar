@@ -11,6 +11,30 @@ export type HubEvent =
   | { event: 'screen'; data: MessageEnvelope }
   | { event: 'room_closed'; data: { roomId: string; closedAt: number } };
 
+/** Live terminal/screen frames: high-volume, ephemeral, and safe to drop. */
+export function isLiveEvent(event: HubEvent['event']): boolean {
+  return event === 'term' || event === 'screen';
+}
+
+/**
+ * Flood gate for live frames. Chat messages and control events are never dropped;
+ * live frames are dropped for a connection that is backed up, that did not opt in,
+ * that sent the frame, or once the relay-wide egress budget is spent.
+ */
+export interface LiveFrameGate {
+  /** Max bytes queued on one connection before its live frames are dropped. */
+  maxBufferedBytes: number;
+  /** Spends `bytes` from the relay-wide live-frame egress budget; false when exhausted. */
+  takeEgress(bytes: number): boolean;
+}
+
+export interface BroadcastOptions {
+  /** The connection the frame arrived on; it never gets its own live frames back. */
+  exclude?: object;
+}
+
+const UNGATED: LiveFrameGate = { maxBufferedBytes: Infinity, takeEgress: () => true };
+
 interface RoomSubscribers {
   ws: Set<WebSocket>;
   sse: Set<ServerResponse>;
@@ -20,6 +44,12 @@ export class RoomHub {
   private readonly rooms = new Map<string, RoomSubscribers>();
   /** Verified key of each connection, or null for legacy unauthenticated clients. */
   private readonly subjects = new WeakMap<object, string | null>();
+  /** SSE connections that opted in to live frames (`?live=1`). WebSockets always get them. */
+  private readonly liveSSE = new WeakSet<object>();
+  /** Live frames dropped by the gate since start (observability). */
+  droppedLiveFrames = 0;
+
+  constructor(private readonly gate: LiveFrameGate = UNGATED) {}
 
   private getOrCreate(roomId: string): RoomSubscribers {
     let subs = this.rooms.get(roomId);
@@ -40,8 +70,9 @@ export class RoomHub {
     });
   }
 
-  addSSE(roomId: string, res: ServerResponse, subject: string | null = null): void {
+  addSSE(roomId: string, res: ServerResponse, subject: string | null = null, live = false): void {
     this.subjects.set(res, subject);
+    if (live) this.liveSSE.add(res);
     const subs = this.getOrCreate(roomId);
     subs.sse.add(res);
     res.on('close', () => {
@@ -50,23 +81,33 @@ export class RoomHub {
     });
   }
 
-  broadcast(roomId: string, evt: HubEvent): void {
+  broadcast(roomId: string, evt: HubEvent, opts: BroadcastOptions = {}): void {
     const subs = this.rooms.get(roomId);
     if (!subs) return;
+    const live = isLiveEvent(evt.event);
 
     const wsPayload = JSON.stringify(evt);
     for (const client of subs.ws) {
-      if (client.readyState === WebSocket.OPEN) {
-        client.send(wsPayload);
-      }
+      if (client.readyState !== WebSocket.OPEN) continue;
+      if (live && !this.admitLive(client, client.bufferedAmount, wsPayload.length, opts)) continue;
+      client.send(wsPayload);
     }
 
     const ssePayload = `event: ${evt.event}\ndata: ${JSON.stringify(evt.data)}\n\n`;
     for (const res of subs.sse) {
-      if (!res.writableEnded) {
-        res.write(ssePayload);
-      }
+      if (res.writableEnded) continue;
+      if (live && (!this.liveSSE.has(res) || !this.admitLive(res, res.writableLength, ssePayload.length, opts))) continue;
+      res.write(ssePayload);
     }
+  }
+
+  private admitLive(conn: object, buffered: number, bytes: number, opts: BroadcastOptions): boolean {
+    if (conn === opts.exclude) return false;
+    if (buffered + bytes > this.gate.maxBufferedBytes || !this.gate.takeEgress(bytes)) {
+      this.droppedLiveFrames++;
+      return false;
+    }
+    return true;
   }
 
   /** Disconnects every connection whose key is no longer allowed (4003: invite required). */

@@ -340,3 +340,121 @@ test('Device control is owner-signed, room-bound, expires and remains revoked ac
   assert.equal(expired.code, 0, expired.stderr);
   assert.doesNotMatch(expired.stdout, /expired input/);
 });
+
+// ─── Live-frame flood gate ───────────────────────────────────────────────────
+
+// Connections opened by a test are closed in its own `finally`: app.close() waits on open streams.
+const liveConns: (() => void)[] = [];
+const closeLiveConns = () => liveConns.splice(0).forEach((f) => f());
+
+function openWs(origin: string, roomId: string) {
+  const ws = new WebSocket(`${origin.replace('http', 'ws')}/ws?room=${roomId}`);
+  liveConns.push(() => ws.terminate());
+  const events: string[] = [];
+  ws.on('message', (raw) => events.push((JSON.parse(raw.toString()) as { event: string }).event));
+  return { ws, events, open: new Promise((r) => ws.on('open', r)) };
+}
+
+async function openSse(origin: string, roomId: string, live: boolean) {
+  const ac = new AbortController();
+  liveConns.push(() => ac.abort());
+  const res = await fetch(`${origin}/api/rooms/${roomId}/events${live ? '?live=1' : ''}`, { signal: ac.signal });
+  const events: string[] = [];
+  void (async () => {
+    const dec = new TextDecoder();
+    try {
+      for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+        for (const m of dec.decode(chunk).matchAll(/^event: (\w+)$/gm)) events.push(m[1]);
+      }
+    } catch {
+      // aborted
+    }
+  })();
+  return { events, close: () => ac.abort() };
+}
+
+const settle = () => new Promise((r) => setTimeout(r, 150));
+
+async function liveFrame(roomId: string, roomSecret: string, identity: Awaited<ReturnType<typeof webCrypto.generateEd25519Identity>>, size = 16) {
+  return webCrypto.encryptAndSign({
+    roomId,
+    roomSecret,
+    identity,
+    payload: { kind: 'screen_frame', sessionId: 's', data: 'A'.repeat(size), ts: Date.now() },
+    type: 'screen',
+  });
+}
+
+test('Live frames: SSE is opt-in and the sending connection gets no echo', async (t) => {
+  const { origin } = await startApp(t);
+  try {
+    const { owner, roomId, roomSecret } = await createRoom(origin);
+    const chatOnly = await openSse(origin, roomId, false);
+    const viewer = await openSse(origin, roomId, true);
+    const sender = openWs(origin, roomId);
+    const watcher = openWs(origin, roomId);
+    await Promise.all([sender.open, watcher.open]);
+
+    sender.ws.send(JSON.stringify({ action: 'send', envelope: await liveFrame(roomId, roomSecret, owner) }));
+    const chat = await webCrypto.encryptAndSign({ roomId, roomSecret, identity: owner, payload: { kind: 'say', text: 'hi', ts: Date.now() } });
+    assert.equal((await post(origin, roomId, chat)).status, 201);
+    await settle();
+
+    assert.deepEqual(chatOnly.events.filter((e) => e !== 'presence'), ['message'], 'chat-only SSE never sees screen frames');
+    assert.ok(viewer.events.includes('screen') && viewer.events.includes('message'));
+    assert.ok(watcher.events.includes('screen'), 'other WebSocket viewers get the frame');
+    assert.ok(!sender.events.includes('screen'), 'the sender does not get its own frame back');
+    assert.ok(sender.events.includes('message'), 'the sender still gets chat');
+  } finally {
+    closeLiveConns();
+  }
+});
+
+test('Live frames: per-room ingress bytes and relay egress bytes are capped; chat is never dropped', async (t) => {
+  const { app, origin } = await startApp(t, {
+    limits: {
+      liveIngressBytesPerSec: 1,
+      liveIngressBurstBytes: 4096,
+      liveEgressBytesPerSec: 1,
+      liveEgressBurstBytes: 3000,
+    },
+  });
+  try {
+    const { owner, roomId, roomSecret } = await createRoom(origin);
+    const viewer = await openSse(origin, roomId, true);
+    await settle();
+
+    // ~1.4 KB of ciphertext each: two fit the 4 KB room budget, the third is refused.
+    const statuses: number[] = [];
+    for (let i = 0; i < 3; i++) statuses.push((await post(origin, roomId, await liveFrame(roomId, roomSecret, owner, 1000))).status);
+    assert.deepEqual(statuses, [201, 201, 429]);
+
+    for (let i = 0; i < 3; i++) {
+      const chat = await webCrypto.encryptAndSign({ roomId, roomSecret, identity: owner, payload: { kind: 'say', text: `m${i}`, ts: Date.now() } });
+      assert.equal((await post(origin, roomId, chat)).status, 201);
+    }
+    await settle();
+    // The 3 KB egress budget delivers one ~1.5 KB SSE frame plus at most one more; chat always arrives.
+    assert.ok(viewer.events.filter((e) => e === 'screen').length < 2, 'egress ceiling drops live frames');
+    assert.ok(app.hub.droppedLiveFrames >= 1);
+    assert.equal(viewer.events.filter((e) => e === 'message').length, 3);
+  } finally {
+    closeLiveConns();
+  }
+});
+
+test('Live frames: a WebSocket that keeps exceeding the budget is disconnected', async (t) => {
+  const { origin } = await startApp(t, { limits: { liveIngressBytesPerSec: 1, liveIngressBurstBytes: 2000, liveStrikeLimit: 3 } });
+  try {
+    const { owner, roomId, roomSecret } = await createRoom(origin);
+    const sender = openWs(origin, roomId);
+    await sender.open;
+    const closed = new Promise<number>((r) => sender.ws.on('close', (code) => r(code)));
+    for (let i = 0; i < 5; i++) {
+      sender.ws.send(JSON.stringify({ action: 'send', envelope: await liveFrame(roomId, roomSecret, owner, 1000) }));
+    }
+    assert.equal(await closed, 1008);
+  } finally {
+    closeLiveConns();
+  }
+});
