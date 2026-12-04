@@ -265,6 +265,46 @@ function saveState(state) {
   fs.renameSync(tmp, getStatePath());
 }
 
+// ─── Invites & membership ────────────────────────────────────────────────────
+
+function signText(identity, text) {
+  const privDer = Buffer.concat([ED25519_PKCS8_PREFIX, b64uDecode(identity.privSeed)]);
+  const privKey = createPrivateKey({ key: privDer, format: 'der', type: 'pkcs8' });
+  return b64uEncode(cryptoSign(null, Buffer.from(text, 'utf8'), privKey));
+}
+
+/** `X-Collar-Auth`: proves this key to the relay for invite-only rooms (fresh for 2 minutes). */
+function authHeader(state) {
+  if (!state.identity?.privSeed) return {};
+  const ts = String(Date.now());
+  return { 'X-Collar-Auth': `${state.identity.pubKey}.${ts}.${signText(state.identity, `collar-auth-v1|${state.roomId}|${ts}`)}` };
+}
+
+/** Redeems a single-use invite token for this identity. */
+async function redeemInvite(state, token) {
+  const ts = String(Date.now());
+  const tokenHash = b64uEncode(createHash('sha256').update(token).digest());
+  const signature = signText(state.identity, `collar-redeem-v1|${state.roomId}|${tokenHash}|${state.identity.pubKey}|${ts}`);
+  await apiRequest(state, 'POST', `/api/rooms/${state.roomId}/invites/redeem`, {
+    token, subject: state.identity.pubKey, ts, signature,
+  });
+}
+
+/**
+ * Makes sure this identity may use the room: redeems the link's invite if it has one,
+ * and explains what to do when an invite-only room was joined without one.
+ */
+async function ensureMembership(state, inviteToken) {
+  if (inviteToken) await redeemInvite(state, inviteToken);
+  const meta = await apiRequest(state, 'GET', `/api/rooms/${state.roomId}`);
+  if (meta.accessMode === 'invite' && meta.member === false) {
+    throw new Error(inviteToken
+      ? 'The invite was not accepted. Ask the room owner for a new single-use invite.'
+      : 'This room needs an invite. Ask the room owner for a single-use invite link (room menu → Invite people or Agents).');
+  }
+  return meta;
+}
+
 function parseRoomUrl(rawUrl) {
   const u = new URL(rawUrl);
   const match = u.pathname.match(/^(.*)\/r\/([A-Za-z0-9_-]{12,64})$/);
@@ -277,6 +317,7 @@ function parseRoomUrl(rawUrl) {
   let ownerIdentity = null;
   let roomSecret = '';
   let ownerFingerprint = '';
+  let inviteToken = '';
 
   if (hash.startsWith('pair=')) {
     const params = new URLSearchParams(hash);
@@ -295,6 +336,8 @@ function parseRoomUrl(rawUrl) {
     }
     roomSecret = parts[0];
     ownerFingerprint = parts[1];
+    // Optional third part: a single-use invite token (#secret.ownerFp.inviteToken).
+    if (parts[2] && /^[\w-]{22,64}$/.test(parts[2])) inviteToken = parts[2];
   }
 
   const apiOrigin = `${u.origin}${basePath}`;
@@ -304,6 +347,7 @@ function parseRoomUrl(rawUrl) {
     roomSecret,
     ownerFingerprint,
     ownerIdentity,
+    inviteToken,
     canonicalUrl: `${apiOrigin}/r/${roomId}#${roomSecret}.${ownerFingerprint}`,
   };
 }
@@ -409,7 +453,7 @@ function formatLine(state, decrypted) {
 async function apiRequest(state, method, apiPath, body) {
   const res = await fetch(`${state.origin}${apiPath}`, {
     method,
-    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...authHeader(state) },
     body: body ? JSON.stringify(body) : undefined,
   });
   const text = await res.text();
@@ -455,9 +499,14 @@ async function sendPresence(state, presenceState) {
 async function* streamRoomEvents(state, afterSeq, signal) {
   const url = `${state.origin}/api/rooms/${state.roomId}/events?after=${afterSeq}`;
   const res = await fetch(url, {
-    headers: { Accept: 'text/event-stream' },
+    headers: { Accept: 'text/event-stream', ...authHeader(state) },
     signal,
   });
+  if (res.status === 403) {
+    // Invite-only room and this key is not (or no longer) a member: retrying cannot help.
+    console.error('Collar: this device is not a member of the room (it left, was removed, or the guest link expired). Ask the owner for a new invite.');
+    process.exit(3);
+  }
   if (!res.ok) {
     const err = new Error(`SSE HTTP ${res.status}`);
     err.status = res.status;
@@ -539,7 +588,7 @@ async function opJoin(rawUrl, name) {
   };
 
   // Verify room exists and owner fingerprint matches server record
-  const meta = await apiRequest(state, 'GET', `/api/rooms/${state.roomId}`);
+  const meta = await ensureMembership(state, parsed.inviteToken);
   if (meta.closed) {
     throw new Error('This room has been closed.');
   }
@@ -1434,6 +1483,7 @@ async function opAttach(rawUrl, { ro = false, headless = false } = {}) {
       identity,
       lastSeq: 0,
     };
+    await ensureMembership(state, parsed.inviteToken);
   } else {
     state = loadState();
     isOwnerKey = state.identity.fingerprint === state.ownerFingerprint;

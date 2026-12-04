@@ -1,4 +1,17 @@
 import { readDeviceAccess, updateDeviceAccess } from './device-access.js';
+import {
+  accessMode,
+  authenticate,
+  createInvite,
+  isMember,
+  noteSeen,
+  readAccess,
+  redeemInvite,
+  relinquish,
+  removeMember,
+  revokeInvite,
+  setAccessMode,
+} from './membership.js';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -423,6 +436,11 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
       return { ok: false, status: 403, error: 'Invalid Ed25519 signature' };
     }
 
+    if (!isMember(db, room, senderPubKey)) {
+      return { ok: false, status: 403, error: 'Invite required' };
+    }
+    noteSeen(db, roomId, senderPubKey);
+
     // Replay protection: identical signature == identical (roomId, iv, ciphertext) from the same key.
     if (db.hasSignature(roomId, signature) || !replayGuard.checkAndRemember(roomId, signature)) {
       return { ok: false, status: 409, error: 'Replayed envelope rejected' };
@@ -610,12 +628,14 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         if (db.getRoom(roomId)) {
           return sendJson(res, 409, { error: 'Room already exists' });
         }
-        const room = db.createRoom(roomId, ownerPubKey, ownerFingerprint, auth.authEmail);
+        const mode = body.accessMode === 'invite' ? 'invite' : 'open';
+        const room = db.createRoom(roomId, ownerPubKey, ownerFingerprint, auth.authEmail, mode);
         return sendJson(res, 201, {
           id: room.id,
           ownerPubKey: room.owner_pub_key,
           ownerFingerprint: room.owner_fingerprint,
           createdAt: room.created_at,
+          accessMode: mode,
         });
       }
 
@@ -628,6 +648,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         if (method === 'GET' && subPath === '') {
           const room = db.getRoom(roomId);
           if (!room) return sendJson(res, 404, { error: 'Room not found' });
+          const caller = authenticate(req, url, roomId);
           return sendJson(res, 200, {
             id: room.id,
             ownerPubKey: room.owner_pub_key,
@@ -635,7 +656,77 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
             createdAt: room.created_at,
             closed: room.closed_at !== null,
             closedAt: room.closed_at,
+            accessMode: accessMode(room),
+            member: caller ? isMember(db, room, caller) : null,
           });
+        }
+
+        // ── Invites & membership ──
+        const accessRoute = ['/invites', '/invites/revoke', '/invites/redeem', '/access', '/access-mode',
+          '/members/remove', '/relinquish'].includes(subPath);
+        if (accessRoute) {
+          const room = db.getRoom(roomId);
+          if (!room || room.closed_at !== null) return sendJson(res, 404, { error: 'Room unavailable' });
+          const dropNonMembers = () => {
+            const fresh = db.getRoom(roomId);
+            if (fresh) hub.disconnectWhere(roomId, (subject) => !isMember(db, fresh, subject));
+          };
+          const announce = () => {
+            const fresh = db.getRoom(roomId);
+            hub.broadcast(roomId, { event: 'access_changed', data: { roomId, accessMode: fresh ? accessMode(fresh) : 'open' } });
+          };
+          if (method === 'GET' && subPath === '/access') {
+            if (authenticate(req, url, roomId) !== room.owner_pub_key) {
+              return sendJson(res, 403, { error: 'Only the room owner can list invites' });
+            }
+            return sendJson(res, 200, readAccess(db, room));
+          }
+          if (method !== 'POST') return sendJson(res, 405, { error: 'Method not allowed' });
+          const body = await readJsonBody(req);
+          if (subPath === '/invites') {
+            const status = createInvite(db, room, body);
+            if (status === 201) announce();
+            return sendJson(res, status, { ok: status === 201 });
+          }
+          if (subPath === '/invites/revoke') {
+            const status = revokeInvite(db, room, body);
+            if (status === 200) announce();
+            return sendJson(res, status, { ok: status === 200 });
+          }
+          if (subPath === '/invites/redeem') {
+            const result = redeemInvite(db, room, body);
+            if (result.status === 201) announce();
+            return sendJson(res, result.status, result.error ? { error: result.error } : { ok: true });
+          }
+          if (subPath === '/access-mode') {
+            const result = setAccessMode(db, room, body);
+            if (result.status === 200) {
+              dropNonMembers();
+              announce();
+            }
+            return sendJson(res, result.status, { ok: result.status === 200, accessMode: result.mode });
+          }
+          if (subPath === '/members/remove') {
+            const result = removeMember(db, room, body);
+            if (result.status === 200) {
+              hub.disconnectWhere(roomId, (subject) => subject === result.subject ||
+                !isMember(db, db.getRoom(roomId) ?? room, subject));
+              hub.broadcast(roomId, { event: 'device_access', data: { roomId } });
+              announce();
+            }
+            return sendJson(res, result.status, { ok: result.status === 200 });
+          }
+          if (subPath === '/relinquish') {
+            const result = relinquish(db, room, body);
+            if (result.status === 200) {
+              hub.broadcast(roomId, { event: 'device_access', data: { roomId } });
+              if (result.scope === 'leave') {
+                if (accessMode(room) === 'invite') hub.disconnectWhere(roomId, (subject) => subject === result.subject);
+                announce();
+              }
+            }
+            return sendJson(res, result.status, { ok: result.status === 200 });
+          }
         }
 
         if (subPath === '/device-access' && (method === 'GET' || method === 'POST')) {
@@ -672,6 +763,9 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
           const room = db.getRoom(roomId);
           if (!room) return sendJson(res, 404, { error: 'Room not found' });
           if (room.closed_at !== null) return sendJson(res, 410, { error: 'Room is closed' });
+          const caller = authenticate(req, url, roomId);
+          if (!isMember(db, room, caller)) return sendJson(res, 403, { error: 'Invite required' });
+          noteSeen(db, roomId, caller);
 
           const after = Number(url.searchParams.get('after') || '0') || 0;
           const limit = Number(url.searchParams.get('limit') || '200') || 200;
@@ -690,6 +784,9 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
           const room = db.getRoom(roomId);
           if (!room) return sendJson(res, 404, { error: 'Room not found' });
           if (room.closed_at !== null) return sendJson(res, 410, { error: 'Room is closed' });
+          const caller = authenticate(req, url, roomId);
+          if (!isMember(db, room, caller)) return sendJson(res, 403, { error: 'Invite required' });
+          noteSeen(db, roomId, caller);
 
           const release = tryAcquireConnection(roomId);
           if (!release) return sendJson(res, 503, { error: 'Too many connections' });
@@ -709,7 +806,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
             res.write(`event: message\ndata: ${JSON.stringify(msg)}\n\n`);
           }
 
-          hub.addSSE(roomId, res);
+          hub.addSSE(roomId, res, caller);
           const keepalive = setInterval(() => {
             if (!res.writableEnded) res.write(`: ping\n\n`);
           }, 25000);
@@ -720,6 +817,8 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         if (method === 'POST' && subPath === '/push/subscribe') {
           const room = db.getRoom(roomId);
           if (!room || room.closed_at !== null) return sendJson(res, 404, { error: 'Room not found' });
+          const caller = authenticate(req, url, roomId);
+          if (!isMember(db, room, caller)) return sendJson(res, 403, { error: 'Invite required' });
           const body = await readJsonBody(req);
           const sub = body.subscription as { endpoint?: string; keys?: { p256dh?: string; auth?: string } } | undefined;
           const deviceId =
@@ -749,6 +848,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
             endpoint: sub.endpoint,
             p256dh: sub.keys.p256dh,
             auth: sub.keys.auth,
+            subject: caller,
           });
           return sendJson(res, 200, { ok: true });
         }
@@ -900,6 +1000,13 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
       return;
     }
 
+    const caller = authenticate(req, url, roomId);
+    if (!isMember(db, room, caller)) {
+      ws.close(4003, 'Invite required');
+      return;
+    }
+    noteSeen(db, roomId, caller);
+
     const release = tryAcquireConnection(roomId);
     if (!release) {
       ws.close(1013, 'Too many connections');
@@ -912,7 +1019,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
       ws.send(JSON.stringify({ event: 'message', data: msg }));
     }
 
-    hub.addWebSocket(roomId, ws);
+    hub.addWebSocket(roomId, ws, caller);
 
     ws.on('message', (raw) => {
       try {
