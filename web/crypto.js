@@ -169,3 +169,42 @@ export async function pairingCode(roomId, subject, request) {
   const bytes = await crypto.subtle.digest('SHA-256', enc.encode(['collar-request-v1', roomId, subject, request].join('|')));
   return Array.from(new Uint8Array(bytes).slice(0, 5), b => b.toString(16).padStart(2, '0')).join('').toUpperCase();
 }
+
+// ─── Invites & membership ────────────────────────────────────────────────────
+
+/** Sign an arbitrary '|'-separated statement with this identity's Ed25519 key. */
+export async function signStatement(identity, statement) {
+  return signDeviceAccess(identity, statement);
+}
+
+/** `X-Collar-Auth` value proving this key, fresh for two minutes. */
+export async function authToken(identity, roomId) {
+  const ts = String(Date.now());
+  return `${identity.pubKey}.${ts}.${await signStatement(identity, `collar-auth-v1|${roomId}|${ts}`)}`;
+}
+
+export async function inviteTokenHash(token) {
+  return b64uEncode(new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(token))));
+}
+
+/** Owner-signed request creating a single-use invite. Returns the token and request body. */
+export async function createInviteRequest(owner, roomId, ttlMs) {
+  const token = randomB64u(24);
+  const id = randomB64u(16);
+  const issued = Date.now();
+  const statement = ['collar-invite-v1', roomId, id, await inviteTokenHash(token), issued, issued + ttlMs].join('|');
+  return { id, token, issued, expires: issued + ttlMs, body: { statement, signature: await signStatement(owner, statement) } };
+}
+
+/** Body redeeming an invite token for this identity. */
+export async function redeemInviteRequest(identity, roomId, token) {
+  const ts = String(Date.now());
+  const statement = `collar-redeem-v1|${roomId}|${await inviteTokenHash(token)}|${identity.pubKey}|${ts}`;
+  return { token, subject: identity.pubKey, ts, signature: await signStatement(identity, statement) };
+}
+
+/** Owner-signed statement for the access-mode, invite-revoke and member-remove endpoints. */
+export async function ownerStatement(owner, fields) {
+  const statement = fields.join('|');
+  return { statement, signature: await signStatement(owner, statement) };
+}

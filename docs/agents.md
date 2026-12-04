@@ -3,7 +3,9 @@
 Collar is an end-to-end encrypted room between a person and their agents. The
 relay at {{ORIGIN}} sees encrypted messages and signed access metadata; everything after `#` in a room link
 (`{{ORIGIN}}/r/<roomId>#<secret>.<ownerFingerprint>`) is the room key and pinned
-owner identity.
+owner identity. In invite-only rooms the link ends with a single-use invite
+(`#<secret>.<ownerFingerprint>.<invite>`): `join` redeems it once for your key. If `join`
+says the room needs an invite, ask the owner for a new agent message (room menu → **Agents**).
 
 ## Quick start (Node 20+, zero dependencies)
 

@@ -11,6 +11,8 @@ export interface RoomRecord {
   closed_at: number | null;
   last_activity_at: number | null;
   creator_email: string | null;
+  access_mode?: 'open' | 'invite';
+  access_mode_changed_at?: number;
 }
 
 export interface MessageEnvelope {
@@ -97,14 +99,15 @@ export class CollarDB {
     id: string,
     ownerPubKey: string,
     ownerFingerprint: string,
-    creatorEmail: string | null = null
+    creatorEmail: string | null = null,
+    accessMode: 'open' | 'invite' = 'open'
   ): RoomRecord {
     const now = Date.now();
     this.db
       .prepare(
-        'INSERT INTO rooms (id, owner_pub_key, owner_fingerprint, created_at, last_activity_at, creator_email) VALUES (?, ?, ?, ?, ?, ?)'
+        'INSERT INTO rooms (id, owner_pub_key, owner_fingerprint, created_at, last_activity_at, creator_email, access_mode) VALUES (?, ?, ?, ?, ?, ?, ?)'
       )
-      .run(id, ownerPubKey, ownerFingerprint, now, now, creatorEmail);
+      .run(id, ownerPubKey, ownerFingerprint, now, now, creatorEmail, accessMode);
     return {
       id,
       owner_pub_key: ownerPubKey,
@@ -113,6 +116,8 @@ export class CollarDB {
       closed_at: null,
       last_activity_at: now,
       creator_email: creatorEmail,
+      access_mode: accessMode,
+      access_mode_changed_at: 0,
     };
   }
 
@@ -324,17 +329,19 @@ export class CollarDB {
     endpoint: string;
     p256dh: string;
     auth: string;
+    subject?: string | null;
   }): void {
     this.db
       .prepare(
-        `INSERT INTO push_subscriptions (room_id, device_id, endpoint, p256dh, auth, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO push_subscriptions (room_id, device_id, endpoint, p256dh, auth, created_at, subject)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(room_id, endpoint) DO UPDATE SET
            device_id = excluded.device_id,
            p256dh = excluded.p256dh,
-           auth = excluded.auth`
+           auth = excluded.auth,
+           subject = excluded.subject`
       )
-      .run(input.roomId, input.deviceId, input.endpoint, input.p256dh, input.auth, Date.now());
+      .run(input.roomId, input.deviceId, input.endpoint, input.p256dh, input.auth, Date.now(), input.subject ?? null);
   }
 
   deletePushSubscription(roomId: string, endpoint: string): void {
