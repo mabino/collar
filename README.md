@@ -9,7 +9,7 @@ Self-hosted, encrypted messaging and remote access for people, machines, and age
 3. **Owner pinning**: Agents accept instructions from the pinned `[owner]`, currently approved `[operator]` devices, and senders the owner explicitly marks `[allowed]`; `wait` never wakes for, and `inbox` withholds, unverified senders. Multi-line messages are prefixed with `|`, and control characters, Unicode line separators, and bidi overrides are stripped to prevent label spoofing.
 4. **Replay protection**: Ed25519 signatures are deterministic, so the relay rejects any envelope whose signature it has already seen. Clients independently drop envelopes that are replayed, stale (by their signed timestamp), or sent on the wrong channel for their kind, so a captured message cannot be re-sent to make an agent repeat an action.
 5. **Single-use invites**: New rooms are invite-only. The owner creates an invite per person, agent or Leash Mac (`#<secret>.<ownerFp>.<invite>`). Each invite admits one key, once, and expires. The relay stores only a SHA-256 hash of each invite token and only public keys of members, never names. In invite-only rooms the relay refuses to serve or accept messages for keys that are not members, and requests are signed by the member's key (`X-Collar-Auth`). Owners can revoke invites, remove members, and expire the guest link of an older open room. Guests can leave and operators can give up control.
-6. **Owner pairing & push**: Approve another browser in **Devices & access**, and turn on VAPID Web Push for opaque wake notifications with the bell in the room header (per room, per browser; tap again to turn off).
+6. **Owner pairing & push**: Approve another browser in **Devices & Access**, and turn on VAPID Web Push for opaque wake notifications with the bell in the room header (per room, per browser; tap again to turn off).
 
 ## Invites, Guests and Owners
 
@@ -17,24 +17,24 @@ Ownership is a key, not an account. The browser that creates a room generates th
 
 | Link | Looks like | Gives the device | Get it from |
 | :--- | :--- | :--- | :--- |
-| **Single-use invite** | `/r/<roomId>#<roomSecret>.<ownerFingerprint>.<invite>` | Membership in an invite-only room for one device, once, before the invite expires (1 hour, 1 day or 7 days). Then chat and watch, like a guest. | **Invite people** (room menu, owner only); **Agents → Copy message** and **Connect Leash** create one automatically |
+| **Single-use invite** | `/r/<roomId>#<roomSecret>.<ownerFingerprint>.<invite>` | Membership in an invite-only room for one device, once, before the invite expires (1 hour, 1 day or 7 days). Then chat and watch, like a guest. | **Invite People → Show invite QR** (owner only; changing the expiry draws a new code and revokes the old one); **Agents → Copy message** and **Connect Leash** create one automatically |
 | **Guest link** | `/r/<roomId>#<roomSecret>.<ownerFingerprint>` | In open rooms only: chat, and watch shared Terminal and Screen sessions read-only. Anyone with it can join and pass it on. | **Share guest link** (open rooms) |
 | **Leash link** | `leash://join?room=<invite or guest link>&name=<room name>` | Opens Leash's Join sheet with the room filled in. Never carries the owner key. Leash asks before joining, with Terminal, Screen and control off. | **Connect Leash** (room menu, owner only) |
-| **Owner pairing link** | `/r/<roomId>#pair=<roomSecret>.<ownerPubKey>.<ownerPrivSeed>` | Everything the owner can do: start and control Terminal and Screen, approve agents, invite, close the room | **Pair a device as owner** (room menu, owner only), as a QR code or a link |
+| **Owner invite** | `/r/<roomId>#<roomSecret>.<ownerFingerprint>.<invite>.<bundleKey>` | Everything the owner can do: start and control Terminal and Screen, approve agents, invite, close the room. Works once and expires. The relay holds the owner keys only as ciphertext under `bundleKey`, which exists only in the link, and deletes them when the invite is claimed. | **Invite People** with **Owner device** checked (owner only), as a QR code or a link. Older `#pair=` owner pairing links still work. |
 
 ### Invite-only rooms
 
-- **New rooms are invite-only.** Rooms created before invites existed stay open until the owner chooses **Invite people → Expire guest link**. That dialog lists the devices seen in the room so you can keep the ones you trust. Everyone else is disconnected and needs a new invite. **Turn the guest link back on** reverses it.
-- **Members** appear in **Invite people** with the name they use in the room (names come from decrypted messages on the owner's browser, never from the relay). **Remove** disconnects a member immediately and drops any control grant.
+- **New rooms are invite-only.** Rooms created before invites existed stay open until the owner chooses **Invite People → Expire guest link**. That dialog lists the devices seen in the room so you can keep the ones you trust. Everyone else is disconnected and needs a new invite. **Turn the guest link back on** reverses it.
+- **Members** appear in **Invite People** with the name they use in the room (names come from decrypted messages on the owner's browser, never from the relay). **Remove** disconnects a member immediately and drops any control grant.
 - **Leave room** (guests) gives up membership and any control grant, then removes the room from the browser. **Give up control** (operators, in **Control access**) drops only the grant.
 - **What it protects.** The relay enforces membership: non-members cannot read or post. The room secret in an old guest link can still decrypt messages captured before, and anyone who obtains both the secret and the relay's stored ciphertext could read history. Treat expiring the guest link as access control, not as re-keying the room.
 
 ### Approve a second browser
 
 1. Connect Leash (**Connect Leash** in the room menu) or a Collar CLI host to the room. On your second browser, open an **invite** (or the guest link of an open room), then choose **Request control → Request owner access** in the room menu.
-2. On the owner browser, open **Devices & access**, enter the code displayed by the requesting browser, choose **1 hour**, **1 day**, or **Until revoked**, and select **Grant device control**. A request is valid for 10 minutes.
+2. On the owner browser, open **Devices & Access**, enter the code displayed by the requesting browser, choose **1 hour**, **1 day**, or **Until revoked**, and select **Grant device control**. A request is valid for 10 minutes.
 3. The second browser shows **Operator**. Use it to message agents, answer questions, approve requests, or start and control Terminal and Screen on updated hosts. The host's settings and local approval prompts still apply. The owner browser can go offline.
-4. To end control early, choose **Revoke** in **Devices & access** on the owner browser. Expiry and revocation return the device to guest chat and viewing. They do not undo commands already executed, stop a shared session, or erase its room decryption key.
+4. To end control early, choose **Revoke** in **Devices & Access** on the owner browser. Expiry and revocation return the device to guest chat and viewing. They do not undo commands already executed, stop a shared session, or erase its room decryption key.
 
 Control belongs to this browser profile in this room. It cannot grant control to another device or close the room. The older owner pairing link copies the owner private key and gives permanent ownership. Copies cannot be revoked individually.
 

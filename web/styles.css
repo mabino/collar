@@ -1307,3 +1307,59 @@ a.room-link:hover {
   background: rgba(34, 197, 94, 0.12);
   border: 1px solid rgba(34, 197, 94, 0.35);
 }
+
+/* ── Owner invites ──────────────────────────────────────────────────────── */
+.pill-danger {
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.12);
+  border-color: rgba(239, 68, 68, 0.4);
+}
+
+.owner-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 10px 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.owner-toggle input {
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  accent-color: #ef4444;
+  flex-shrink: 0;
+}
+
+.owner-toggle span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.owner-toggle strong {
+  font-size: 13px;
+}
+
+.owner-toggle.on {
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.06);
+}
+
+.new-invite.owner-invite {
+  border-color: rgba(239, 68, 68, 0.4);
+  background: rgba(239, 68, 68, 0.05);
+}
+
+.invite-form {
+  margin-top: 4px;
+}
+
+#invite-panel .invite-form #invite-label {
+  grid-column: auto;
+}

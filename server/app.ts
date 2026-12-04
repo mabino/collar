@@ -3,6 +3,7 @@ import { KID_RE, getKeys, isV2, kidFor, ownerId, registerKeys, validKeyPair, ver
 import {
   accessMode,
   authenticate,
+  claimOwnerInvite,
   createInvite,
   isMember,
   noteSeen,
@@ -731,7 +732,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         }
 
         // ── Invites & membership ──
-        const accessRoute = ['/invites', '/invites/revoke', '/invites/redeem', '/access', '/access-mode',
+        const accessRoute = ['/invites', '/invites/revoke', '/invites/redeem', '/invites/claim', '/access', '/access-mode',
           '/members/remove', '/relinquish'].includes(subPath);
         if (accessRoute) {
           const room = db.getRoom(roomId);
@@ -766,6 +767,11 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
             const result = redeemInvite(db, room, body);
             if (result.status === 201) announce();
             return sendJson(res, result.status, result.error ? { error: result.error } : { ok: true });
+          }
+          if (subPath === '/invites/claim') {
+            const result = claimOwnerInvite(db, room, body);
+            if (result.status === 200) announce();
+            return sendJson(res, result.status, result.error ? { error: result.error } : { bundle: result.bundle, inviteId: result.inviteId });
           }
           if (subPath === '/access-mode') {
             const result = setAccessMode(db, room, body);
