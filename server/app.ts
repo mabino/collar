@@ -883,7 +883,11 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
           const body = await readJsonBody(req);
           const result = validateAndAcceptMessage(roomId, body);
           if (!result.ok) return sendJson(res, result.status, { error: result.error, retryAfterMs: result.retryAfterMs });
-          return sendJson(res, 201, { message: result.envelope });
+          // Ephemeral frames are acknowledged without their ciphertext: echoing a screen frame back
+          // in the response would double the sender's traffic for every frame.
+          const { envelope } = result;
+          if (envelope.seq === 0) return sendJson(res, 201, { message: { id: envelope.id, type: envelope.type, seq: 0 } });
+          return sendJson(res, 201, { message: envelope });
         }
 
         if (method === 'GET' && subPath === '/events') {
