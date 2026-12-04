@@ -108,9 +108,12 @@ export function createInvite(db: CollarDB, room: RoomRecord, body: Record<string
   const pending = db.db.prepare(`SELECT COUNT(*) AS n FROM room_invites WHERE room_id = ? AND used_at IS NULL
     AND revoked_at IS NULL AND expires_at > ?`).get(room.id, Date.now()) as { n: number };
   if (pending.n >= 100) return 429;
+  // Owner invites carry the owner keys as ciphertext (the key is only in the link fragment).
+  const bundle = body.ownerBundle;
+  if (bundle !== undefined && (typeof bundle !== 'string' || !/^[\w-]{40,16000}$/.test(bundle))) return 400;
   try {
-    db.db.prepare(`INSERT INTO room_invites (room_id, id, token_hash, issued_at, expires_at) VALUES (?, ?, ?, ?, ?)`)
-      .run(room.id, id, tokenHash, Number(issued), Number(expires));
+    db.db.prepare(`INSERT INTO room_invites (room_id, id, token_hash, issued_at, expires_at, kind, owner_bundle) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run(room.id, id, tokenHash, Number(issued), Number(expires), bundle ? 'owner' : 'member', bundle ?? null);
   } catch {
     return 409;
   }
@@ -123,7 +126,7 @@ export function revokeInvite(db: CollarDB, room: RoomRecord, body: Record<string
   const f = String(body.statement).split('|');
   const [version, roomId, id, ts] = f;
   if (f.length !== 4 || version !== 'collar-invite-revoke-v1' || roomId !== room.id || !ID_RE.test(id) || !fresh(ts)) return 400;
-  db.db.prepare('UPDATE room_invites SET revoked_at = ? WHERE room_id = ? AND id = ? AND used_at IS NULL AND revoked_at IS NULL')
+  db.db.prepare('UPDATE room_invites SET revoked_at = ?, owner_bundle = NULL WHERE room_id = ? AND id = ? AND used_at IS NULL AND revoked_at IS NULL')
     .run(Date.now(), room.id, id);
   return 200;
 }
@@ -152,8 +155,9 @@ export function redeemInvite(db: CollarDB, room: RoomRecord, body: Record<string
   }
   return db.db.transaction(() => {
     const invite = db.db.prepare('SELECT * FROM room_invites WHERE room_id = ? AND token_hash = ?').get(room.id, tokenHash) as
-      { id: string; expires_at: number; used_at: number | null; used_by: string | null; revoked_at: number | null } | undefined;
+      { id: string; expires_at: number; used_at: number | null; used_by: string | null; revoked_at: number | null; kind: string } | undefined;
     if (!invite) return { status: 404, error: 'This invite does not exist. Ask the room owner for a new one.' };
+    if (invite.kind === 'owner') return { status: 409, error: 'This is an owner invite. Open it in a browser to add an owner device.' };
     if (invite.used_at !== null) {
       return invite.used_by === subject
         ? { status: 200 }
@@ -167,6 +171,28 @@ export function redeemInvite(db: CollarDB, room: RoomRecord, body: Record<string
     db.db.prepare(`INSERT INTO room_members (room_id, subject, invite_id, admitted_at) VALUES (?, ?, ?, ?)
       ON CONFLICT(room_id, subject) DO NOTHING`).run(room.id, subject, invite.id, now);
     return { status: 201 };
+  })();
+}
+
+/**
+ * A new owner device claims an owner invite: possession of the token is the credential (the
+ * bundle is useless without the key in the link fragment). Returns the bundle exactly once,
+ * then deletes it.
+ */
+export function claimOwnerInvite(db: CollarDB, room: RoomRecord, body: Record<string, unknown>): { status: number; error?: string; bundle?: string; inviteId?: string } {
+  const { token } = body;
+  if (typeof token !== 'string' || !/^[\w-]{22,64}$/.test(token)) return { status: 400, error: 'Invalid invite request' };
+  const tokenHash = hashInviteToken(token);
+  return db.db.transaction(() => {
+    const invite = db.db.prepare('SELECT * FROM room_invites WHERE room_id = ? AND token_hash = ?').get(room.id, tokenHash) as
+      { id: string; expires_at: number; used_at: number | null; revoked_at: number | null; kind: string; owner_bundle: string | null } | undefined;
+    if (!invite || invite.kind !== 'owner') return { status: 404, error: 'This owner invite does not exist. Ask the owner for a new one.' };
+    if (invite.used_at !== null || !invite.owner_bundle) return { status: 410, error: 'This owner invite was already used. Ask the owner for a new one.' };
+    if (invite.revoked_at !== null) return { status: 410, error: 'This owner invite was revoked. Ask the owner for a new one.' };
+    if (invite.expires_at <= Date.now()) return { status: 410, error: 'This owner invite has expired. Ask the owner for a new one.' };
+    db.db.prepare("UPDATE room_invites SET used_at = ?, used_by = 'owner-device', owner_bundle = NULL WHERE room_id = ? AND id = ?")
+      .run(Date.now(), room.id, invite.id);
+    return { status: 200, bundle: invite.owner_bundle, inviteId: invite.id };
   })();
 }
 
@@ -234,9 +260,9 @@ export function relinquish(db: CollarDB, room: RoomRecord, body: Record<string, 
 
 /** Owner view: invites, members and recently seen keys (for the keep list). */
 export function readAccess(db: CollarDB, room: RoomRecord) {
-  const invites = (db.db.prepare(`SELECT id, issued_at, expires_at, used_at, used_by, revoked_at FROM room_invites
+  const invites = (db.db.prepare(`SELECT id, issued_at, expires_at, used_at, used_by, revoked_at, kind FROM room_invites
     WHERE room_id = ? ORDER BY issued_at DESC LIMIT 200`).all(room.id) as Array<Record<string, number | string | null>>)
-    .map((r) => ({ id: r.id, issuedAt: r.issued_at, expiresAt: r.expires_at, usedAt: r.used_at, usedBy: r.used_by, revokedAt: r.revoked_at }));
+    .map((r) => ({ id: r.id, issuedAt: r.issued_at, expiresAt: r.expires_at, usedAt: r.used_at, usedBy: r.used_by, revokedAt: r.revoked_at, kind: r.kind }));
   const members = (db.db.prepare('SELECT subject, invite_id, admitted_at FROM room_members WHERE room_id = ? ORDER BY admitted_at')
     .all(room.id) as Array<{ subject: string; invite_id: string | null; admitted_at: number }>)
     .map((r) => ({ subject: r.subject, inviteId: r.invite_id, admittedAt: r.admitted_at }));

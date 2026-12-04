@@ -323,3 +323,32 @@ export async function ownerStatement(owner, fields) {
   const statement = fields.join('|');
   return { statement, ...(await hybridSign(owner, enc.encode(statement))) };
 }
+
+// ─── Owner invites ───────────────────────────────────────────────────────────
+// The owner keys travel to a new owner device as AES-256-GCM ciphertext stored with a
+// single-use invite. The key exists only in the invite link's fragment, so the relay
+// holds ciphertext it cannot open, and deletes it when the invite is claimed.
+
+function bundleAad(roomId, inviteId) {
+  return enc.encode(`collar-owner-bundle-v1|${roomId}|${inviteId}`);
+}
+
+export async function sealOwnerBundle(roomId, inviteId, data) {
+  const keyBytes = crypto.getRandomValues(new Uint8Array(32));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['encrypt']);
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: bundleAad(roomId, inviteId) },
+    key, enc.encode(JSON.stringify(data))));
+  const out = new Uint8Array(iv.length + ct.length);
+  out.set(iv, 0);
+  out.set(ct, iv.length);
+  return { key: b64uEncode(keyBytes), bundle: b64uEncode(out) };
+}
+
+export async function openOwnerBundle(roomId, inviteId, keyB64u, bundleB64u) {
+  const raw = b64uDecode(bundleB64u);
+  const key = await crypto.subtle.importKey('raw', b64uDecode(keyB64u), 'AES-GCM', false, ['decrypt']);
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: raw.subarray(0, 12), additionalData: bundleAad(roomId, inviteId) },
+    key, raw.subarray(12));
+  return JSON.parse(dec.decode(plain));
+}

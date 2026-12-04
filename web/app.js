@@ -9,6 +9,7 @@ import {
   verifyAndDecrypt,
   authToken, createInviteRequest, redeemInviteRequest, ownerStatement, signStatement,
   generateIdentity, upgradeIdentity, identityId, isV2Fingerprint, kidFor, keyRegistrationBody, roomCloseBody,
+  sealOwnerBundle, openOwnerBundle,
 } from './crypto.js';
 import { generateQrSvg } from './qr.js';
 
@@ -151,7 +152,7 @@ function showLinkDialog({ title, intro, url, copyLabel, copiedToast, extraHtml =
 }
 
 const GUEST_LINK_INTRO =
-  'Anyone with this link can chat and watch shared Terminal and Screen sessions. They cannot start or control them until you approve their device in <strong>Devices &amp; access</strong>.';
+  'Anyone with this link can chat and watch shared Terminal and Screen sessions. They cannot start or control them until you approve their device in <strong>Devices &amp; Access</strong>.';
 
 function showGuestLinkDialog(url) {
   showLinkDialog({
@@ -521,7 +522,7 @@ async function renderLanding() {
       if (meta.accessMode === 'invite') {
         const roomHref = `${BASE}/r/${encodeURIComponent(targetId)}#${encodeURIComponent(loc.roomSecret)}.${encodeURIComponent(loc.ownerFingerprint)}`;
         const dlg = buildDialog('Invite-only room', `
-          <p class="dialog-text">This room has no shareable guest link. Open the room and choose <strong>Invite people</strong> to create a single-use invite.</p>
+          <p class="dialog-text">This room has no shareable guest link. Open the room and choose <strong>Invite People</strong> to create a single-use invite.</p>
           <div class="dialog-actions"><a class="btn btn-primary" href="${escapeHtml(roomHref)}">Open room</a></div>`);
         dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.remove(); });
         dlg.querySelector('#close-modal-btn').addEventListener('click', () => dlg.remove());
@@ -653,6 +654,7 @@ async function initRoomView(roomId) {
   let pairedRoomName = '';
   let pairedOwnerName = '';
   let inviteToken = '';
+  let ownerInvite = null;
   let state_inviteError = '';
 
   if (rawHash.startsWith('pair=')) {
@@ -674,12 +676,43 @@ async function initRoomView(roomId) {
       history.replaceState(null, '', `${BASE}/r/${roomId}#${roomSecret}.${ownerFingerprint}`);
     }
   } else if (rawHash.includes('.')) {
-    const [sec, fp, invite] = rawHash.split('.');
+    const [sec, fp, invite, ownerKey] = rawHash.split('.');
     roomSecret = sec;
     ownerFingerprint = fp;
-    if (invite && /^[\w-]{22,64}$/.test(invite)) inviteToken = invite;
+    if (invite && ownerKey && /^[\w-]{22,64}$/.test(invite) && /^[\w-]{43}$/.test(ownerKey)) {
+      ownerInvite = { token: invite, key: ownerKey };
+    } else if (invite && /^[\w-]{22,64}$/.test(invite)) inviteToken = invite;
     // The invite works once: keep it out of the address bar and history.
     if (invite) history.replaceState(null, '', `${BASE}/r/${roomId}#${roomSecret}.${ownerFingerprint}`);
+  }
+
+  if (ownerInvite) {
+    // Owner invite: claim the encrypted owner keys once, open them with the key from the link,
+    // and check they are the owner pinned in the link before trusting them.
+    const fail = (title, text) => {
+      appEl.innerHTML = `<main class="landing"><div class="card no-access"><h2>${escapeHtml(title)}</h2><p style="color:var(--muted)">${escapeHtml(text)}</p><a class="btn btn-primary" href="${HOME_HREF}">Go home</a></div></main>`;
+    };
+    const res = await fetch(`${BASE}/api/rooms/${roomId}/invites/claim`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: ownerInvite.token }),
+    }).catch(() => null);
+    const data = res ? await res.json().catch(() => ({})) : {};
+    if (!res?.ok) {
+      fail('Owner invite not accepted', data.error || 'The relay could not be reached. Reload to try again.');
+      return;
+    }
+    try {
+      const b = await openOwnerBundle(roomId, data.inviteId, ownerInvite.key, data.bundle);
+      const id = b.pqSeed
+        ? await upgradeIdentity({ pubKey: b.pubKey, privSeed: b.privSeed }, b.pqSeed)
+        : { pubKey: b.pubKey, privSeed: b.privSeed, fingerprint: await computeFingerprint(b.pubKey) };
+      if (id.fingerprint !== ownerFingerprint) throw new Error('owner mismatch');
+      pairedIdentity = id;
+      pairedRoomName = String(b.roomName || '').slice(0, 64);
+      pairedOwnerName = String(b.ownerName || '').slice(0, 40);
+    } catch {
+      fail('Owner invite could not be opened', 'The link is incomplete or does not match this room. Ask the owner for a new one.');
+      return;
+    }
   }
 
   const savedMap = loadRoomsMap();
@@ -894,7 +927,7 @@ async function initRoomView(roomId) {
   }
 
   function devicesMenuLabel() {
-    if (room.isOwner) return 'Devices & access';
+    if (room.isOwner) return 'Devices & Access';
     return canOperate() ? 'Control access' : 'Request control';
   }
 
@@ -1747,7 +1780,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     if (payload.kind === 'access_request') {
       if (room.isOwner && rememberAccessRequest(dec)) {
         if (document.querySelector('#device-controls')) void showDevicesModal();
-        else showToast('Device requests control. Open Devices & access to review.');
+        else showToast('Device requests control. Open Devices & Access to review.');
       }
       return;
     }
@@ -2186,7 +2219,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
           <p style="font-size:13px;color:var(--muted);margin:0;line-height:1.5;">
             ${
               room.isOwner
-                ? 'This device holds the room owner key. Open <strong>Devices &amp; access</strong> to approve another browser or revoke its control.'
+                ? 'This device holds the room owner key. Open <strong>Devices &amp; Access</strong> to approve another browser or revoke its control.'
                 : canOperate() ? 'This browser can instruct agents and control enabled Terminal and Screen sessions. Manage the grant on the owner device.'
                 : 'This browser can chat and watch shared sessions. Choose <strong>Request control</strong> in the room menu to ask for control.'
             }
@@ -2205,36 +2238,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     });
   }
 
-  function showPhoneQrModal() {
-    if (!room.isOwner) {
-      showToast('Only the owner can pair a device as owner');
-      return;
-    }
-    const ownerParam =
-      room.displayName && room.displayName !== 'Owner'
-        ? `&owner=${encodeURIComponent(room.displayName)}`
-        : '';
-    const pairUrl = `${BASE_ORIGIN}/r/${roomId}#pair=${encodeURIComponent(
-      room.identity.version === 2
-        ? `${roomSecret}.${room.identity.pubKey}.${room.identity.privSeed}.${room.identity.pqSeed}`
-        : `${roomSecret}.${room.identity.pubKey}.${room.identity.privSeed}`
-    )}&name=${encodeURIComponent(room.roomName)}${ownerParam}`;
-    const svg = generateQrSvg(pairUrl);
-    openModal(
-      'Pair a device as owner',
-      `
-        <p style="font-size:13px;color:var(--muted);margin:0;">
-          This QR code and link copy the room owner private key. A device with a copy can grant access and close the room. Copies cannot be revoked individually. For revocable access, open a guest link on the other device and approve its request in <strong>Devices &amp; access</strong>.
-        </p>
-        <div class="qr-wrap">${svg}</div>
-        <button class="btn btn-secondary btn-full" id="copy-pair-link-btn">Copy owner pairing link</button>
-      `
-    );
-    document.getElementById('copy-pair-link-btn')?.addEventListener('click', async () => {
-      await navigator.clipboard.writeText(pairUrl);
-      showToast('Owner pairing link copied: keep it private');
-    });
-  }
+
 
   // ─── Invites, members and leaving ─────────────────────────────────────────
   // Invite labels and tokens stay on the owner's device: the relay only ever sees
@@ -2244,7 +2248,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     try { return JSON.parse(localStorage.getItem(inviteCacheKey) || '{}'); } catch { return {}; }
   };
   const saveInviteCache = (cache) => localStorage.setItem(inviteCacheKey, JSON.stringify(cache));
-  const inviteLink = (token) => `${BASE_ORIGIN}/r/${roomId}#${roomSecret}.${ownerFingerprint}.${token}`;
+  const inviteLink = (token, key) => `${BASE_ORIGIN}/r/${roomId}#${roomSecret}.${ownerFingerprint}.${token}${key ? '.' + key : ''}`;
 
   // Leash invites created on this browser (kept after use), so the owner menu can tell
   // which connected Mac was connected from here.
@@ -2277,9 +2281,11 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     if (key !== renderedMenuKey) renderMenu();
   }
 
-  async function disconnectLeash() {
-    const hosts = leashHostsFromHere();
-    if (!hosts.length) { renderMenu(); return; }
+  async function disconnectLeash(hostIds = null) {
+    const hosts = hostIds
+      ? [...state.hosts.values()].filter((h) => hostIds.includes(h.hostId))
+      : leashHostsFromHere();
+    if (!hosts.length) { renderMenu(); return false; }
     const host = hosts[0];
     const names = hosts.map((h) => `<strong>${escapeHtml(h.hostName || 'Leash')}</strong>`).join(', ');
     const ok = await confirmDialog({
@@ -2289,7 +2295,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       confirmLabel: 'Disconnect',
       danger: true,
     });
-    if (!ok) return;
+    if (!ok) return false;
     let failed = 0;
     for (const h of hosts) {
       try {
@@ -2310,7 +2316,8 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     renderHeaderStatus();
     await refreshLeashMembers();
     renderMenu();
-    showToast(failed ? 'Some Macs could not be disconnected. Try again.' : 'Leash disconnected');
+    showToast(failed ? 'Some hosts could not be disconnected. Try again.' : `${hosts.length > 1 ? 'Hosts' : hosts[0].hostName || 'Host'} disconnected`);
+    return true;
   }
 
   function otherOwnerDevices() {
@@ -2348,15 +2355,28 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
 
   async function createInvite(label, ttlMs, kind = 'person') {
     const req = await createInviteRequest(room.identity, roomId, ttlMs);
+    let ownerKey = null;
+    if (kind === 'owner') {
+      // The owner keys, sealed under a key that only the link carries.
+      const sealed = await sealOwnerBundle(roomId, req.id, {
+        pubKey: room.identity.pubKey,
+        privSeed: room.identity.privSeed,
+        pqSeed: room.identity.pqSeed || null,
+        roomName: room.roomName,
+        ownerName: room.displayName && room.displayName !== 'Owner' ? room.displayName : '',
+      });
+      req.body.ownerBundle = sealed.bundle;
+      ownerKey = sealed.key;
+    }
     const res = await jsonPost('/invites', req.body);
     if (!res.ok) throw new Error('Invite failed');
     if (kind === 'leash') {
       localStorage.setItem(leashInviteKey, JSON.stringify([...loadLeashInvites(), req.id].slice(-50)));
     }
     const cache = loadInviteCache();
-    cache[req.id] = { label: String(label || '').slice(0, 40), token: req.token, kind, expires: req.expires };
+    cache[req.id] = { label: String(label || '').slice(0, 40), token: req.token, kind, expires: req.expires, ...(ownerKey ? { key: ownerKey } : {}) };
     saveInviteCache(cache);
-    return { ...req, link: inviteLink(req.token) };
+    return { ...req, link: inviteLink(req.token, ownerKey), owner: kind === 'owner' };
   }
 
   function relTime(ts) {
@@ -2404,16 +2424,39 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     return res.json();
   }
 
-  // The invite currently on screen survives live refreshes, and flips to a "joined"
-  // confirmation once someone redeems it.
-  let shownInvite = null;
+  // ── Invite panel ──
+  // One live invite is on screen at a time. Its expiry and owner status are signed into the
+  // invite, so changing either replaces it: the unused one is revoked and a new code drawn.
+  // The name is only kept on this device, so editing it never changes the code.
+  let shownInvite = null; // { id, link, expires, label, owner }
+  const invitePrefs = { ttl: 3600000, owner: false, label: '' };
+  const TTL_OPTIONS = [[3600000, '1 hour'], [86400000, '1 day'], [604800000, '7 days']];
 
-  function newInviteHtml(inv, label) {
-    return `<div class="new-invite">
-      <div class="access-head"><h4>${escapeHtml(label ? `Invite for ${label}` : 'New invite')}</h4><span class="pill pill-ok">Works once · expires ${escapeHtml(relTime(inv.expires))}</span></div>
-      <p class="access-meta qr-hint">Point the guest's phone camera at the code. It opens the room and joins them.</p>
+  async function revokeQuietly(id) {
+    await jsonPost('/invites/revoke', await ownerStatement(room.identity, ['collar-invite-revoke-v1', roomId, id, Date.now()])).catch(() => null);
+  }
+
+  async function drawInvite() {
+    const previous = shownInvite;
+    const inv = await createInvite(invitePrefs.label, invitePrefs.ttl, invitePrefs.owner ? 'owner' : 'person');
+    shownInvite = { id: inv.id, link: inv.link, expires: inv.expires, label: invitePrefs.label, owner: inv.owner };
+    if (previous && !previous.used) await revokeQuietly(previous.id);
+  }
+
+  function inviteHeading(label, owner) {
+    if (owner) return label ? `Owner device: ${label}` : 'Owner device invite';
+    return label ? `Invite for ${label}` : 'New invite';
+  }
+
+  function newInviteHtml(inv) {
+    return `<div class="new-invite${inv.owner ? ' owner-invite' : ''}">
+      <div class="access-head"><h4 id="invite-heading">${escapeHtml(inviteHeading(inv.label, inv.owner))}</h4>
+        <span class="pill ${inv.owner ? 'pill-danger' : 'pill-ok'}">${inv.owner ? 'Owner key' : 'Works once'} · expires ${escapeHtml(relTime(inv.expires))}</span></div>
+      <p class="access-meta qr-hint">${inv.owner
+        ? 'Scan with your own phone or computer only. It becomes an owner of this room.'
+        : "Point the guest's phone camera at the code. It opens the room and joins them."}</p>
       <div class="qr-wrap qr-large">${generateQrSvg(inv.link)}</div>
-      <button class="btn btn-primary btn-full" data-copy-invite="${escapeHtml(inv.link)}">Copy invite link</button>
+      <button class="btn btn-primary btn-full" data-copy-invite>${inv.owner ? 'Copy owner invite link' : 'Copy invite link'}</button>
       <input class="input dialog-link" readonly value="${escapeHtml(inv.link)}" aria-label="Invite link" />
     </div>`;
   }
@@ -2422,22 +2465,28 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     if (!shownInvite) return '';
     const rec = access.invites.find((i) => i.id === shownInvite.id);
     if (rec?.usedAt) {
-      const member = access.members.find((m) => m.inviteId === shownInvite.id);
-      const who = member ? (state.names.get(member.subject) || shownInvite.label || formatFingerprint(await idFingerprint(member.subject))) : (shownInvite.label || 'Your guest');
+      shownInvite.used = true;
+      let title = 'Owner device added';
+      let text = 'It now holds the owner key. The invite no longer works.';
+      if (!shownInvite.owner) {
+        const member = access.members.find((m) => m.inviteId === shownInvite.id);
+        const who = member ? (state.names.get(member.subject) || shownInvite.label || formatFingerprint(await idFingerprint(member.subject))) : (shownInvite.label || 'Your guest');
+        title = `${who} joined`;
+        text = 'The invite has been used and no longer works.';
+      }
       return `<div class="new-invite invite-done">
         <div class="invite-done-icon" aria-hidden="true">✓</div>
-        <strong>${escapeHtml(who)} joined</strong>
-        <span class="access-meta">The invite has been used and no longer works.</span>
+        <strong>${escapeHtml(title)}</strong>
+        <span class="access-meta">${escapeHtml(text)}</span>
         <button class="btn btn-primary btn-full" id="quick-qr-again">Show another invite QR</button>
       </div>`;
     }
     if (!rec || rec.revokedAt || rec.expiresAt <= Date.now()) { shownInvite = null; return ''; }
-    return newInviteHtml(shownInvite, shownInvite.label);
+    return newInviteHtml(shownInvite);
   }
 
-  async function showInvitePeopleDialog(justCreated = null) {
+  async function showInvitePeopleDialog() {
     if (!room.isOwner) return;
-    if (justCreated) shownInvite = justCreated;
     let access;
     try { access = await fetchAccess(); } catch { showToast('Could not load invites. Try again.'); return; }
     roomMode = access.accessMode === 'invite' ? 'invite' : 'open';
@@ -2448,6 +2497,29 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     // Forget cached tokens for invites that can no longer be used.
     for (const id of Object.keys(cache)) if (!pending.some((i) => i.id === id)) delete cache[id];
     saveInviteCache(cache);
+    const slot = await inviteSlotHtml(access);
+
+    const panel = `<section class="access-section" id="invite-panel">
+      <div class="access-head"><h4>Invite a device</h4><span class="pill ${roomMode === 'invite' ? 'pill-ok' : ''}">${roomMode === 'invite' ? 'Invite only' : 'Open room'}</span></div>
+      <p class="dialog-text">${roomMode === 'invite'
+        ? 'Each invite lets one device in, once. Guest links do not work in this room.'
+        : 'Each invite lets one device in, once. In this open room, guests can also use the guest link.'}</p>
+      <div class="invite-form">
+        <input class="input" id="invite-label" maxlength="40" placeholder="Who is it for? (kept on this device)" autocomplete="off" value="${escapeHtml(invitePrefs.label)}" />
+        <select class="input" id="invite-ttl" aria-label="Invite expires">
+          ${TTL_OPTIONS.map(([v, t]) => `<option value="${v}"${v === invitePrefs.ttl ? ' selected' : ''}>Expires in ${t}</option>`).join('')}
+        </select>
+      </div>
+      <label class="owner-toggle${invitePrefs.owner ? ' on' : ''}">
+        <input type="checkbox" id="invite-owner"${invitePrefs.owner ? ' checked' : ''} />
+        <span><strong>Owner device</strong>
+          <span class="access-meta">For your own phone or computer. It gets the owner key: it can invite, grant control and close the room, and it cannot be revoked.</span></span>
+      </label>
+      <div id="new-invite-slot">${slot || `<button class="btn btn-primary btn-full btn-qr" id="quick-qr">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"></rect><rect x="14" y="3" width="7" height="7" rx="1"></rect><rect x="3" y="14" width="7" height="7" rx="1"></rect><path d="M14 14h3v3h-3zM20 14v.01M14 20h.01M17 20h3v-3"></path></svg>
+        ${invitePrefs.owner ? 'Show owner invite QR' : 'Show invite QR'}</button>`}</div>
+      ${shownInvite && !shownInvite.used ? '<p class="access-meta qr-hint">Changing the expiry or the owner option makes a new code. The previous one stops working.</p>' : ''}
+    </section>`;
 
     const sections = [];
     if (roomMode === 'open') {
@@ -2460,44 +2532,27 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
           <button class="btn btn-danger-outline" data-expire-guest>Expire guest link…</button>
         </div>
       </section>`);
-    } else {
-      sections.push(`<section class="access-section">
-        <div class="access-head"><h4>Single-use invites</h4><span class="pill pill-ok">Invite only</span></div>
-        <p class="dialog-text">Each invite lets one device in, once. Guest links do not work in this room.</p>
-        ${shownInvite ? '' : `<button class="btn btn-primary btn-full btn-qr" id="quick-qr">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"></rect><rect x="14" y="3" width="7" height="7" rx="1"></rect><rect x="3" y="14" width="7" height="7" rx="1"></rect><path d="M14 14h3v3h-3zM20 14v.01M14 20h.01M17 20h3v-3"></path></svg>
-          Show invite QR</button>
-        <p class="access-meta qr-hint">One tap: a code for a phone camera that works once, for 1 hour.</p>`}
-        <div id="new-invite-slot">__INVITE_SLOT__</div>
-        <details class="custom-invite">
-          <summary>Custom invite: name and expiry</summary>
-        <div class="invite-form">
-          <input class="input" id="invite-label" maxlength="40" placeholder="Who is it for? (kept on this device)" autocomplete="off" />
-          <select class="input" id="invite-ttl" aria-label="Invite expires">
-            <option value="3600000">Expires in 1 hour</option>
-            <option value="86400000" selected>Expires in 1 day</option>
-            <option value="604800000">Expires in 7 days</option>
-          </select>
-          <button class="btn btn-secondary" id="create-invite">Create invite</button>
-        </div>
-        </details>
-      </section>`);
+    }
+    sections.push(panel);
 
-      const pendingRows = await Promise.all(pending.map(async (i) => {
-        const c = cache[i.id];
-        return `<div class="access-row">
-          <div class="access-row-main"><strong>${escapeHtml(c?.label || (c?.kind === 'agent' ? 'Agent' : c?.kind === 'leash' ? 'Leash' : 'Invite'))}</strong>
-            <span class="access-meta">Expires ${escapeHtml(relTime(i.expiresAt))}${c ? '' : ' · created on another device'}</span></div>
-          <div class="access-row-actions">
-            ${c ? `<button class="btn btn-secondary btn-sm" data-show-invite="${escapeHtml(i.id)}">Show</button>` : ''}
-            <button class="btn btn-danger-outline btn-sm" data-revoke-invite="${escapeHtml(i.id)}">Revoke</button>
-          </div></div>`;
-      }));
-      sections.push(`<section class="access-section">
-        <div class="access-head"><h4>Pending invites</h4><span class="pill">${pending.length}</span></div>
-        ${pendingRows.join('') || '<p class="access-empty">No unused invites.</p>'}
-      </section>`);
+    const pendingRows = pending.map((i) => {
+      const c = cache[i.id];
+      const owner = i.kind === 'owner';
+      const name = c?.label || (owner ? 'Owner device' : c?.kind === 'agent' ? 'Agent' : c?.kind === 'leash' ? 'Leash' : 'Invite');
+      return `<div class="access-row">
+        <div class="access-row-main"><strong>${escapeHtml(name)}${owner ? ' <span class="pill pill-danger">Owner key</span>' : ''}</strong>
+          <span class="access-meta">Expires ${escapeHtml(relTime(i.expiresAt))}${c ? '' : ' · created on another device'}</span></div>
+        <div class="access-row-actions">
+          ${c ? `<button class="btn btn-secondary btn-sm" data-show-invite="${escapeHtml(i.id)}">Show</button>` : ''}
+          <button class="btn btn-danger-outline btn-sm" data-revoke-invite="${escapeHtml(i.id)}">Revoke</button>
+        </div></div>`;
+    });
+    sections.push(`<section class="access-section">
+      <div class="access-head"><h4>Pending invites</h4><span class="pill">${pending.length}</span></div>
+      ${pendingRows.join('') || '<p class="access-empty">No unused invites.</p>'}
+    </section>`);
 
+    if (roomMode === 'invite') {
       const memberRows = await Promise.all(access.members.map(async (m) => {
         const { fp, label } = await keyLabel(m.subject, m.inviteId);
         const operator = access.operators.includes(m.subject);
@@ -2516,23 +2571,43 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       </section>`);
     }
 
-    const slot = roomMode === 'invite' ? await inviteSlotHtml(access) : '';
-    openModal(roomMode === 'invite' ? 'Invite people' : 'Share guest link',
-      `<div id="invite-people">${sections.join('').replace('__INVITE_SLOT__', slot)}</div>`);
+    openModal('Invite People', `<div id="invite-people">${sections.join('')}</div>`);
     const modal = document.getElementById('active-modal');
-    const quickQr = async (e) => {
-      e.currentTarget.disabled = true;
+    modal.querySelector('.modal')?.classList.add('modal-wide');
+
+    const redraw = async (btn) => {
+      if (btn) btn.disabled = true;
       try {
-        const inv = await createInvite('', 3600000);
-        await showInvitePeopleDialog({ ...inv, label: '' });
+        await drawInvite();
       } catch {
         showToast('Could not create the invite. Try again.');
-        e.currentTarget.disabled = false;
       }
+      await showInvitePeopleDialog();
     };
-    modal.querySelector('#quick-qr')?.addEventListener('click', quickQr);
-    modal.querySelector('#quick-qr-again')?.addEventListener('click', (e) => { shownInvite = null; return quickQr(e); });
-    modal.querySelector('.modal')?.classList.add('modal-wide');
+    modal.querySelector('#quick-qr')?.addEventListener('click', (e) => redraw(e.currentTarget));
+    modal.querySelector('#quick-qr-again')?.addEventListener('click', (e) => { shownInvite = null; return redraw(e.currentTarget); });
+    modal.querySelector('#invite-ttl')?.addEventListener('change', (e) => {
+      invitePrefs.ttl = Number(e.currentTarget.value);
+      if (shownInvite && !shownInvite.used) void redraw(); else void showInvitePeopleDialog();
+    });
+    modal.querySelector('#invite-owner')?.addEventListener('change', (e) => {
+      invitePrefs.owner = e.currentTarget.checked;
+      if (shownInvite && !shownInvite.used) void redraw(); else void showInvitePeopleDialog();
+    });
+    let labelTimer = null;
+    modal.querySelector('#invite-label')?.addEventListener('input', (e) => {
+      invitePrefs.label = e.currentTarget.value.trim().slice(0, 40);
+      const heading = modal.querySelector('#invite-heading');
+      if (shownInvite && !shownInvite.used && heading) {
+        shownInvite.label = invitePrefs.label;
+        heading.textContent = inviteHeading(invitePrefs.label, shownInvite.owner);
+        clearTimeout(labelTimer);
+        labelTimer = setTimeout(() => {
+          const c = loadInviteCache();
+          if (c[shownInvite?.id]) { c[shownInvite.id].label = invitePrefs.label; saveInviteCache(c); }
+        }, 300);
+      }
+    });
 
     modal.querySelector('[data-copy-guest]')?.addEventListener('click', async () => {
       await navigator.clipboard.writeText(canonicalUrl).catch(() => {});
@@ -2540,39 +2615,25 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     });
     modal.querySelector('[data-expire-guest]')?.addEventListener('click', () => expireGuestLink());
     modal.querySelector('[data-reopen-guest]')?.addEventListener('click', reopenGuestLink);
-    modal.querySelector('#create-invite')?.addEventListener('click', async (e) => {
-      e.currentTarget.disabled = true;
-      const label = modal.querySelector('#invite-label').value.trim();
-      const ttl = Number(modal.querySelector('#invite-ttl').value);
-      try {
-        const inv = await createInvite(label, ttl);
-        await showInvitePeopleDialog({ ...inv, label });
-      } catch {
-        showToast('Could not create the invite. Try again.');
-        e.currentTarget.disabled = false;
-      }
+    modal.querySelector('[data-copy-invite]')?.addEventListener('click', async () => {
+      await navigator.clipboard.writeText(shownInvite?.link || '').catch(() => {});
+      showToast(shownInvite?.owner ? 'Owner invite copied: keep it private' : 'Invite link copied: it works once');
     });
-    modal.querySelectorAll('[data-copy-invite]').forEach((b) => b.addEventListener('click', async () => {
-      await navigator.clipboard.writeText(b.dataset.copyInvite).catch(() => {});
-      showToast('Invite link copied: it works once');
-    }));
     modal.querySelectorAll('.dialog-link').forEach((f) => f.addEventListener('focus', () => f.select()));
-    modal.querySelectorAll('[data-show-invite]').forEach((b) => b.addEventListener('click', () => {
+    modal.querySelectorAll('[data-show-invite]').forEach((b) => b.addEventListener('click', async () => {
       const c = loadInviteCache()[b.dataset.showInvite];
       const inv = access.invites.find((i) => i.id === b.dataset.showInvite);
       if (!c || !inv) return;
-      shownInvite = { id: inv.id, link: inviteLink(c.token), expires: inv.expiresAt, label: c.label };
-      modal.querySelector('#new-invite-slot').innerHTML = newInviteHtml(shownInvite, c.label);
-      modal.querySelector('#new-invite-slot [data-copy-invite]').addEventListener('click', async () => {
-        await navigator.clipboard.writeText(inviteLink(c.token)).catch(() => {});
-        showToast('Invite link copied: it works once');
-      });
-      modal.querySelector('#new-invite-slot').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      shownInvite = { id: inv.id, link: inviteLink(c.token, c.key), expires: inv.expiresAt, label: c.label, owner: inv.kind === 'owner' };
+      invitePrefs.owner = shownInvite.owner;
+      invitePrefs.label = c.label || '';
+      await showInvitePeopleDialog();
     }));
     modal.querySelectorAll('[data-revoke-invite]').forEach((b) => b.addEventListener('click', async () => {
       b.disabled = true;
       const res = await jsonPost('/invites/revoke', await ownerStatement(room.identity, ['collar-invite-revoke-v1', roomId, b.dataset.revokeInvite, Date.now()])).catch(() => null);
       if (!res?.ok) { showToast('Could not revoke the invite'); b.disabled = false; return; }
+      if (shownInvite?.id === b.dataset.revokeInvite) shownInvite = null;
       showToast('Invite revoked');
       await showInvitePeopleDialog();
     }));
@@ -2763,6 +2824,29 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     }
   }
 
+  /** Leash Macs and CLI hosts sharing Terminal or Screen in this room. */
+  async function hostsSectionHtml() {
+    const now = Date.now();
+    const leashHere = new Set(leashHostsFromHere().map((h) => h.hostId));
+    const hosts = [...state.hosts.values()].filter((h) => now - h.lastSeen < 10 * 60000)
+      .sort((a, b) => b.lastSeen - a.lastSeen);
+    const rows = hosts.map((h) => {
+      const online = now - h.lastSeen < 60000;
+      const caps = [h.capabilities?.term && 'Terminal', h.capabilities?.screen && 'Screen', h.capabilities?.rw && 'Control'].filter(Boolean);
+      const isLeash = /^Leash\b/.test(h.hostName || '') || leashHere.has(h.hostId);
+      return `<div class="access-row">
+        <div class="access-row-main"><strong>${escapeHtml(h.hostName || 'Host')} <span class="pill ${online ? 'pill-ok' : ''}">${online ? 'Online' : 'Offline'}</span>${leashHere.has(h.hostId) ? ' <span class="pill pill-accent">Connected from here</span>' : ''}</strong>
+          <span class="access-meta">${isLeash ? 'Leash' : 'Collar CLI'} · ${escapeHtml(caps.join(', ') || 'No sessions shared')} · ${online ? 'seen just now' : 'seen ' + escapeHtml(relTime(h.lastSeen))}</span></div>
+        ${room.isOwner && online ? `<div class="access-row-actions"><button class="btn btn-danger-outline btn-sm" data-disconnect-host="${escapeHtml(h.hostId)}">Disconnect</button></div>` : ''}
+      </div>`;
+    });
+    return `<section class="access-section">
+      <div class="access-head"><h4>Hosts</h4><span class="pill">${hosts.length}</span></div>
+      <p class="dialog-text" style="margin-bottom:4px">Macs and machines sharing Terminal or Screen in this room.${room.isOwner ? ' Add a Mac with <strong>Connect Leash</strong>.' : ''}</p>
+      ${rows.join('') || '<p class="access-empty">No hosts connected.</p>'}
+    </section>`;
+  }
+
   async function showDevicesModal() {
     await Promise.all([refreshAccess(), room.isOwner && loadRecentRequests().catch(() => {})]);
     const me = getDeviceInfo();
@@ -2812,7 +2896,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       const owners = Object.values(state.devices || {}).sort((a, b) => (a.deviceId === me.deviceId ? -1 : b.deviceId === me.deviceId ? 1 : (b.lastSeen || 0) - (a.lastSeen || 0)));
       sections.push(`<section class="access-section">
         <div class="access-head"><h4>Owner devices</h4><span class="pill">${owners.length}</span></div>
-        <p class="dialog-text" style="margin-bottom:4px">Devices holding this room's owner key. Add one with <strong>Pair a device as owner</strong>.</p>
+        <p class="dialog-text" style="margin-bottom:4px">Devices holding this room's owner key. Add one from <strong>Invite People</strong> with <strong>Owner device</strong> checked.</p>
         ${owners.map((d) => `<div class="access-row">
           <div class="access-row-main"><strong>${escapeHtml(d.label)}${d.deviceId === me.deviceId ? ' <span class="pill pill-accent">This browser</span>' : ''}</strong>
             <span class="access-meta">Last active ${escapeHtml(formatTime(d.lastSeen))}</span></div></div>`).join('')}
@@ -2837,8 +2921,12 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       </section>`);
     }
 
+    sections.push(await hostsSectionHtml());
     openModal(devicesMenuLabel(), `<div id="device-controls">${sections.join('')}</div>`);
     document.getElementById('active-modal')?.querySelector('.modal')?.classList.add('modal-wide');
+    document.querySelectorAll('[data-disconnect-host]').forEach((b) => b.addEventListener('click', async () => {
+      if (await disconnectLeash([b.dataset.disconnectHost])) await showDevicesModal();
+    }));
     document.querySelector('#give-up-control')?.addEventListener('click', async () => {
       const ok = await confirmDialog({
         title: 'Give up control?',
@@ -2857,7 +2945,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         const request = randomB64u(16);
         const code = await pairingCode(roomId, myId(), request);
         await sendPayload({ kind: 'access_request', request }, 'control', false);
-        openModal('Request sent', `<p class="dialog-text">Read this code to the owner. They enter it in <strong>Devices &amp; access</strong> to approve this browser.</p>
+        openModal('Request sent', `<p class="dialog-text">Read this code to the owner. They enter it in <strong>Devices &amp; Access</strong> to approve this browser.</p>
           <div class="code-display" id="access-request-code">${code}</div>
           <p class="dialog-hint">The request lasts 10 minutes. This browser switches to <strong>Operator</strong> as soon as it is approved.</p>`);
       } catch { showToast('Could not send request'); }
@@ -3084,8 +3172,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
   function renderMenu() {
     const items = ['<button class="menu-item" data-menu="agents">Agents</button>'];
     if (room.isOwner) {
-      items.push('<button class="menu-item" data-menu="invite-people">Invite people</button>');
-      items.push('<button class="menu-item" data-menu="phone" title="Make your phone or another computer an owner of this room">Pair a device as owner</button>');
+      items.push('<button class="menu-item" data-menu="invite-people">Invite People</button>');
       items.push(leashHostsFromHere().length
         ? '<button class="menu-item" data-menu="leash-disconnect" title="Stop sharing the Mac connected from this browser">Disconnect Leash</button>'
         : '<button class="menu-item" data-menu="leash" title="Make a Mac’s Terminal and Screen available in this room">Connect Leash</button>');
@@ -3126,8 +3213,6 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         showGuestLinkDialog(canonicalUrl);
       } else if (action === 'leash') {
         showConnectLeashDialog();
-      } else if (action === 'phone') {
-        showPhoneQrModal();
       } else if (action === 'devices') {
         showDevicesModal();
       } else if (action === 'forget') {
