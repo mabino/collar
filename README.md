@@ -1,6 +1,6 @@
 # Collar
 
-Self-hosted, end-to-end encrypted messaging bridge between your phone/browser and your AI agents. No accounts required.
+Self-hosted, encrypted messaging and remote access for people, machines, and agents.
 
 ## How It Works
 

@@ -1,7 +1,7 @@
 {
   "name": "Collar",
   "short_name": "Collar",
-  "description": "End-to-end encrypted messaging for your AI agents",
+  "description": "Self-hosted, encrypted messaging and remote access for people, machines, and agents.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#0b1120",

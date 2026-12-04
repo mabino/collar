@@ -399,8 +399,7 @@ async function renderLanding() {
         <h1>Collar</h1>
       </div>
       <p class="tagline">
-        Self-hosted, end-to-end encrypted messaging for your AI agents.
-        No accounts. Room keys stay in your URL fragment and never touch the server.
+        Self-hosted, encrypted messaging and remote access for people, machines, and agents.
       </p>
 
       ${
@@ -601,7 +600,8 @@ async function renderLanding() {
 
     try {
       const identity = await generateEd25519Identity();
-      const roomSecret = randomB64u(16);
+      // 256-bit room secret: keeps a 128-bit margin even against Grover-style quantum search.
+      const roomSecret = randomB64u(32);
       const headers = { 'Content-Type': 'application/json' };
       if (token) headers.Authorization = `Bearer ${token}`;
 
@@ -1009,6 +1009,7 @@ async function initRoomView(roomId) {
   }
 
   function updateTerminalButton() {
+    try { renderMenuIfChanged(); } catch { /* menu not built yet */ }
     setSessionButton(document.getElementById('open-term-btn'), 'term',
       getActiveTerminals(), canOperate() ? getLiveHosts('term') : []);
     setSessionButton(document.getElementById('open-screen-btn'), 'screen',
@@ -1705,6 +1706,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       };
       room.devices = state.devices;
       saveRoomRecord(room);
+      try { renderMenuIfChanged(); } catch { /* menu not built yet */ }
       return;
     }
 
@@ -2190,10 +2192,113 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
   const saveInviteCache = (cache) => localStorage.setItem(inviteCacheKey, JSON.stringify(cache));
   const inviteLink = (token) => `${BASE_ORIGIN}/r/${roomId}#${roomSecret}.${ownerFingerprint}.${token}`;
 
+  // Leash invites created on this browser (kept after use), so the owner menu can tell
+  // which connected Mac was connected from here.
+  const leashInviteKey = `collar.leash.${roomId}`;
+  const loadLeashInvites = () => { try { return JSON.parse(localStorage.getItem(leashInviteKey) || '[]'); } catch { return []; } };
+  let leashFingerprints = new Set();
+
+  async function refreshLeashMembers() {
+    if (!room.isOwner || roomMode !== 'invite') { leashFingerprints = new Set(); return; }
+    const ids = new Set(loadLeashInvites());
+    if (!ids.size) { leashFingerprints = new Set(); return; }
+    try {
+      const access = await fetchAccess();
+      const fps = await Promise.all(access.members.filter((m) => ids.has(m.inviteId)).map((m) => computeFingerprint(m.subject)));
+      leashFingerprints = new Set(fps);
+    } catch { /* keep the previous view */ }
+    renderMenuIfChanged();
+  }
+
+  /** Live Leash hosts connected from this browser (invite-only rooms) or any live Leash host (open rooms). */
+  function leashHostsFromHere() {
+    const now = Date.now();
+    return [...state.hosts.values()].filter((h) => now - h.lastSeen < 60000 && (
+      roomMode === 'invite' ? leashFingerprints.has(h.hostId) : /^Leash\b/.test(h.hostName || '')));
+  }
+
+  let renderedMenuKey = '';
+  function renderMenuIfChanged() {
+    const key = `${roomMode}|${leashHostsFromHere().map((h) => h.hostId).join(',')}|${otherOwnerDevices().length}|${devicesMenuLabel()}`;
+    if (key !== renderedMenuKey) renderMenu();
+  }
+
+  async function disconnectLeash() {
+    const hosts = leashHostsFromHere();
+    if (!hosts.length) { renderMenu(); return; }
+    const host = hosts[0];
+    const names = hosts.map((h) => `<strong>${escapeHtml(h.hostName || 'Leash')}</strong>`).join(', ');
+    const ok = await confirmDialog({
+      title: hosts.length > 1 ? 'Disconnect these Macs?' : `Disconnect ${host.hostName || 'Leash'}?`,
+      body: `${names} ${hosts.length > 1 ? 'stop' : 'stops'} sharing Terminal and Screen in this room right away${
+        roomMode === 'invite' ? ' and loses ' + (hosts.length > 1 ? 'their' : 'its') + ' membership. Use Connect Leash to add it again.' : '. Leash shows the room as Kicked.'}`,
+      confirmLabel: 'Disconnect',
+      danger: true,
+    });
+    if (!ok) return;
+    let failed = 0;
+    for (const h of hosts) {
+      try {
+        await sendPayload({ kind: 'kick', targetFingerprint: h.hostId, targetName: h.hostName, text: `${room.displayName || 'Owner'} disconnected ${h.hostName || 'Leash'}` }, 'control', false);
+        if (roomMode === 'invite') {
+          const access = await fetchAccess();
+          for (const m of access.members) {
+            if ((await computeFingerprint(m.subject)) !== h.hostId) continue;
+            const res = await jsonPost('/members/remove', await ownerStatement(room.identity, ['collar-member-remove-v1', roomId, m.subject, Date.now()]));
+            if (!res.ok) failed++;
+          }
+        }
+      } catch { failed++; }
+      state.hosts.delete(h.hostId);
+      state.agents.delete(h.hostId);
+    }
+    updateTerminalButton();
+    renderHeaderStatus();
+    await refreshLeashMembers();
+    renderMenu();
+    showToast(failed ? 'Some Macs could not be disconnected. Try again.' : 'Leash disconnected');
+  }
+
+  function otherOwnerDevices() {
+    if (!room.isOwner) return [];
+    const me = getDeviceInfo().deviceId;
+    return Object.values(state.devices || {}).filter((d) => d && d.deviceId !== me);
+  }
+
+  async function showRoomsDialog() {
+    const map = loadRoomsMap();
+    const others = Object.values(map).filter((r) => r && r.roomId && r.roomId !== roomId)
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 30);
+    const metas = await Promise.all(others.map((r) => fetch(`${BASE}/api/rooms/${encodeURIComponent(r.roomId)}`, { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : { gone: true })).catch(() => ({}))));
+    const rows = others.map((r, i) => {
+      const m = metas[i] || {};
+      if (m.gone || m.closed) return '';
+      const href = `${BASE}/r/${encodeURIComponent(r.roomId)}#${encodeURIComponent(r.roomSecret)}.${encodeURIComponent(r.ownerFingerprint)}`;
+      return `<a class="access-row room-link" href="${escapeHtml(href)}">
+        <span class="access-row-main"><strong>${escapeHtml(r.roomName || r.roomId)}</strong>
+          <span class="access-meta">${r.updatedAt ? 'Opened ' + escapeHtml(new Date(r.updatedAt).toLocaleDateString()) : ''}${m.accessMode === 'invite' ? ' · invite only' : ''}</span></span>
+        <span class="pill ${r.isOwner ? 'pill-ok' : ''}">${r.isOwner ? 'Owner' : 'Guest'}</span>
+      </a>`;
+    }).filter(Boolean);
+    openModal('Your rooms', `
+      <section class="access-section">
+        <div class="access-head"><h4>Open rooms on this browser</h4><span class="pill">${rows.length}</span></div>
+        ${rows.join('') || '<p class="access-empty">No other open rooms on this browser.</p>'}
+      </section>
+      <div class="btn-row">
+        <a class="btn btn-secondary" href="${HOME_HREF}">Collar home</a>
+        <a class="btn btn-primary" href="${HOME_HREF}">New room</a>
+      </div>`);
+  }
+
   async function createInvite(label, ttlMs, kind = 'person') {
     const req = await createInviteRequest(room.identity, roomId, ttlMs);
     const res = await jsonPost('/invites', req.body);
     if (!res.ok) throw new Error('Invite failed');
+    if (kind === 'leash') {
+      localStorage.setItem(leashInviteKey, JSON.stringify([...loadLeashInvites(), req.id].slice(-50)));
+    }
     const cache = loadInviteCache();
     cache[req.id] = { label: String(label || '').slice(0, 40), token: req.token, kind, expires: req.expires };
     saveInviteCache(cache);
@@ -2559,56 +2664,80 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
 
   async function showDevicesModal() {
     await Promise.all([refreshAccess(), room.isOwner && loadRecentRequests().catch(() => {})]);
-    const controls = [];
+    const me = getDeviceInfo();
+    const nameFor = (key) => liveRequests.get(key)?.name || state.names.get(key) || '';
+    const untilText = (expires) => (expires ? 'Until ' + new Date(expires).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : 'Until revoked');
+    const sections = [];
+
     if (room.isOwner) {
+      const requests = [];
       for (const [key, req] of liveRequests) {
         if (Date.now() - req.ts >= 600000) { liveRequests.delete(key); continue; }
         if (activeGrant(key) || grants.get(key)?.issued >= req.ts) continue;
         const code = await pairingCode(roomId, key, req.request);
-        controls.push(`<div data-device-request><p>${escapeHtml(req.name)} · ${escapeHtml(formatFingerprint(await computeFingerprint(key)))}</p>
-          <label>Code from the requesting device <input class="input" data-confirm-code autocomplete="off" maxlength="10"></label>
-          <select aria-label="Access duration"><option value="3600000">1 hour</option><option value="86400000">1 day</option><option value="0">Until revoked</option></select>
-          <button class="btn btn-primary" data-grant="${escapeHtml(key)}" data-request="${req.request}" data-code="${code}" disabled>Grant device control</button></div>`);
+        const fp = formatFingerprint(await computeFingerprint(key));
+        requests.push(`<div class="request-card" data-device-request>
+          <div class="access-row-main"><strong>${escapeHtml(req.name)}</strong>
+            <span class="access-meta">${escapeHtml(fp)} · asked ${escapeHtml(relTime(req.ts))}</span></div>
+          <label class="field-label" style="margin-top:10px">Code shown on that device</label>
+          <input class="input code-input" data-confirm-code autocomplete="off" maxlength="10" placeholder="e.g. 1A2B3C4D5E" spellcheck="false" />
+          <div class="request-actions">
+            <select class="input" aria-label="Access duration"><option value="3600000">For 1 hour</option><option value="86400000">For 1 day</option><option value="0">Until revoked</option></select>
+            <button class="btn btn-primary" data-grant="${escapeHtml(key)}" data-request="${req.request}" data-code="${code}" disabled>Grant control</button>
+          </div></div>`);
       }
+      sections.push(`<section class="access-section">
+        <div class="access-head"><h4>Requests</h4><span class="pill ${requests.length ? 'pill-warn' : ''}">${requests.length}</span></div>
+        ${requests.join('') || '<p class="access-empty">No pending requests. On another device, open an invite and choose <strong>Request control</strong> in the room menu.</p>'}
+      </section>`);
+
+      const operators = [];
       for (const record of grants.values()) {
         if (record.role !== 'operator' || (record.expires && record.expires <= Date.now())) continue;
         const fp = formatFingerprint(await computeFingerprint(record.subject));
-        const name = liveRequests.get(record.subject)?.name;
-        controls.push(`<p>${name ? escapeHtml(name) + ' · ' : ''}${escapeHtml(fp)} · ${record.expires ? new Date(record.expires).toLocaleString() : 'Until revoked'}
-          <button data-revoke="${escapeHtml(record.subject)}">Revoke</button></p>`);
+        const name = nameFor(record.subject);
+        operators.push(`<div class="access-row">
+          <div class="access-row-main"><strong>${escapeHtml(name || 'Unnamed device')}</strong>
+            <span class="access-meta">${escapeHtml(fp)} · ${escapeHtml(untilText(record.expires))}</span></div>
+          <div class="access-row-actions"><button class="btn btn-danger-outline btn-sm" data-revoke="${escapeHtml(record.subject)}">Revoke</button></div>
+        </div>`);
       }
+      sections.push(`<section class="access-section">
+        <div class="access-head"><h4>Operators</h4><span class="pill">${operators.length}</span></div>
+        <p class="dialog-text" style="margin-bottom:4px">Devices that can start and control Terminal and Screen on hosts in this room.</p>
+        ${operators.join('') || '<p class="access-empty">No devices have control right now.</p>'}
+      </section>`);
+
+      const owners = Object.values(state.devices || {}).sort((a, b) => (a.deviceId === me.deviceId ? -1 : b.deviceId === me.deviceId ? 1 : (b.lastSeen || 0) - (a.lastSeen || 0)));
+      sections.push(`<section class="access-section">
+        <div class="access-head"><h4>Owner devices</h4><span class="pill">${owners.length}</span></div>
+        <p class="dialog-text" style="margin-bottom:4px">Devices holding this room's owner key. Add one with <strong>Pair a device as owner</strong>.</p>
+        ${owners.map((d) => `<div class="access-row">
+          <div class="access-row-main"><strong>${escapeHtml(d.label)}${d.deviceId === me.deviceId ? ' <span class="pill pill-accent">This browser</span>' : ''}</strong>
+            <span class="access-meta">Last active ${escapeHtml(formatTime(d.lastSeen))}</span></div></div>`).join('')}
+      </section>`);
     } else if (!canOperate()) {
-      controls.push('<button class="btn btn-primary" id="request-control">Request owner access</button>');
+      sections.push(`<section class="access-section">
+        <div class="access-head"><h4>Control</h4><span class="pill">Chat &amp; watch</span></div>
+        <p class="dialog-text">This browser can chat and watch shared sessions. To start or control Terminal and Screen, ask the owner to approve it. You will get a code to read to them.</p>
+        <button class="btn btn-primary btn-full" id="request-control">Request control</button>
+      </section>`);
     } else {
       const grant = activeGrant(room.identity.pubKey);
-      controls.push(`<div class="access-row"><div class="access-row-main"><strong>This browser can control hosts</strong>
-        <span class="access-meta">${grant?.expires ? 'Until ' + escapeHtml(new Date(grant.expires).toLocaleString()) : 'Until revoked'}</span></div>
-        <button class="btn btn-danger-outline btn-sm" id="give-up-control">Give up control</button></div>`);
-    }
-    if (!room.isOwner && canOperate() && [...state.hosts.values()].some(h => Date.now() - h.lastSeen < 60000 && !h.capabilities?.deviceAccess)) {
-      controls.push('<p>Update Collar CLI or Leash on older hosts to control them from this device.</p>');
-    }
-    const me = getDeviceInfo();
-    const list = Object.values(state.devices);
-    openModal(
-      devicesMenuLabel(),
-      `
-        <div id="device-controls">${controls.join('')}</div>
-        <div style="display:flex;flex-direction:column;gap:10px;">
-          ${list
-            .map(
-              (d) => `
-            <div class="saved-room-item">
-              <div>
-                <strong>${escapeHtml(d.label)} ${d.deviceId === me.deviceId ? '(this device)' : ''}</strong>
-                <div style="font-size:12px;color:var(--muted);">Last active ${formatTime(d.lastSeen)}</div>
-              </div>
-            </div>`
-            )
-            .join('')}
+      sections.push(`<section class="access-section">
+        <div class="access-head"><h4>Control</h4><span class="pill pill-accent">Operator</span></div>
+        <div class="access-row">
+          <div class="access-row-main"><strong>This browser can control hosts</strong>
+            <span class="access-meta">${escapeHtml(untilText(grant?.expires))}</span></div>
+          <div class="access-row-actions"><button class="btn btn-danger-outline btn-sm" id="give-up-control">Give up control</button></div>
         </div>
-      `
-    );
+        ${[...state.hosts.values()].some((h) => Date.now() - h.lastSeen < 60000 && !h.capabilities?.deviceAccess)
+          ? '<p class="access-empty">Some hosts run an older Collar CLI or Leash. Update them to control them from this device.</p>' : ''}
+      </section>`);
+    }
+
+    openModal(devicesMenuLabel(), `<div id="device-controls">${sections.join('')}</div>`);
+    document.getElementById('active-modal')?.querySelector('.modal')?.classList.add('modal-wide');
     document.querySelector('#give-up-control')?.addEventListener('click', async () => {
       const ok = await confirmDialog({
         title: 'Give up control?',
@@ -2627,7 +2756,9 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         const request = randomB64u(16);
         const code = await pairingCode(roomId, room.identity.pubKey, request);
         await sendPayload({ kind: 'access_request', request }, 'control', false);
-        openModal('Request sent', `Enter <strong id="access-request-code">${code}</strong> in <strong>Devices &amp; access</strong> on the owner browser. This request lasts 10 minutes.`);
+        openModal('Request sent', `<p class="dialog-text">Read this code to the owner. They enter it in <strong>Devices &amp; access</strong> to approve this browser.</p>
+          <div class="code-display" id="access-request-code">${code}</div>
+          <p class="dialog-hint">The request lasts 10 minutes. This browser switches to <strong>Operator</strong> as soon as it is approved.</p>`);
       } catch { showToast('Could not send request'); }
     });
     document.querySelectorAll('[data-grant]').forEach(btn => {
@@ -2770,6 +2901,10 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
   appEl.innerHTML = `
     <div class="room-shell">
       <header class="room-header">
+        <button class="icon-btn rooms-btn" id="rooms-btn" title="Your rooms" aria-label="Your rooms">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"></rect><rect x="14" y="3" width="7" height="7" rx="1.5"></rect><rect x="3" y="14" width="7" height="7" rx="1.5"></rect><rect x="14" y="14" width="7" height="7" rx="1.5"></rect></svg>
+        </button>
         <div class="room-title-wrap" id="room-details-trigger" title="Room details">
           <div class="room-title-row">
             <h1 class="room-title">${escapeHtml(room.roomName)} <span style="font-weight:400;color:var(--muted);">(you)</span></h1>
@@ -2835,6 +2970,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
   };
 
   document.getElementById('room-details-trigger').addEventListener('click', showDetailsModal);
+  document.getElementById('rooms-btn').addEventListener('click', () => void showRoomsDialog());
   document.getElementById('menu-toggle-btn').addEventListener('click', (e) => {
     e.stopPropagation();
     toggleMenu();
@@ -2849,21 +2985,27 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     if (room.isOwner) {
       items.push('<button class="menu-item" data-menu="invite-people">Invite people</button>');
       items.push('<button class="menu-item" data-menu="phone" title="Make your phone or another computer an owner of this room">Pair a device as owner</button>');
-      items.push('<button class="menu-item" data-menu="leash" title="Make a Mac’s Terminal and Screen available in this room">Connect Leash</button>');
+      items.push(leashHostsFromHere().length
+        ? '<button class="menu-item" data-menu="leash-disconnect" title="Stop sharing the Mac connected from this browser">Disconnect Leash</button>'
+        : '<button class="menu-item" data-menu="leash" title="Make a Mac’s Terminal and Screen available in this room">Connect Leash</button>');
     } else if (roomMode === 'open') {
       items.push('<button class="menu-item" data-menu="invite" title="Anyone with this link can chat and watch shared sessions, but cannot start or control Terminal or Screen">Share guest link</button>');
     }
     items.push(`<button class="menu-item" data-menu="devices">${devicesMenuLabel()}</button>`);
     items.push('<div class="menu-sep"></div>');
     if (room.isOwner) {
-      items.push('<button class="menu-item" data-menu="forget">Forget on this device</button>');
+      // Removing the owner key from the only browser that holds it would orphan the room,
+      // so this is offered only when another owner device has been seen.
+      if (otherOwnerDevices().length) items.push('<button class="menu-item" data-menu="forget">Remove from this browser</button>');
       items.push('<button class="menu-item danger" data-menu="close">Close room for everyone</button>');
     } else {
       items.push('<button class="menu-item danger" data-menu="leave">Leave room</button>');
     }
     menuEl.innerHTML = items.join('');
+    renderedMenuKey = `${roomMode}|${leashHostsFromHere().map((h) => h.hostId).join(',')}|${otherOwnerDevices().length}|${devicesMenuLabel()}`;
   }
   renderMenu();
+  void refreshLeashMembers();
 
   menuEl.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-menu]');
@@ -2877,6 +3019,8 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         await showInvitePeopleDialog();
       } else if (action === 'leave') {
         await leaveRoom();
+      } else if (action === 'leash-disconnect') {
+        await disconnectLeash();
       } else if (action === 'invite') {
         showGuestLinkDialog(canonicalUrl);
       } else if (action === 'leash') {
@@ -2887,11 +3031,10 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         showDevicesModal();
       } else if (action === 'forget') {
         const forget = await confirmDialog({
-          title: 'Forget this room on this device?',
-          body: room.isOwner
-            ? 'The room and its keys are removed from this browser. <strong>This browser holds the owner key</strong>: unless another device was paired as owner, you will not be able to manage or close this room again.'
-            : 'The room and its keys are removed from this browser. You can rejoin with the guest link.',
-          confirmLabel: 'Forget room',
+          title: 'Remove this room from this browser?',
+          body: `The room and its owner key are removed from this browser. You can still manage it from ${
+            otherOwnerDevices().map((d) => `<strong>${escapeHtml(d.label)}</strong>`).join(', ')}. The room stays open for everyone else.`,
+          confirmLabel: 'Remove from this browser',
           danger: true,
         });
         if (forget) {
@@ -3072,6 +3215,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         if (frame.event === 'access_changed') {
           roomMode = frame.data?.accessMode === 'invite' ? 'invite' : 'open';
           renderMenu();
+          void refreshLeashMembers();
           if (document.querySelector('#invite-people')) void showInvitePeopleDialog();
           return;
         }
