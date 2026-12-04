@@ -31,6 +31,12 @@ export interface LiveFrameGate {
 export interface BroadcastOptions {
   /** The connection the frame arrived on; it never gets its own live frames back. */
   exclude?: object;
+  /**
+   * The sender's key. SSE listeners with this key skip its live frames too (a CLI host posts
+   * over HTTP but listens over SSE). WebSockets are matched by connection only, because owner
+   * devices share one key and must still see each other's shares.
+   */
+  senderSubject?: string;
 }
 
 const UNGATED: LiveFrameGate = { maxBufferedBytes: Infinity, takeEgress: () => true };
@@ -96,7 +102,14 @@ export class RoomHub {
     const ssePayload = `event: ${evt.event}\ndata: ${JSON.stringify(evt.data)}\n\n`;
     for (const res of subs.sse) {
       if (res.writableEnded) continue;
-      if (live && (!this.liveSSE.has(res) || !this.admitLive(res, res.writableLength, ssePayload.length, opts))) continue;
+      if (
+        live &&
+        (!this.liveSSE.has(res) ||
+          (opts.senderSubject !== undefined && this.subjects.get(res) === opts.senderSubject) ||
+          !this.admitLive(res, res.writableLength, ssePayload.length, opts))
+      ) {
+        continue;
+      }
       res.write(ssePayload);
     }
   }

@@ -355,10 +355,10 @@ function openWs(origin: string, roomId: string) {
   return { ws, events, open: new Promise((r) => ws.on('open', r)) };
 }
 
-async function openSse(origin: string, roomId: string, live: boolean) {
+async function openSse(origin: string, roomId: string, live: boolean, headers: Record<string, string> = {}) {
   const ac = new AbortController();
   liveConns.push(() => ac.abort());
-  const res = await fetch(`${origin}/api/rooms/${roomId}/events${live ? '?live=1' : ''}`, { signal: ac.signal });
+  const res = await fetch(`${origin}/api/rooms/${roomId}/events${live ? '?live=1' : ''}`, { signal: ac.signal, headers });
   const events: string[] = [];
   void (async () => {
     const dec = new TextDecoder();
@@ -454,6 +454,25 @@ test('Live frames: a WebSocket that keeps exceeding the budget is disconnected',
       sender.ws.send(JSON.stringify({ action: 'send', envelope: await liveFrame(roomId, roomSecret, owner, 1000) }));
     }
     assert.equal(await closed, 1008);
+  } finally {
+    closeLiveConns();
+  }
+});
+
+test('Live frames: a sender listening over SSE with the same key gets no echo; 429 says when to retry', async (t) => {
+  const { origin } = await startApp(t, { limits: { liveIngressBytesPerSec: 1, liveIngressBurstBytes: 2000 } });
+  try {
+    const { owner, roomId, roomSecret } = await createRoom(origin);
+    const self = await openSse(origin, roomId, true, { 'X-Collar-Auth': await webCrypto.authToken(owner, roomId) });
+    const other = await openSse(origin, roomId, true);
+    await settle();
+    assert.equal((await post(origin, roomId, await liveFrame(roomId, roomSecret, owner, 1000))).status, 201);
+    const refused = await post(origin, roomId, await liveFrame(roomId, roomSecret, owner, 1000));
+    assert.equal(refused.status, 429);
+    assert.equal(((await refused.json()) as { retryAfterMs: number }).retryAfterMs, 1000);
+    await settle();
+    assert.ok(!self.events.includes('screen'), 'own HTTP-posted frame is not echoed to own SSE');
+    assert.ok(other.events.includes('screen'));
   } finally {
     closeLiveConns();
   }

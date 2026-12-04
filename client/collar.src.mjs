@@ -591,15 +591,31 @@ async function apiRequest(state, method, apiPath, body) {
   if (!res.ok) {
     const err = new Error(json.error || `HTTP ${res.status}`);
     err.status = res.status;
+    err.retryAfterMs = Number(json.retryAfterMs) || 0;
     throw err;
   }
   return json;
 }
 
+// When the relay refuses live frames for bandwidth, stop uploading them until it says to retry:
+// a refused frame still costs the relay (and anything in front of it) its full size.
+let liveBackoffUntil = 0;
+
 async function sendEnvelope(state, payloadObj, type = 'msg', notify = false) {
+  const live = type === 'term' || type === 'screen';
+  if (live && Date.now() < liveBackoffUntil) {
+    const err = new Error('Live frame skipped: relay bandwidth limit');
+    err.status = 429;
+    throw err;
+  }
   const env = encryptAndSign(state, payloadObj, type, notify);
-  const res = await apiRequest(state, 'POST', `/api/rooms/${state.roomId}/messages`, env);
-  return res.message;
+  try {
+    const res = await apiRequest(state, 'POST', `/api/rooms/${state.roomId}/messages`, env);
+    return res.message;
+  } catch (err) {
+    if (live && err.status === 429) liveBackoffUntil = Date.now() + (err.retryAfterMs || 1000);
+    throw err;
+  }
 }
 
 async function sendPresence(state, presenceState) {

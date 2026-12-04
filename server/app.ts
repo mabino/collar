@@ -417,7 +417,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
     roomId: string,
     body: Record<string, unknown>,
     origin?: object
-  ): { ok: true; envelope: MessageEnvelope } | { ok: false; status: number; error: string } {
+  ): { ok: true; envelope: MessageEnvelope } | { ok: false; status: number; error: string; retryAfterMs?: number } {
     const room = db.getRoom(roomId);
     if (!room) return { ok: false, status: 404, error: 'Room not found' };
     if (room.closed_at !== null) return { ok: false, status: 410, error: 'Room is closed' };
@@ -484,7 +484,8 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
     }
     // Byte budget for live frames, checked only for members so outsiders cannot drain it.
     if ((type === 'term' || type === 'screen') && !liveIngress.take(roomId, Date.now(), ciphertext.length)) {
-      return { ok: false, status: 429, error: 'Live frame bandwidth exceeded for this room' };
+      // Senders that honour retryAfterMs stop uploading frames the relay would refuse anyway.
+      return { ok: false, status: 429, error: 'Live frame bandwidth exceeded for this room', retryAfterMs: 1000 };
     }
     noteSeen(db, roomId, senderId);
 
@@ -507,7 +508,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         notify: false,
         createdAt: Date.now(),
       };
-      hub.broadcast(roomId, { event: type, data: envelope }, { exclude: origin });
+      hub.broadcast(roomId, { event: type, data: envelope }, { exclude: origin, senderSubject: senderId });
       return { ok: true, envelope };
     }
 
@@ -881,7 +882,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         if (method === 'POST' && subPath === '/messages') {
           const body = await readJsonBody(req);
           const result = validateAndAcceptMessage(roomId, body);
-          if (!result.ok) return sendJson(res, result.status, { error: result.error });
+          if (!result.ok) return sendJson(res, result.status, { error: result.error, retryAfterMs: result.retryAfterMs });
           return sendJson(res, 201, { message: result.envelope });
         }
 
@@ -1146,7 +1147,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
             }
           }
           if (!result.ok) {
-            ws.send(JSON.stringify({ event: 'error', data: { error: result.error, status: result.status } }));
+            ws.send(JSON.stringify({ event: 'error', data: { error: result.error, status: result.status, retryAfterMs: result.retryAfterMs } }));
           }
         }
       } catch {
