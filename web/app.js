@@ -2404,17 +2404,40 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     return res.json();
   }
 
+  // The invite currently on screen survives live refreshes, and flips to a "joined"
+  // confirmation once someone redeems it.
+  let shownInvite = null;
+
   function newInviteHtml(inv, label) {
     return `<div class="new-invite">
       <div class="access-head"><h4>${escapeHtml(label ? `Invite for ${label}` : 'New invite')}</h4><span class="pill pill-ok">Works once · expires ${escapeHtml(relTime(inv.expires))}</span></div>
-      <div class="qr-wrap">${generateQrSvg(inv.link)}</div>
+      <p class="access-meta qr-hint">Point the guest's phone camera at the code. It opens the room and joins them.</p>
+      <div class="qr-wrap qr-large">${generateQrSvg(inv.link)}</div>
       <button class="btn btn-primary btn-full" data-copy-invite="${escapeHtml(inv.link)}">Copy invite link</button>
       <input class="input dialog-link" readonly value="${escapeHtml(inv.link)}" aria-label="Invite link" />
     </div>`;
   }
 
+  async function inviteSlotHtml(access) {
+    if (!shownInvite) return '';
+    const rec = access.invites.find((i) => i.id === shownInvite.id);
+    if (rec?.usedAt) {
+      const member = access.members.find((m) => m.inviteId === shownInvite.id);
+      const who = member ? (state.names.get(member.subject) || shownInvite.label || formatFingerprint(await idFingerprint(member.subject))) : (shownInvite.label || 'Your guest');
+      return `<div class="new-invite invite-done">
+        <div class="invite-done-icon" aria-hidden="true">✓</div>
+        <strong>${escapeHtml(who)} joined</strong>
+        <span class="access-meta">The invite has been used and no longer works.</span>
+        <button class="btn btn-primary btn-full" id="quick-qr-again">Show another invite QR</button>
+      </div>`;
+    }
+    if (!rec || rec.revokedAt || rec.expiresAt <= Date.now()) { shownInvite = null; return ''; }
+    return newInviteHtml(shownInvite, shownInvite.label);
+  }
+
   async function showInvitePeopleDialog(justCreated = null) {
     if (!room.isOwner) return;
+    if (justCreated) shownInvite = justCreated;
     let access;
     try { access = await fetchAccess(); } catch { showToast('Could not load invites. Try again.'); return; }
     roomMode = access.accessMode === 'invite' ? 'invite' : 'open';
@@ -2441,6 +2464,13 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       sections.push(`<section class="access-section">
         <div class="access-head"><h4>Single-use invites</h4><span class="pill pill-ok">Invite only</span></div>
         <p class="dialog-text">Each invite lets one device in, once. Guest links do not work in this room.</p>
+        ${shownInvite ? '' : `<button class="btn btn-primary btn-full btn-qr" id="quick-qr">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"></rect><rect x="14" y="3" width="7" height="7" rx="1"></rect><rect x="3" y="14" width="7" height="7" rx="1"></rect><path d="M14 14h3v3h-3zM20 14v.01M14 20h.01M17 20h3v-3"></path></svg>
+          Show invite QR</button>
+        <p class="access-meta qr-hint">One tap: a code for a phone camera that works once, for 1 hour.</p>`}
+        <div id="new-invite-slot">__INVITE_SLOT__</div>
+        <details class="custom-invite">
+          <summary>Custom invite: name and expiry</summary>
         <div class="invite-form">
           <input class="input" id="invite-label" maxlength="40" placeholder="Who is it for? (kept on this device)" autocomplete="off" />
           <select class="input" id="invite-ttl" aria-label="Invite expires">
@@ -2448,9 +2478,9 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
             <option value="86400000" selected>Expires in 1 day</option>
             <option value="604800000">Expires in 7 days</option>
           </select>
-          <button class="btn btn-primary" id="create-invite">Create invite</button>
+          <button class="btn btn-secondary" id="create-invite">Create invite</button>
         </div>
-        <div id="new-invite-slot">${justCreated ? newInviteHtml(justCreated, justCreated.label) : ''}</div>
+        </details>
       </section>`);
 
       const pendingRows = await Promise.all(pending.map(async (i) => {
@@ -2486,8 +2516,22 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       </section>`);
     }
 
-    openModal(roomMode === 'invite' ? 'Invite people' : 'Share guest link', `<div id="invite-people">${sections.join('')}</div>`);
+    const slot = roomMode === 'invite' ? await inviteSlotHtml(access) : '';
+    openModal(roomMode === 'invite' ? 'Invite people' : 'Share guest link',
+      `<div id="invite-people">${sections.join('').replace('__INVITE_SLOT__', slot)}</div>`);
     const modal = document.getElementById('active-modal');
+    const quickQr = async (e) => {
+      e.currentTarget.disabled = true;
+      try {
+        const inv = await createInvite('', 3600000);
+        await showInvitePeopleDialog({ ...inv, label: '' });
+      } catch {
+        showToast('Could not create the invite. Try again.');
+        e.currentTarget.disabled = false;
+      }
+    };
+    modal.querySelector('#quick-qr')?.addEventListener('click', quickQr);
+    modal.querySelector('#quick-qr-again')?.addEventListener('click', (e) => { shownInvite = null; return quickQr(e); });
     modal.querySelector('.modal')?.classList.add('modal-wide');
 
     modal.querySelector('[data-copy-guest]')?.addEventListener('click', async () => {
@@ -2517,7 +2561,8 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       const c = loadInviteCache()[b.dataset.showInvite];
       const inv = access.invites.find((i) => i.id === b.dataset.showInvite);
       if (!c || !inv) return;
-      modal.querySelector('#new-invite-slot').innerHTML = newInviteHtml({ link: inviteLink(c.token), expires: inv.expiresAt }, c.label);
+      shownInvite = { id: inv.id, link: inviteLink(c.token), expires: inv.expiresAt, label: c.label };
+      modal.querySelector('#new-invite-slot').innerHTML = newInviteHtml(shownInvite, c.label);
       modal.querySelector('#new-invite-slot [data-copy-invite]').addEventListener('click', async () => {
         await navigator.clipboard.writeText(inviteLink(c.token)).catch(() => {});
         showToast('Invite link copied: it works once');
