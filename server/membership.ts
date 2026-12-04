@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import type { CollarDB, RoomRecord } from './db.js';
 import { verifyEd25519Signature } from './crypto.js';
+import { getKeys, isV2, kidFor, ownerId, registerKeys, validKeyPair, verifyHybrid, verifyOwnerStatement, verifySubjectStatement } from './pq.js';
 
 // Single-use invites and room membership.
 //
@@ -43,10 +44,10 @@ function fresh(ts: string, now = Date.now()): boolean {
   return TS_RE.test(ts) && Math.abs(now - Number(ts)) <= FRESH_MS;
 }
 
-function ownerSigned(room: RoomRecord, statement: unknown, signature: unknown): statement is string {
+function ownerSigned(room: RoomRecord, body: Record<string, unknown>): boolean {
+  const { statement, signature, pqSignature } = body;
   return typeof statement === 'string' && statement.length <= 4096 &&
-    typeof signature === 'string' && SIG_RE.test(signature) &&
-    verifyEd25519Signature(room.owner_pub_key, Buffer.from(statement), signature);
+    verifyOwnerStatement(room, statement, signature, pqSignature);
 }
 
 export function accessMode(room: RoomRecord): AccessMode {
@@ -55,21 +56,27 @@ export function accessMode(room: RoomRecord): AccessMode {
 
 /**
  * Reads the caller's key from `X-Collar-Auth` (or `?auth=` for WebSocket/SSE, which
- * cannot set headers): `<subjectPubKey>.<ts>.<sig over "collar-auth-v1|room|ts">`.
- * Returns the verified subject, or null.
+ * cannot set headers). v1: `<ed25519 key>.<ts>.<sig>`; v2: `<kid>.<ts>.<ed sig>.<ml-dsa sig>`,
+ * both over "collar-auth-v1|room|ts". Returns the verified subject, or null.
  */
-export function authenticate(req: IncomingMessage, url: URL, roomId: string): string | null {
+export function authenticate(db: CollarDB, room: RoomRecord, req: IncomingMessage, url: URL): string | null {
   const header = req.headers['x-collar-auth'];
   const raw = (Array.isArray(header) ? header[0] : header) || url.searchParams.get('auth') || '';
-  const [subject, ts, sig, ...extra] = raw.split('.');
+  if (raw.length > 6000) return null;
+  const [subject, ts, sig, pqSig, ...extra] = raw.split('.');
   if (extra.length || !isValidKey(subject) || !fresh(ts ?? '') || !SIG_RE.test(sig ?? '')) return null;
-  return verifyEd25519Signature(subject, Buffer.from(`collar-auth-v1|${roomId}|${ts}`), sig) ? subject : null;
+  const message = Buffer.from(`collar-auth-v1|${room.id}|${ts}`);
+  if (isV2(room)) {
+    const keys = getKeys(db, room, subject);
+    return keys && verifyHybrid(keys, message, sig, pqSig) ? subject : null;
+  }
+  return pqSig === undefined && verifyEd25519Signature(subject, message, sig) ? subject : null;
 }
 
 export function isMember(db: CollarDB, room: RoomRecord, subject: string | null): boolean {
   if (accessMode(room) === 'open') return true;
   if (!subject) return false;
-  if (subject === room.owner_pub_key) return true;
+  if (subject === ownerId(room)) return true;
   return Boolean(db.db.prepare('SELECT 1 FROM room_members WHERE room_id = ? AND subject = ?').get(room.id, subject));
 }
 
@@ -92,8 +99,8 @@ export function noteSeen(db: CollarDB, roomId: string, subject: string | null): 
 
 /** Owner creates an invite: collar-invite-v1|room|inviteId|tokenHash|issued|expires */
 export function createInvite(db: CollarDB, room: RoomRecord, body: Record<string, unknown>): number {
-  if (!ownerSigned(room, body.statement, body.signature)) return 403;
-  const f = body.statement.split('|');
+  if (!ownerSigned(room, body)) return 403;
+  const f = String(body.statement).split('|');
   const [version, roomId, id, tokenHash, issued, expires] = f;
   if (f.length !== 6 || version !== 'collar-invite-v1' || roomId !== room.id || !ID_RE.test(id) ||
       !/^[\w-]{43}$/.test(tokenHash) || !fresh(issued) || !TS_RE.test(expires) ||
@@ -112,8 +119,8 @@ export function createInvite(db: CollarDB, room: RoomRecord, body: Record<string
 
 /** Owner revokes an unused invite: collar-invite-revoke-v1|room|inviteId|ts */
 export function revokeInvite(db: CollarDB, room: RoomRecord, body: Record<string, unknown>): number {
-  if (!ownerSigned(room, body.statement, body.signature)) return 403;
-  const f = body.statement.split('|');
+  if (!ownerSigned(room, body)) return 403;
+  const f = String(body.statement).split('|');
   const [version, roomId, id, ts] = f;
   if (f.length !== 4 || version !== 'collar-invite-revoke-v1' || roomId !== room.id || !ID_RE.test(id) || !fresh(ts)) return 400;
   db.db.prepare('UPDATE room_invites SET revoked_at = ? WHERE room_id = ? AND id = ? AND used_at IS NULL AND revoked_at IS NULL')
@@ -133,7 +140,14 @@ export function redeemInvite(db: CollarDB, room: RoomRecord, body: Record<string
     return { status: 400, error: 'Invalid invite request' };
   }
   const tokenHash = hashInviteToken(token);
-  if (!verifyEd25519Signature(subject, Buffer.from(`collar-redeem-v1|${room.id}|${tokenHash}|${subject}|${ts}`), signature)) {
+  const message = Buffer.from(`collar-redeem-v1|${room.id}|${tokenHash}|${subject}|${ts}`);
+  if (isV2(room)) {
+    // v2: the redeemer sends both public keys; the subject must be their kid.
+    if (!validKeyPair(body.ed, body.pq) || kidFor(body.ed, body.pq as string) !== subject ||
+        !verifyHybrid({ ed: body.ed, pq: body.pq as string }, message, signature, body.pqSignature)) {
+      return { status: 403, error: 'Invalid signature' };
+    }
+  } else if (!verifyEd25519Signature(subject, message, signature)) {
     return { status: 403, error: 'Invalid signature' };
   }
   return db.db.transaction(() => {
@@ -148,6 +162,7 @@ export function redeemInvite(db: CollarDB, room: RoomRecord, body: Record<string
     if (invite.revoked_at !== null) return { status: 410, error: 'This invite was revoked. Ask the room owner for a new one.' };
     if (invite.expires_at <= Date.now()) return { status: 410, error: 'This invite has expired. Ask the room owner for a new one.' };
     const now = Date.now();
+    if (isV2(room)) registerKeys(db, room.id, body.ed as string, body.pq as string);
     db.db.prepare('UPDATE room_invites SET used_at = ?, used_by = ? WHERE room_id = ? AND id = ?').run(now, subject, room.id, invite.id);
     db.db.prepare(`INSERT INTO room_members (room_id, subject, invite_id, admitted_at) VALUES (?, ?, ?, ?)
       ON CONFLICT(room_id, subject) DO NOTHING`).run(room.id, subject, invite.id, now);
@@ -160,8 +175,8 @@ export function redeemInvite(db: CollarDB, room: RoomRecord, body: Record<string
  * Switching to 'invite' admits the listed keys; everyone else loses access.
  */
 export function setAccessMode(db: CollarDB, room: RoomRecord, body: Record<string, unknown>): { status: number; mode?: AccessMode } {
-  if (!ownerSigned(room, body.statement, body.signature)) return { status: 403 };
-  const f = body.statement.split('|');
+  if (!ownerSigned(room, body)) return { status: 403 };
+  const f = String(body.statement).split('|');
   const [version, roomId, mode, ts, keepRaw] = f;
   const keep = keepRaw ? keepRaw.split(',') : [];
   const changedAt = (room as RoomRecord & { access_mode_changed_at?: number }).access_mode_changed_at ?? 0;
@@ -172,7 +187,7 @@ export function setAccessMode(db: CollarDB, room: RoomRecord, body: Record<strin
     if (mode === 'invite') {
       const add = db.db.prepare(`INSERT INTO room_members (room_id, subject, invite_id, admitted_at) VALUES (?, ?, NULL, ?)
         ON CONFLICT(room_id, subject) DO NOTHING`);
-      for (const subject of keep) if (subject !== room.owner_pub_key) add.run(room.id, subject, Date.now());
+      for (const subject of keep) if (subject !== ownerId(room)) add.run(room.id, subject, Date.now());
     }
   })();
   return { status: 200, mode };
@@ -191,11 +206,11 @@ function dropSubject(db: CollarDB, roomId: string, subject: string, leave: boole
 
 /** Owner removes a member: collar-member-remove-v1|room|subject|ts */
 export function removeMember(db: CollarDB, room: RoomRecord, body: Record<string, unknown>): { status: number; subject?: string } {
-  if (!ownerSigned(room, body.statement, body.signature)) return { status: 403 };
-  const f = body.statement.split('|');
+  if (!ownerSigned(room, body)) return { status: 403 };
+  const f = String(body.statement).split('|');
   const [version, roomId, subject, ts] = f;
   if (f.length !== 4 || version !== 'collar-member-remove-v1' || roomId !== room.id || !isValidKey(subject) ||
-      subject === room.owner_pub_key || !fresh(ts)) return { status: 400 };
+      subject === ownerId(room) || !fresh(ts)) return { status: 400 };
   dropSubject(db, room.id, subject, true);
   return { status: 200, subject };
 }
@@ -206,13 +221,13 @@ export function removeMember(db: CollarDB, room: RoomRecord, body: Record<string
  * membership and push subscriptions.
  */
 export function relinquish(db: CollarDB, room: RoomRecord, body: Record<string, unknown>): { status: number; subject?: string; scope?: string } {
-  const { statement, signature } = body;
+  const { statement, signature, pqSignature } = body;
   if (typeof statement !== 'string' || statement.length > 400 || typeof signature !== 'string' || !SIG_RE.test(signature)) return { status: 400 };
   const f = statement.split('|');
   const [version, roomId, subject, scope, ts] = f;
   if (f.length !== 5 || version !== 'collar-relinquish-v1' || roomId !== room.id || !isValidKey(subject) ||
-      subject === room.owner_pub_key || (scope !== 'control' && scope !== 'leave') || !fresh(ts)) return { status: 400 };
-  if (!verifyEd25519Signature(subject, Buffer.from(statement), signature)) return { status: 403 };
+      subject === ownerId(room) || (scope !== 'control' && scope !== 'leave') || !fresh(ts)) return { status: 400 };
+  if (!verifySubjectStatement(db, room, subject, statement, signature, pqSignature)) return { status: 403 };
   dropSubject(db, room.id, subject, scope === 'leave');
   return { status: 200, subject, scope };
 }
@@ -226,7 +241,7 @@ export function readAccess(db: CollarDB, room: RoomRecord) {
     .all(room.id) as Array<{ subject: string; invite_id: string | null; admitted_at: number }>)
     .map((r) => ({ subject: r.subject, inviteId: r.invite_id, admittedAt: r.admitted_at }));
   const seen = (db.db.prepare(`SELECT subject, last_seen FROM room_seen WHERE room_id = ? AND subject != ?
-    ORDER BY last_seen DESC LIMIT ?`).all(room.id, room.owner_pub_key, MAX_KEEP) as Array<{ subject: string; last_seen: number }>)
+    ORDER BY last_seen DESC LIMIT ?`).all(room.id, ownerId(room), MAX_KEEP) as Array<{ subject: string; last_seen: number }>)
     .map((r) => ({ subject: r.subject, lastSeen: r.last_seen }));
   const operators = (db.db.prepare('SELECT subject FROM device_access WHERE room_id = ?').all(room.id) as Array<{ subject: string }>)
     .map((r) => r.subject);

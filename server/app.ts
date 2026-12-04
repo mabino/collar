@@ -1,4 +1,5 @@
 import { readDeviceAccess, updateDeviceAccess } from './device-access.js';
+import { KID_RE, getKeys, isV2, kidFor, ownerId, registerKeys, validKeyPair, verifyHybrid, verifyMlDsa, verifyOwnerStatement } from './pq.js';
 import {
   accessMode,
   authenticate,
@@ -24,6 +25,7 @@ import { PushService } from './push.js';
 import {
   bufferToBase64Url,
   computeFingerprint,
+  envelopeSigningDigest,
   verifyEnvelopeSignature,
   verifyRoomCloseSignature,
 } from './crypto.js';
@@ -222,7 +224,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
   const agentsMdFile = path.join(projectRoot, 'docs', 'agents.md');
   const assetVersion = (() => {
     const h = createHash('sha256');
-    for (const f of ['app.js', 'styles.css', 'crypto.js', 'qr.js']) {
+    for (const f of ['app.js', 'styles.css', 'crypto.js', 'qr.js', 'vendor/mldsa.js']) {
       const p = path.join(webDir, f);
       if (fs.existsSync(p)) h.update(fs.readFileSync(p));
     }
@@ -436,10 +438,27 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
       return { ok: false, status: 403, error: 'Invalid Ed25519 signature' };
     }
 
-    if (!isMember(db, room, senderPubKey)) {
+    // Version-2 rooms: the sender is a kid and the envelope also carries an ML-DSA-65 signature.
+    let senderId = senderPubKey;
+    let senderKid: string | undefined;
+    let pqSignature: string | undefined;
+    if (isV2(room)) {
+      const kid = body.senderKid;
+      const pq = body.pqSignature;
+      const keys = typeof kid === 'string' && KID_RE.test(kid) ? getKeys(db, room, kid) : null;
+      if (!keys || keys.ed !== senderPubKey || typeof pq !== 'string' || pq.length > 4500 ||
+          !verifyMlDsa(keys.pq, envelopeSigningDigest(roomId, iv, ciphertext), pq)) {
+        return { ok: false, status: 403, error: 'Invalid post-quantum signature' };
+      }
+      senderId = kid as string;
+      senderKid = kid as string;
+      pqSignature = pq;
+    }
+
+    if (!isMember(db, room, senderId)) {
       return { ok: false, status: 403, error: 'Invite required' };
     }
-    noteSeen(db, roomId, senderPubKey);
+    noteSeen(db, roomId, senderId);
 
     // Replay protection: identical signature == identical (roomId, iv, ciphertext) from the same key.
     if (db.hasSignature(roomId, signature) || !replayGuard.checkAndRemember(roomId, signature)) {
@@ -456,6 +475,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         iv,
         senderPubKey,
         signature,
+        ...(senderKid ? { senderKid, pqSignature } : {}),
         notify: false,
         createdAt: Date.now(),
       };
@@ -472,6 +492,8 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         iv,
         senderPubKey,
         signature,
+        senderKid,
+        pqSignature,
         notify,
       });
       db.enforceRoomQuota(roomId, limits.roomMaxMessages, limits.roomMaxBytes);
@@ -481,14 +503,20 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
           typeof body.senderDeviceId === 'string' && body.senderDeviceId.length <= 128
             ? body.senderDeviceId
             : undefined;
+        // The preview carries the Ed25519 signature so the service worker can verify it. In v2
+        // rooms the ML-DSA-65 signature cannot fit in a Web Push payload, so no preview is sent and
+        // the notification stays generic rather than showing content checked by Ed25519 alone.
         void push.notifyRoom(
           roomId,
           envelope.id,
-          {
-            iv: envelope.iv,
-            ciphertext: envelope.ciphertext,
-            senderPubKey: envelope.senderPubKey,
-          },
+          isV2(room)
+            ? undefined
+            : {
+                iv: envelope.iv,
+                ciphertext: envelope.ciphertext,
+                senderPubKey: envelope.senderPubKey,
+                signature: envelope.signature,
+              },
           senderDeviceId
         );
       }
@@ -629,13 +657,23 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
           return sendJson(res, 409, { error: 'Room already exists' });
         }
         const mode = body.accessMode === 'invite' ? 'invite' : 'open';
-        const room = db.createRoom(roomId, ownerPubKey, ownerFingerprint, auth.authEmail, mode);
+        // Version 2: the owner also sends an ML-DSA-65 key; the room pins their kid.
+        let ownerPqPub: string | null = null;
+        if (body.ownerPqPub !== undefined) {
+          if (!validKeyPair(ownerPubKey, body.ownerPqPub)) {
+            return sendJson(res, 400, { error: 'Invalid ML-DSA-65 ownerPqPub' });
+          }
+          ownerPqPub = body.ownerPqPub as string;
+          ownerFingerprint = kidFor(ownerPubKey, ownerPqPub);
+        }
+        const room = db.createRoom(roomId, ownerPubKey, ownerFingerprint, auth.authEmail, mode, ownerPqPub);
         return sendJson(res, 201, {
           id: room.id,
           ownerPubKey: room.owner_pub_key,
           ownerFingerprint: room.owner_fingerprint,
           createdAt: room.created_at,
           accessMode: mode,
+          keyVersion: ownerPqPub ? 2 : 1,
         });
       }
 
@@ -648,7 +686,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         if (method === 'GET' && subPath === '') {
           const room = db.getRoom(roomId);
           if (!room) return sendJson(res, 404, { error: 'Room not found' });
-          const caller = authenticate(req, url, roomId);
+          const caller = authenticate(db, room, req, url);
           return sendJson(res, 200, {
             id: room.id,
             ownerPubKey: room.owner_pub_key,
@@ -658,7 +696,38 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
             closedAt: room.closed_at,
             accessMode: accessMode(room),
             member: caller ? isMember(db, room, caller) : null,
+            keyVersion: isV2(room) ? 2 : 1,
+            ...(isV2(room) ? { ownerPqPub: room.owner_pq_pub } : {}),
           });
+        }
+
+        // ── Version-2 key registry ──
+        if (subPath === '/keys') {
+          const room = db.getRoom(roomId);
+          if (!room || room.closed_at !== null) return sendJson(res, 404, { error: 'Room unavailable' });
+          if (!isV2(room)) return sendJson(res, 400, { error: 'This room uses version-1 keys' });
+          if (method === 'GET') {
+            const kids = (url.searchParams.get('kid') || '').split(',').filter((k) => KID_RE.test(k)).slice(0, 50);
+            const keys = kids.map((k) => getKeys(db, room, k)).filter(Boolean);
+            return sendJson(res, 200, { keys });
+          }
+          if (method === 'POST') {
+            // Self-signed: collar-key-v2|room|kid|ts with both keys. The kid is a hash of the
+            // keys, so registering can never replace or impersonate another key.
+            const body = await readJsonBody(req);
+            const { ed, pq, ts, signature, pqSignature } = body;
+            if (!validKeyPair(ed, pq) || typeof ts !== 'string' || !/^\d{13}$/.test(ts) ||
+                Math.abs(Date.now() - Number(ts)) > 120_000) return sendJson(res, 400, { error: 'Invalid key registration' });
+            const kid = kidFor(ed, pq as string);
+            if (!verifyHybrid({ ed, pq: pq as string }, Buffer.from(`collar-key-v2|${roomId}|${kid}|${ts}`), signature, pqSignature)) {
+              return sendJson(res, 403, { error: 'Invalid signature' });
+            }
+            const count = db.db.prepare('SELECT COUNT(*) AS n FROM room_keys WHERE room_id = ?').get(roomId) as { n: number };
+            if (count.n >= 1000 && !getKeys(db, room, kid)) return sendJson(res, 429, { error: 'Too many keys in this room' });
+            registerKeys(db, roomId, ed, pq as string);
+            return sendJson(res, 201, { kid });
+          }
+          return sendJson(res, 405, { error: 'Method not allowed' });
         }
 
         // ── Invites & membership ──
@@ -676,7 +745,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
             hub.broadcast(roomId, { event: 'access_changed', data: { roomId, accessMode: fresh ? accessMode(fresh) : 'open' } });
           };
           if (method === 'GET' && subPath === '/access') {
-            if (authenticate(req, url, roomId) !== room.owner_pub_key) {
+            if (authenticate(db, room, req, url) !== ownerId(room)) {
               return sendJson(res, 403, { error: 'Only the room owner can list invites' });
             }
             return sendJson(res, 200, readAccess(db, room));
@@ -747,7 +816,10 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
 
           const body = await readJsonBody(req);
           const signature = body.signature;
-          if (typeof signature !== 'string' || !verifyRoomCloseSignature(roomId, room.owner_pub_key, signature)) {
+          const closeOk = isV2(room)
+            ? verifyOwnerStatement(room, `CLOSE:${roomId}`, signature, body.pqSignature)
+            : typeof signature === 'string' && verifyRoomCloseSignature(roomId, room.owner_pub_key, signature);
+          if (!closeOk) {
             return sendJson(res, 403, { error: 'Only the room owner can close this room' });
           }
 
@@ -763,7 +835,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
           const room = db.getRoom(roomId);
           if (!room) return sendJson(res, 404, { error: 'Room not found' });
           if (room.closed_at !== null) return sendJson(res, 410, { error: 'Room is closed' });
-          const caller = authenticate(req, url, roomId);
+          const caller = authenticate(db, room, req, url);
           if (!isMember(db, room, caller)) return sendJson(res, 403, { error: 'Invite required' });
           noteSeen(db, roomId, caller);
 
@@ -784,7 +856,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
           const room = db.getRoom(roomId);
           if (!room) return sendJson(res, 404, { error: 'Room not found' });
           if (room.closed_at !== null) return sendJson(res, 410, { error: 'Room is closed' });
-          const caller = authenticate(req, url, roomId);
+          const caller = authenticate(db, room, req, url);
           if (!isMember(db, room, caller)) return sendJson(res, 403, { error: 'Invite required' });
           noteSeen(db, roomId, caller);
 
@@ -817,7 +889,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         if (method === 'POST' && subPath === '/push/subscribe') {
           const room = db.getRoom(roomId);
           if (!room || room.closed_at !== null) return sendJson(res, 404, { error: 'Room not found' });
-          const caller = authenticate(req, url, roomId);
+          const caller = authenticate(db, room, req, url);
           if (!isMember(db, room, caller)) return sendJson(res, 403, { error: 'Invite required' });
           const body = await readJsonBody(req);
           const sub = body.subscription as { endpoint?: string; keys?: { p256dh?: string; auth?: string } } | undefined;
@@ -1000,7 +1072,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
       return;
     }
 
-    const caller = authenticate(req, url, roomId);
+    const caller = authenticate(db, room, req, url);
     if (!isMember(db, room, caller)) {
       ws.close(4003, 'Invite required');
       return;

@@ -39,7 +39,7 @@ export class PushService {
   async notifyRoom(
     roomId: string,
     messageId: string,
-    envelope?: { iv: string; ciphertext: string; senderPubKey: string },
+    envelope?: { iv: string; ciphertext: string; senderPubKey: string; signature: string },
     excludeDeviceId?: string
   ): Promise<void> {
     if (!this.enabled) return;

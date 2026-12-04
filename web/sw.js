@@ -151,7 +151,8 @@ self.addEventListener('push', (event) => {
               self.registration.scope
             ).href;
           }
-          if (data.envelope && rec.roomSecret) {
+          // v2 (post-quantum) rooms send no preview: it could not carry the ML-DSA-65 signature.
+          if (data.envelope && rec.roomSecret && String(rec.ownerFingerprint || '').length === 16) {
             try {
               const senderFingerprint = await verifyEnvelope(roomId, data.envelope);
               const payload = await decryptEnvelope(roomId, rec.roomSecret, data.envelope);
