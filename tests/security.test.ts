@@ -466,7 +466,10 @@ test('Live frames: a sender listening over SSE with the same key gets no echo; 4
     const self = await openSse(origin, roomId, true, { 'X-Collar-Auth': await webCrypto.authToken(owner, roomId) });
     const other = await openSse(origin, roomId, true);
     await settle();
-    assert.equal((await post(origin, roomId, await liveFrame(roomId, roomSecret, owner, 1000))).status, 201);
+    const accepted = await post(origin, roomId, await liveFrame(roomId, roomSecret, owner, 1000));
+    assert.equal(accepted.status, 201);
+    const ack = (await accepted.json()) as { message: Record<string, unknown> };
+    assert.equal(ack.message.ciphertext, undefined, 'live-frame POST is acknowledged without echoing the frame');
     const refused = await post(origin, roomId, await liveFrame(roomId, roomSecret, owner, 1000));
     assert.equal(refused.status, 429);
     assert.equal(((await refused.json()) as { retryAfterMs: number }).retryAfterMs, 1000);
