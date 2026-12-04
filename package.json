@@ -10,7 +10,8 @@
     "test": "node --import tsx --test tests/*.test.ts",
     "build:vendor": "esbuild web/vendor-src/mldsa-entry.js --bundle --format=esm --minify --legal-comments=inline --outfile=web/vendor/mldsa.js",
     "build:client": "esbuild client/collar.src.mjs --bundle --platform=node --format=esm --legal-comments=inline --outfile=client/collar.mjs",
-    "pretest": "npm run build:vendor --silent && npm run build:client --silent"
+    "pretest": "npm run build:vendor --silent && npm run build:client --silent && npm run check:web --silent",
+    "check:web": "node scripts/check-web-names.mjs"
   },
   "dependencies": {
     "@noble/post-quantum": "^0.7.1",

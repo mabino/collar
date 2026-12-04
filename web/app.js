@@ -1784,6 +1784,14 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       }
       return;
     }
+    if (payload.kind === 'device' && senderFingerprint === ownerFingerprint && !room.isOwner &&
+        typeof payload.roomName === 'string' && payload.roomName.trim() && payload.roomName !== room.roomName) {
+      room.roomName = payload.roomName.trim().slice(0, 64);
+      saveRoomRecord(room);
+      const nameNode = document.querySelector('.room-title')?.firstChild;
+      if (nameNode) nameNode.textContent = `${room.roomName} `;
+      document.title = `${room.roomName} · Collar`;
+    }
     if (payload.kind === 'device' && senderFingerprint === ownerFingerprint && payload.device) {
       state.devices[payload.device.deviceId] = {
         ...payload.device,
@@ -2039,7 +2047,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       }
 
       const canAllow =
-        room.isOwner && !isOwnerMsg && !activeGrant(idOf(dec)) && !isAllowedMsg && payload.senderRole !== 'agent';
+        room.isOwner && !isOwnerMsg && !activeGrant(idOf(item)) && !isAllowedMsg && payload.senderRole !== 'agent';
 
       parts.push(`
         <div class="msg ${isMine ? 'mine' : ''}">
@@ -3380,7 +3388,8 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       if (room.isOwner) {
         // Announce this device in encrypted roster
         try {
-          await sendPayload({ kind: 'device', device: getDeviceInfo() }, 'control', false);
+          // The room name rides along (encrypted) so guests who joined by invite see it.
+          await sendPayload({ kind: 'device', device: getDeviceInfo(), roomName: room.roomName }, 'control', false);
         } catch {
           // ignore
         }
