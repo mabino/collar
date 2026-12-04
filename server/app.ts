@@ -909,7 +909,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         const manifest = {
           name: 'Collar',
           short_name: 'Collar',
-          description: 'End-to-end encrypted messaging for your AI agents',
+          description: 'Self-hosted, encrypted messaging and remote access for people, machines, and agents.',
           start_url: `${basePath}/`,
           scope: `${basePath}/`,
           display: 'standalone',

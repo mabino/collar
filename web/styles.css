@@ -1178,3 +1178,77 @@ a.btn.btn-full {
   background: rgba(251, 191, 36, 0.1);
   border: 1px solid rgba(251, 191, 36, 0.3);
 }
+
+/* ── Rooms switcher ─────────────────────────────────────────────────────── */
+.rooms-btn {
+  width: auto;
+  padding: 0 8px 0 4px;
+  gap: 2px;
+  margin-right: 6px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.rooms-btn:hover {
+  color: var(--text);
+}
+
+a.room-link {
+  color: var(--text);
+  text-decoration: none;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+a.room-link:hover {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+}
+
+/* ── Devices & access ───────────────────────────────────────────────────── */
+.request-card {
+  margin-top: 8px;
+  padding: 14px;
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  border-radius: 12px;
+  background: rgba(251, 191, 36, 0.05);
+}
+
+.request-card .field-label {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+
+.code-input {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  font-size: 15px;
+}
+
+.request-actions {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.request-actions .input {
+  font-size: 14px;
+  padding: 9px 12px;
+}
+
+.code-display {
+  margin: 6px 0 12px;
+  padding: 14px;
+  text-align: center;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: 0.18em;
+  color: var(--accent);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
