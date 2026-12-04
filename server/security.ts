@@ -47,7 +47,7 @@ export class ReplayGuard {
   }
 }
 
-/** Simple token bucket keyed by an arbitrary string (room id + class). */
+/** Token bucket keyed by an arbitrary string (room id + class); `cost` lets it meter bytes. */
 export class RateLimiter {
   private readonly buckets = new Map<string, { tokens: number; updated: number }>();
 
@@ -56,7 +56,7 @@ export class RateLimiter {
     private readonly burst: number
   ) {}
 
-  take(key: string, now = Date.now()): boolean {
+  take(key: string, now = Date.now(), cost = 1): boolean {
     if (this.ratePerSec <= 0) return true;
     let b = this.buckets.get(key);
     if (!b) {
@@ -66,8 +66,8 @@ export class RateLimiter {
     const elapsed = Math.max(0, now - b.updated) / 1000;
     b.tokens = Math.min(this.burst, b.tokens + elapsed * this.ratePerSec);
     b.updated = now;
-    if (b.tokens < 1) return false;
-    b.tokens -= 1;
+    if (b.tokens < cost) return false;
+    b.tokens -= cost;
     return true;
   }
 

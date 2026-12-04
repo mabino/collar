@@ -621,8 +621,10 @@ async function sendPresence(state, presenceState) {
   }
 }
 
-async function* streamRoomEvents(state, afterSeq, signal) {
-  const url = `${state.origin}/api/rooms/${state.roomId}/events?after=${afterSeq}`;
+// `live` opts in to terminal/screen frames; chat-only listeners (wait, inbox, ask) leave it off
+// so a share running in the room never streams through them.
+async function* streamRoomEvents(state, afterSeq, signal, { live = false } = {}) {
+  const url = `${state.origin}/api/rooms/${state.roomId}/events?after=${afterSeq}${live ? '&live=1' : ''}`;
   const res = await fetch(url, {
     headers: { Accept: 'text/event-stream', ...authHeader(state) },
     signal,
@@ -1056,7 +1058,7 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
   const sseLoop = (async () => {
     while (!sseAc.signal.aborted) {
       try {
-        for await (const evt of streamRoomEvents(state, state.lastSeq, sseAc.signal)) {
+        for await (const evt of streamRoomEvents(state, state.lastSeq, sseAc.signal, { live: true })) {
           if (evt.event === 'room_closed') {
             sseAc.abort();
             py.kill('SIGTERM');
@@ -1359,7 +1361,7 @@ async function opScreen({ mode = 'ro', fps = 4, maxWidth = 1280, quality = 65, t
   const sseLoop = (async () => {
     while (running && !ac.signal.aborted) {
       try {
-        for await (const evt of streamRoomEvents(state, state.lastSeq, ac.signal)) {
+        for await (const evt of streamRoomEvents(state, state.lastSeq, ac.signal, { live: true })) {
           if (evt.event === 'room_closed') {
             stop();
             break;
@@ -1542,7 +1544,7 @@ async function opHost({ allowTerm = true, allowScreen = false, rw = false, fps =
   try {
     while (running && !ac.signal.aborted) {
       try {
-        for await (const evt of streamRoomEvents(state, state.lastSeq, ac.signal)) {
+        for await (const evt of streamRoomEvents(state, state.lastSeq, ac.signal, { live: true })) {
           if (evt.event === 'room_closed') {
             shutdown();
             break;
@@ -1726,7 +1728,7 @@ async function opAttach(rawUrl, { ro = false, headless = false } = {}) {
   try {
     while (!ac.signal.aborted) {
       try {
-        for await (const evt of streamRoomEvents(state, state.lastSeq, ac.signal)) {
+        for await (const evt of streamRoomEvents(state, state.lastSeq, ac.signal, { live: true })) {
           if (evt.event === 'room_closed') {
             detach('[Room closed by owner]');
             break;
