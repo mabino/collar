@@ -274,10 +274,42 @@ button {
   color: var(--text);
   background: transparent;
   position: relative;
+  transition: color 0.25s ease, background-color 0.25s ease, outline-color 0.25s ease;
 }
 
 .icon-btn:hover {
   background: var(--surface-2);
+}
+
+/* Live session this device can only watch: muted, dashed, eye badge. */
+.icon-btn.view-only {
+  color: var(--muted);
+  outline: 1px dashed rgba(148, 163, 184, 0.6);
+  outline-offset: -3px;
+}
+
+.icon-btn.view-only::after {
+  content: "";
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--green);
+}
+
+.icon-btn.view-only::before {
+  content: "";
+  position: absolute;
+  bottom: 2px;
+  right: 1px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background-color: var(--muted);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z'/%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3C/svg%3E") center / 11px no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z'/%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3C/svg%3E") center / 11px no-repeat;
 }
 
 .icon-btn.active {

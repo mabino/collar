@@ -808,54 +808,44 @@ async function initRoomView(roomId) {
     return out;
   }
 
-  function updateTerminalButton() {
-    const btn = document.getElementById('open-term-btn');
-    if (btn) {
-      const activeTerms = getActiveTerminals();
-      const termHosts = canOperate() ? getLiveHosts('term') : [];
-      if (activeTerms.length > 0) {
-        btn.classList.remove('hidden');
-        btn.classList.add('active');
-        const label =
-          activeTerms.length === 1
-            ? `Open terminal (${activeTerms[0].mode === 'rw' ? 'RW' : 'RO'})`
-            : `Terminals (${activeTerms.length} live)`;
-        btn.title = label;
-        btn.setAttribute('aria-label', label);
-      } else if (termHosts.length > 0) {
-        btn.classList.remove('hidden', 'active');
-        const label = termHosts.length === 1 ? 'Start remote terminal' : `Start terminal (${termHosts.length} hosts)`;
-        btn.title = label;
-        btn.setAttribute('aria-label', label);
+  // Header button look follows what this device can do right now:
+  //   start   - nothing live, this device may start a session
+  //   control - a live session this device can type into or click
+  //   view    - a live session this device can only watch
+  function setSessionButton(btn, kind, active, hosts) {
+    if (!btn) return;
+    const noun = kind === 'term' ? 'terminal' : 'screen share';
+    let look = '';
+    let label = '';
+    if (active.length > 0) {
+      const controllable = active.filter((x) => x.mode === 'rw' && canControlSession(x));
+      look = controllable.length > 0 ? 'control' : 'view';
+      if (active.length > 1) {
+        label = `${active.length} live ${noun}s` + (look === 'control' ? ` (you can control ${controllable.length})` : ' (view only)');
+      } else if (look === 'control') {
+        label = `Open ${noun} (you can control it)`;
       } else {
-        btn.classList.add('hidden');
-        btn.classList.remove('active');
+        label = `Watch ${noun} (view only${active[0].mode === 'rw' && !room.isOwner ? ': ask the owner for device access to control it' : ''})`;
       }
+    } else if (hosts.length > 0) {
+      look = 'start';
+      label = hosts.length === 1 ? `Start remote ${noun}` : `Start ${noun} (${hosts.length} hosts)`;
     }
+    btn.classList.toggle('hidden', !look);
+    btn.classList.toggle('active', look === 'control');
+    btn.classList.toggle('view-only', look === 'view');
+    btn.dataset.look = look;
+    if (look) {
+      btn.title = label;
+      btn.setAttribute('aria-label', label);
+    }
+  }
 
-    const sBtn = document.getElementById('open-screen-btn');
-    if (sBtn) {
-      const activeScreens = getActiveScreens();
-      const screenHosts = canOperate() ? getLiveHosts('screen') : [];
-      if (activeScreens.length > 0) {
-        sBtn.classList.remove('hidden');
-        sBtn.classList.add('active');
-        const label =
-          activeScreens.length === 1
-            ? `Open screen share (${activeScreens[0].mode === 'rw' ? 'RW' : 'RO'})`
-            : `Screen shares (${activeScreens.length} live)`;
-        sBtn.title = label;
-        sBtn.setAttribute('aria-label', label);
-      } else if (screenHosts.length > 0) {
-        sBtn.classList.remove('hidden', 'active');
-        const label = screenHosts.length === 1 ? 'Start remote screen share' : `Start screen share (${screenHosts.length} hosts)`;
-        sBtn.title = label;
-        sBtn.setAttribute('aria-label', label);
-      } else {
-        sBtn.classList.add('hidden');
-        sBtn.classList.remove('active');
-      }
-    }
+  function updateTerminalButton() {
+    setSessionButton(document.getElementById('open-term-btn'), 'term',
+      getActiveTerminals(), canOperate() ? getLiveHosts('term') : []);
+    setSessionButton(document.getElementById('open-screen-btn'), 'screen',
+      getActiveScreens(), canOperate() ? getLiveHosts('screen') : []);
   }
 
   function closeTerminalDrawer() {
