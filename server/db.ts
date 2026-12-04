@@ -282,16 +282,16 @@ export class CollarDB {
     return ids;
   }
 
-  getMessages(roomId: string, afterSeq = 0, limit = 200): MessageEnvelope[] {
+  getMessages(roomId: string, afterSeq = 0, limit = 200, recentControl = false): MessageEnvelope[] {
     const rows = this.db
       .prepare(
         `SELECT seq, id, room_id, type, ciphertext, iv, sender_pub_key, signature, notify, created_at
          FROM messages
-         WHERE room_id = ? AND seq > ?
-         ORDER BY seq ASC
+         WHERE room_id = ? AND seq > ? ${recentControl ? "AND type = 'control' AND created_at >= ?" : ''}
+         ORDER BY seq ${recentControl ? 'DESC' : 'ASC'}
          LIMIT ?`
       )
-      .all(roomId, afterSeq, Math.min(Math.max(limit, 1), 500)) as Array<{
+      .all(roomId, afterSeq, ...(recentControl ? [Date.now() - 600000] : []), Math.min(Math.max(limit, 1), 500)) as Array<{
       seq: number;
       id: string;
       room_id: string;

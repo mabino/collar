@@ -1,3 +1,4 @@
+import { readDeviceAccess, updateDeviceAccess } from './device-access.js';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -637,6 +638,17 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
           });
         }
 
+        if (subPath === '/device-access' && (method === 'GET' || method === 'POST')) {
+          const room = db.getRoom(roomId);
+          if (!room || room.closed_at !== null) return sendJson(res, 404, { error: 'Room unavailable' });
+          if (method === 'GET') return sendJson(res, 200, readDeviceAccess(db, room, url.searchParams.get('subject')));
+          const body = await readJsonBody(req);
+          if (db.getRoom(roomId)?.closed_at !== null) return sendJson(res, 410, { error: 'Room closed' });
+          const status = updateDeviceAccess(db, room, body);
+          if (status === 201) hub.broadcast(roomId, { event: 'device_access', data: { roomId } });
+          return sendJson(res, status, { ok: status === 200 || status === 201 });
+        }
+
         if (method === 'POST' && subPath === '/close') {
           const room = db.getRoom(roomId);
           if (!room) return sendJson(res, 404, { error: 'Room not found' });
@@ -663,7 +675,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
 
           const after = Number(url.searchParams.get('after') || '0') || 0;
           const limit = Number(url.searchParams.get('limit') || '200') || 200;
-          const messages = db.getMessages(roomId, after, limit);
+          const messages = db.getMessages(roomId, after, limit, url.searchParams.get('recentControl') === '1');
           return sendJson(res, 200, { messages });
         }
 

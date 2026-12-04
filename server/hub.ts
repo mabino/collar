@@ -4,6 +4,7 @@ import type { MessageEnvelope } from './db.js';
 
 export type HubEvent =
   | { event: 'message'; data: MessageEnvelope }
+  | { event: 'device_access'; data: { roomId: string } }
   | { event: 'presence'; data: MessageEnvelope }
   | { event: 'term'; data: MessageEnvelope }
   | { event: 'screen'; data: MessageEnvelope }

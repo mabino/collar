@@ -350,6 +350,37 @@ function isTrusted(state, senderFingerprint) {
   );
 }
 
+// Resolve the current signed record for each delegated action. A host that
+// missed a revocation while offline must never authorize from chat history.
+async function currentDeviceGrant(state, subject) {
+  try {
+    const url = new URL(`${state.origin}/api/rooms/${state.roomId}/device-access`);
+    url.searchParams.set('subject', subject);
+    const res = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(3000) });
+    if (!res.ok) return null;
+    const { owner, records } = await res.json();
+    if (computeFingerprint(owner) !== state.ownerFingerprint || records.length !== 1) return null;
+    const { statement, signature } = records[0];
+    const fields = statement.split('|');
+    const [version, room, key, revision, issued, expires, role, id] = fields;
+    const now = Date.now();
+    if (fields.length !== 8 || version !== 'collar-access-v1' || room !== state.roomId || key !== subject ||
+        !/^[1-9]\d{0,8}$/.test(revision) || !/^\d{13}$/.test(issued) || Number(issued) > now ||
+        !/^(0|\d{13})$/.test(expires) || (Number(expires) && Number(expires) <= now) ||
+        role !== 'operator' || !/^[\w-]{22}$/.test(id)) return null;
+    const publicKey = createPublicKey({ key: Buffer.concat([ED25519_SPKI_PREFIX, b64uDecode(owner)]), format: 'der', type: 'spki' });
+    return cryptoVerify(null, Buffer.from(statement), publicKey, b64uDecode(signature)) ? { id, issued: Number(issued) } : null;
+  } catch { return null; }
+}
+
+async function canOperate(state, dec) {
+  if (dec.senderFingerprint === state.ownerFingerprint) return true;
+  if (!/^[\w-]{22}$/.test(dec.payload.grantId || '')) return false;
+  const grant = await currentDeviceGrant(state, dec.envelope.senderPubKey);
+  dec.delegated = Boolean(grant && grant.id === dec.payload.grantId && dec.payload.ts >= grant.issued);
+  return dec.delegated;
+}
+
 function formatTime(ts) {
   const d = new Date(ts || Date.now());
   const hh = String(d.getHours()).padStart(2, '0');
@@ -360,10 +391,10 @@ function formatTime(ts) {
 function formatLine(state, decrypted) {
   const { payload, senderFingerprint, envelope } = decrypted;
   const time = formatTime(envelope.createdAt);
-  const label = getTrustLabel(state, senderFingerprint, payload.senderRole);
+  const label = decrypted.delegated ? '[operator]' : getTrustLabel(state, senderFingerprint, payload.senderRole);
   const name = sanitizeName(payload.senderName) || senderFingerprint.slice(0, 8);
   const directed =
-    payload.to === state.identity.fingerprint && !isTrusted(state, senderFingerprint)
+    payload.to === state.identity.fingerprint && !decrypted.delegated && !isTrusted(state, senderFingerprint)
       ? ', to you'
       : '';
   const lines = sanitizeTextLines(payload.text);
@@ -726,6 +757,7 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
         state,
         {
           ...payloadObj,
+          deviceAccess: true,
           sessionId,
           senderName: state.agentName,
           senderRole: 'agent',
@@ -872,7 +904,7 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
             p.kind === 'term_in' &&
             p.sessionId === sessionId &&
             mode === 'rw' &&
-            dec.senderFingerprint === state.ownerFingerprint &&
+            await canOperate(state, dec) &&
             typeof p.data === 'string'
           ) {
             writePtyIn(Buffer.from(p.data, 'base64'));
@@ -880,7 +912,7 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
             p.kind === 'term_resize' &&
             p.sessionId === sessionId &&
             mode === 'rw' &&
-            dec.senderFingerprint === state.ownerFingerprint
+            await canOperate(state, dec)
           ) {
             resizePty(p.cols, p.rows);
           }
@@ -1097,6 +1129,7 @@ async function opScreen({ mode = 'ro', fps = 4, maxWidth = 1280, quality = 65, t
         state,
         {
           ...payloadObj,
+          deviceAccess: true,
           sessionId,
           senderName: state.agentName,
           senderRole: 'agent',
@@ -1167,7 +1200,7 @@ async function opScreen({ mode = 'ro', fps = 4, maxWidth = 1280, quality = 65, t
             p.kind === 'screen_input' &&
             p.sessionId === sessionId &&
             mode === 'rw' &&
-            dec.senderFingerprint === state.ownerFingerprint
+            await canOperate(state, dec)
           ) {
             await dispatchScreenInput(p);
           }
@@ -1253,7 +1286,7 @@ async function opHost({ allowTerm = true, allowScreen = false, rw = false, fps =
           kind: 'host_state',
           hostId,
           hostName,
-          capabilities: { term: Boolean(allowTerm), screen: Boolean(allowScreen), rw: Boolean(rw) },
+          capabilities: { deviceAccess: true, term: Boolean(allowTerm), screen: Boolean(allowScreen), rw: Boolean(rw) },
           termActive: Boolean(termChild && termChild.exitCode === null),
           screenActive: Boolean(screenChild && screenChild.exitCode === null),
           senderName: state.agentName,
@@ -1354,8 +1387,9 @@ async function opHost({ allowTerm = true, allowScreen = false, rw = false, fps =
             continue;
           }
 
-          // Only the pinned room owner may start/stop remote sessions
-          if (dec.senderFingerprint !== state.ownerFingerprint) continue;
+          if (!['host_start_term', 'host_stop_term', 'host_start_screen', 'host_stop_screen'].includes(p.kind)) continue;
+          if (dec.senderFingerprint !== state.ownerFingerprint && (evt.event !== 'screen' || p.hostId !== hostId)) continue;
+          if (!await canOperate(state, dec)) continue;
           if (p.hostId && p.hostId !== hostId) continue;
 
           if (p.kind === 'host_start_term') startTermChild();
@@ -1405,7 +1439,8 @@ async function opAttach(rawUrl, { ro = false, headless = false } = {}) {
     isOwnerKey = state.identity.fingerprint === state.ownerFingerprint;
   }
 
-  const canControl = isOwnerKey && !ro;
+  const grant = !isOwnerKey && !ro ? await currentDeviceGrant(state, state.identity.pubKey) : null;
+  const canControl = (isOwnerKey || Boolean(grant)) && !ro;
   const ac = new AbortController();
   let activeSessionId = '';
   let attachedMode = 'ro';
@@ -1418,6 +1453,7 @@ async function opAttach(rawUrl, { ro = false, headless = false } = {}) {
       state,
       {
         ...payloadObj,
+        grantId: grant?.id,
         senderName: state.agentName,
         senderRole: 'human',
         ts: Date.now(),
@@ -1431,6 +1467,7 @@ async function opAttach(rawUrl, { ro = false, headless = false } = {}) {
       state,
       {
         ...payloadObj,
+        grantId: grant?.id,
         senderName: state.agentName,
         senderRole: 'human',
         ts: Date.now(),
@@ -1494,7 +1531,7 @@ async function opAttach(rawUrl, { ro = false, headless = false } = {}) {
   };
 
   process.stderr.write(
-    `Connecting to room ${state.roomId} (${canControl ? 'owner key: interactive' : 'read-only'})...\n`
+    `Connecting to room ${state.roomId} (${canControl ? 'interactive' : 'read-only'})...\n`
   );
 
   // Ask any active terminal or host daemon to announce itself
@@ -1593,7 +1630,7 @@ async function opInbox() {
     updateAllowedList(state, dec);
     if (dec.senderFingerprint === state.identity.fingerprint) continue;
     if (dec.payload.kind === 'say' || dec.payload.kind === 'stop' || dec.payload.kind === 'answer') {
-      if (!isTrusted(state, dec.senderFingerprint)) {
+      if (!isTrusted(state, dec.senderFingerprint) && !await canOperate(state, dec)) {
         untrustedHidden++;
         continue;
       }
@@ -1664,7 +1701,7 @@ async function opAskOrApprove({ mode, text, options, detail, careful, timeoutMs 
       if (!dec || !acceptEnvelope(state, dec)) continue;
       updateAllowedList(state, dec);
       if (dec.senderFingerprint === state.identity.fingerprint) continue;
-      if (!isTrusted(state, dec.senderFingerprint)) continue;
+      if (!isTrusted(state, dec.senderFingerprint) && !await canOperate(state, dec)) continue;
 
       if (dec.payload.kind === 'stop') {
         return { exitCode: 4, text: formatLine(state, { ...dec, payload: { ...dec.payload, text: dec.payload.text || 'STOP requested' } }) };
@@ -1748,7 +1785,7 @@ async function opWait(durationMs) {
             continue;
           }
 
-          const trusted = isTrusted(state, dec.senderFingerprint);
+          const trusted = isTrusted(state, dec.senderFingerprint) || await canOperate(state, dec);
           const targetedTo = typeof dec.payload.to === 'string' && dec.payload.to ? dec.payload.to : null;
           const directedToMe = targetedTo === state.identity.fingerprint;
           const directedToOther = Boolean(targetedTo && !directedToMe);
@@ -1785,9 +1822,7 @@ async function opWait(durationMs) {
             }
           }
 
-          // Only the pinned owner and owner-allowed members can wake the agent. Messages from
-          // unverified members (even when @-addressed to this agent) are never delivered as
-          // instructions; the owner must Allow the sender first.
+          // Addressing an agent never grants permission to wake it.
           if (
             (dec.payload.kind === 'say' || dec.payload.kind === 'answer') &&
             !directedToOther &&

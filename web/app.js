@@ -5,7 +5,7 @@ import {
   formatFingerprint,
   generateEd25519Identity,
   randomB64u,
-  signRoomClose,
+  signRoomClose, signDeviceAccess, verifyDeviceAccess, pairingCode,
   verifyAndDecrypt,
 } from './crypto.js';
 import { generateQrSvg } from './qr.js';
@@ -397,7 +397,7 @@ async function renderLanding() {
                              : `<div style="flex:1;min-width:0;">
                                   <strong style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(r.roomName)}</strong>
                                   <div style="font-size: 12px; color: var(--muted);">${escapeHtml(sub)}</div>
-                                  <div style="font-size: 12px; color: var(--muted); margin-top: 4px;">This browser doesn't have the room's keys: they never leave the device that created the room. To start and control Terminal and Screen here, open the room on that device and choose <strong>Pair a device as owner</strong> from the room menu. A <strong>guest link</strong> only lets this device chat and watch.</div>
+                                  <div style="font-size: 12px; color: var(--muted); margin-top: 4px;">Open the guest link on this browser, then choose <strong>Your devices → Request owner access</strong>. Approve this browser from the device that created the room.</div>
                                 </div>`
                          }
                          ${
@@ -664,6 +664,76 @@ async function initRoomView(roomId) {
     pendingOpenScreenHost: null,
   };
 
+  const grants = new Map();
+  let refreshSequence = 0;
+  let accessReadAt = 0;
+  let displayedRole = '';
+  const accessUrl = `${BASE}/api/rooms/${roomId}/device-access`;
+  const liveRequests = new Map();
+
+  function activeGrant(key) {
+    const record = grants.get(key);
+    const now = Date.now();
+    return now - accessReadAt < 15000 && record?.role === 'operator' &&
+      record.issued <= now && (!record.expires || now < record.expires) ? record : null;
+  }
+
+  function canOperate() {
+    return room.isOwner || Boolean(activeGrant(room.identity.pubKey));
+  }
+
+  function showAccessStatus() {
+    const record = grants.get(room.identity.pubKey);
+    const badge = document.getElementById('access-role');
+    const label = room.isOwner ? 'Owner' : activeGrant(room.identity.pubKey) ? 'Operator' : 'Guest';
+    if (!badge) return;
+    badge.title = label === 'Operator' ? (record.expires ? 'Access until ' + new Date(record.expires).toLocaleString() : 'Access until revoked') : label;
+    if (displayedRole === label) return;
+    if (displayedRole && !room.isOwner) {
+      closeTerminalDrawer();
+      closeScreenDrawer();
+      showToast(label === 'Operator' ? 'Device access granted' : 'Device control ended');
+    }
+    displayedRole = label;
+    badge.textContent = label;
+    badge.classList.toggle('badge-ok', label !== 'Guest');
+    if (label === 'Operator' && document.querySelector('#access-request-code')) closeModal();
+    renderStream();
+    updateTerminalButton();
+    renderHeaderStatus();
+  }
+
+  async function refreshAccess() {
+    const seq = ++refreshSequence;
+    const started = Date.now();
+    try {
+      const res = await fetch(accessUrl, { cache: 'no-store', signal: AbortSignal.timeout(4000) });
+      if (!res.ok) throw Error('Device access unavailable');
+      const data = await res.json();
+      if (await computeFingerprint(data.owner) !== ownerFingerprint) throw Error('Owner mismatch');
+      const records = await Promise.all(data.records.map(r => verifyDeviceAccess(data.owner, r, roomId)));
+      if (seq !== refreshSequence) return;
+      grants.clear();
+      for (const r of records) if (r) grants.set(r.subject, r);
+      accessReadAt = started;
+    } catch {
+      if (seq === refreshSequence) accessReadAt = 0;
+    }
+    showAccessStatus();
+  }
+
+  async function setAccess(subject, duration) {
+    const issued = Date.now();
+    const revision = (grants.get(subject)?.revision || 0) + 1;
+    const statement = ['collar-access-v1', roomId, subject, revision, issued,
+      duration > 0 ? issued + duration : 0, duration === -1 ? 'revoked' : 'operator', randomB64u(16)].join('|');
+    const signature = await signDeviceAccess(room.identity, statement);
+    const res = await fetch(accessUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ statement, signature }) });
+    await refreshAccess();
+    if (!res.ok) throw Error('Access update failed. Reopen Devices and try again.');
+  }
+
   function b64ToBytes(b64) {
     const bin = atob(b64);
     const out = new Uint8Array(bin.length);
@@ -684,6 +754,7 @@ async function initRoomView(roomId) {
       identity: room.identity,
       payload: {
         ...payload,
+        grantId: activeGrant(room.identity.pubKey)?.id,
         senderName: room.displayName || (room.isOwner ? 'Owner' : 'Guest'),
         senderRole: 'human',
         deviceId: getDeviceInfo().deviceId,
@@ -719,6 +790,10 @@ async function initRoomView(roomId) {
     return Array.from(state.screens.values()).filter((s) => s.active);
   }
 
+  function canControlSession(session) {
+    return room.isOwner || (canOperate() && (session.deviceAccess || state.hosts.get(session.hostId)?.capabilities?.deviceAccess));
+  }
+
   function getLiveHosts(capability) {
     const now = Date.now();
     const out = [];
@@ -727,6 +802,7 @@ async function initRoomView(roomId) {
         state.hosts.delete(id);
         continue;
       }
+      if (!room.isOwner && !h.capabilities?.deviceAccess) continue;
       if (!capability || h.capabilities?.[capability]) out.push(h);
     }
     return out;
@@ -736,7 +812,7 @@ async function initRoomView(roomId) {
     const btn = document.getElementById('open-term-btn');
     if (btn) {
       const activeTerms = getActiveTerminals();
-      const termHosts = room.isOwner ? getLiveHosts('term') : [];
+      const termHosts = canOperate() ? getLiveHosts('term') : [];
       if (activeTerms.length > 0) {
         btn.classList.remove('hidden');
         btn.classList.add('active');
@@ -760,7 +836,7 @@ async function initRoomView(roomId) {
     const sBtn = document.getElementById('open-screen-btn');
     if (sBtn) {
       const activeScreens = getActiveScreens();
-      const screenHosts = room.isOwner ? getLiveHosts('screen') : [];
+      const screenHosts = canOperate() ? getLiveHosts('screen') : [];
       if (activeScreens.length > 0) {
         sBtn.classList.remove('hidden');
         sBtn.classList.add('active');
@@ -810,8 +886,8 @@ async function initRoomView(roomId) {
     closeTerminalDrawer();
     state.openTermId = t.sessionId;
     const hostEntry = t.hostId ? state.hosts.get(t.hostId) : null;
-    const canControl = Boolean(room.isOwner && t.mode === 'rw' && t.active);
-    const hostManaged = Boolean(room.isOwner && hostEntry?.capabilities?.term);
+    const canControl = Boolean(canControlSession(t) && t.mode === 'rw' && t.active);
+    const hostManaged = Boolean((room.isOwner || (canOperate() && hostEntry?.capabilities?.deviceAccess)) && hostEntry?.capabilities?.term);
 
     const overlay = document.createElement('div');
     overlay.className = 'term-overlay';
@@ -997,6 +1073,7 @@ async function initRoomView(roomId) {
         };
         state.terminals.set(sid, t);
       }
+      t.deviceAccess = payload.deviceAccess === true;
       t.mode = payload.mode || t.mode;
       t.title = payload.title || t.title;
       t.active = true;
@@ -1064,8 +1141,8 @@ async function initRoomView(roomId) {
     closeScreenDrawer();
     state.openScreenId = s.sessionId;
     const hostEntry = s.hostId ? state.hosts.get(s.hostId) : null;
-    const canControl = Boolean(room.isOwner && s.mode === 'rw' && s.active);
-    const hostManaged = Boolean(room.isOwner && hostEntry?.capabilities?.screen);
+    const canControl = Boolean(canControlSession(s) && s.mode === 'rw' && s.active);
+    const hostManaged = Boolean((room.isOwner || (canOperate() && hostEntry?.capabilities?.deviceAccess)) && hostEntry?.capabilities?.screen);
 
     const overlay = document.createElement('div');
     overlay.className = 'term-overlay';
@@ -1179,7 +1256,8 @@ async function initRoomView(roomId) {
   function handleScreenFrame(dec) {
     const { payload, senderFingerprint } = dec;
     if (payload.kind === 'host_state') {
-      const hid = payload.hostId || senderFingerprint;
+      if (payload.hostId && payload.hostId !== senderFingerprint) return;
+      const hid = senderFingerprint;
       state.hosts.set(hid, {
         hostId: hid,
         hostName: payload.hostName || payload.senderName || hid.slice(0, 8),
@@ -1210,6 +1288,7 @@ async function initRoomView(roomId) {
         };
         state.screens.set(sid, s);
       }
+      s.deviceAccess = payload.deviceAccess === true;
       s.mode = payload.mode || s.mode;
       s.title = payload.title || s.title;
       s.active = true;
@@ -1283,7 +1362,7 @@ async function initRoomView(roomId) {
   function showHostPickerModal(kind) {
     const isTerm = kind === 'term';
     const activeSessions = isTerm ? getActiveTerminals() : getActiveScreens();
-    const hosts = room.isOwner ? getLiveHosts(kind) : [];
+    const hosts = canOperate() ? getLiveHosts(kind) : [];
     const activeByHost = new Map(activeSessions.map((s) => [s.hostId, s]));
 
     const rows = [];
@@ -1296,7 +1375,7 @@ async function initRoomView(roomId) {
           </div>
           <button class="btn btn-primary" style="padding:6px 12px;font-size:12px;" data-pick-open="${escapeHtml(sess.sessionId)}">Open</button>
           ${
-            room.isOwner && state.hosts.has(sess.hostId)
+            canControlSession(sess) && state.hosts.has(sess.hostId)
               ? `<button class="btn btn-danger" style="padding:6px 10px;font-size:12px;" data-pick-stop="${escapeHtml(sess.hostId)}">Stop</button>`
               : ''
           }
@@ -1394,6 +1473,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       identity: room.identity,
       payload: {
         ...payload,
+        grantId: activeGrant(room.identity.pubKey)?.id,
         senderName: room.displayName || (room.isOwner ? 'Owner' : 'Guest'),
         senderRole: 'human',
         deviceId,
@@ -1437,6 +1517,13 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     if (state.seenIds.has(envelope.id)) return;
     state.seenIds.add(envelope.id);
 
+    if (payload.kind === 'access_request') {
+      if (room.isOwner && rememberAccessRequest(dec)) {
+        if (document.querySelector('#device-controls')) void showDevicesModal();
+        else showToast('Device requests control. Open Your devices to review.');
+      }
+      return;
+    }
     if (payload.kind === 'device' && senderFingerprint === ownerFingerprint && payload.device) {
       state.devices[payload.device.deviceId] = {
         ...payload.device,
@@ -1482,7 +1569,10 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       }
     }
 
+    const grant = activeGrant(envelope.senderPubKey);
+    dec.isOperator = Boolean(grant && grant.id === payload.grantId && payload.ts >= grant.issued);
     if (payload.kind === 'answer' || payload.kind === 'approval') {
+      if (senderFingerprint !== ownerFingerprint && !dec.isOperator && !state.allowed.has(senderFingerprint)) return;
       if (payload.questionId) state.answeredIds.add(payload.questionId);
     }
 
@@ -1533,7 +1623,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         state.agents.size > 0 ? 'Message your agent...' : 'Waiting for agent to join...';
     }
     if (stopBtn) {
-      stopBtn.classList.toggle('hidden', state.agents.size === 0 || !room.isOwner);
+      stopBtn.classList.toggle('hidden', state.agents.size === 0 || !canOperate());
     }
     renderMentionBar();
   }
@@ -1603,6 +1693,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       const isAllowedMsg = state.allowed.has(senderFingerprint);
       const roleTag = isOwnerMsg
         ? 'Owner'
+        : item.isOperator ? 'Operator'
         : isAllowedMsg
           ? 'Allowed'
           : payload.senderRole === 'agent'
@@ -1619,6 +1710,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         continue;
       }
 
+      const canRespond = canOperate() || state.allowed.has(room.identity.fingerprint);
       if (payload.kind === 'ask') {
         const answered = state.answeredIds.has(payload.questionId);
         parts.push(`
@@ -1632,7 +1724,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
             ${
               answered
                 ? `<div class="action-detail" style="color: var(--green);">Answered</div>`
-                : `<div class="options-row">
+                : !canRespond ? '<div class="action-detail">Awaiting an authorized device</div>' : `<div class="options-row">
                      ${(payload.options || [])
                        .map(
                          (opt) =>
@@ -1664,7 +1756,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
             ${
               answered
                 ? `<div class="action-detail" style="color: var(--green);">Responded</div>`
-                : `<div class="options-row">
+                : !canRespond ? '<div class="action-detail">Awaiting an authorized device</div>' : `<div class="options-row">
                      ${
                        payload.careful
                          ? `<button class="btn hold-btn" data-hold-approve="${escapeHtml(payload.questionId)}"><span class="hold-fill"></span><span style="position:relative;">Hold to approve</span></button>`
@@ -1686,7 +1778,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       }
 
       const canAllow =
-        room.isOwner && !isOwnerMsg && !isAllowedMsg && payload.senderRole !== 'agent';
+        room.isOwner && !isOwnerMsg && !activeGrant(envelope.senderPubKey) && !isAllowedMsg && payload.senderRole !== 'agent';
 
       parts.push(`
         <div class="msg ${isMine ? 'mine' : ''}">
@@ -1847,7 +1939,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       `${room.roomName} (you)`,
       `
         <div style="display:flex;flex-direction:column;gap:12px;">
-          <div><span class="badge ${room.isOwner ? 'badge-ok' : ''}">${room.isOwner ? 'Owner' : 'Guest'}</span></div>
+          <div><span class="badge ${canOperate() ? 'badge-ok' : ''}">${room.isOwner ? 'Owner' : canOperate() ? 'Operator' : 'Guest'}</span></div>
           <form id="rename-self-form" style="display:flex;gap:8px;align-items:center;">
             <input id="rename-self-input" class="input" style="padding:8px 10px;" type="text" value="${escapeHtml(room.displayName || '')}" placeholder="Your display name" maxlength="40" required />
             <button class="btn btn-secondary" type="submit" style="padding:8px 12px;">Save</button>
@@ -1859,8 +1951,9 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
           <p style="font-size:13px;color:var(--muted);margin:0;line-height:1.5;">
             ${
               room.isOwner
-                ? 'This device holds the owner key. Agents always listen to it, and only it can start and control Terminal and Screen or approve agents. Add your other devices with <strong>Pair a device as owner</strong> in the room menu.'
-                : 'You joined with a guest link, so this device can chat and watch shared sessions read-only, but cannot start or control Terminal or Screen. Ownership is a key, not an account: to control sessions from here, open the room on the owner\'s device and choose <strong>Pair a device as owner</strong>.'
+                ? 'This device holds the room owner key. Open <strong>Your devices</strong> to approve another browser or revoke its control.'
+                : canOperate() ? 'This browser can instruct agents and control enabled Terminal and Screen sessions. Manage the grant on the owner device.'
+                : 'This browser can chat and watch shared sessions. Choose <strong>Your devices → Request owner access</strong> to ask for control.'
             }
           </p>
         </div>
@@ -1894,7 +1987,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       'Pair a device as owner',
       `
         <p style="font-size:13px;color:var(--muted);margin:0;">
-          Scan this QR code with your phone or tablet, or copy the owner pairing link and open it in a browser on another computer. That device becomes an owner: it can start and control Terminal and Screen and approve agents. The link carries your owner private key directly to the device (the server never sees it), so send it only over a private channel. To let someone just chat and watch, use <strong>Copy guest link</strong> instead.
+          This QR code and link copy the room owner private key. A device with a copy can grant access and close the room. Copies cannot be revoked individually. For revocable access, open a guest link on the other device and approve its request in <strong>Your devices</strong>.
         </p>
         <div class="qr-wrap">${svg}</div>
         <button class="btn btn-secondary btn-full" id="copy-pair-link-btn">Copy owner pairing link</button>
@@ -1961,12 +2054,64 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     });
   }
 
-  function showDevicesModal() {
+  function rememberAccessRequest({ payload, envelope }) {
+    const previous = liveRequests.get(envelope.senderPubKey);
+    if (envelope.type !== 'control' || payload.kind !== 'access_request' ||
+        typeof payload.request !== 'string' || !/^[\w-]{22}$/.test(payload.request) ||
+        !Number.isFinite(payload.ts) || Math.abs(Date.now() - payload.ts) >= 600000 ||
+        (previous && previous.ts >= payload.ts)) return false;
+    liveRequests.set(envelope.senderPubKey, { name: String(payload.senderName || 'Browser').slice(0, 60), request: payload.request, ts: payload.ts });
+    return true;
+  }
+
+  async function loadRecentRequests() {
+    // A busy room's initial WebSocket history may end before the request.
+    const response = await fetch(`${BASE}/api/rooms/${roomId}/messages?recentControl=1&limit=100`, {
+      cache: 'no-store', signal: AbortSignal.timeout(4000),
+    });
+    if (!response.ok) return;
+    const { messages } = await response.json();
+    for (const envelope of messages) {
+      const dec = await verifyAndDecrypt({ roomId, roomSecret, envelope });
+      if (dec) rememberAccessRequest(dec);
+    }
+  }
+
+  async function showDevicesModal() {
+    await Promise.all([refreshAccess(), room.isOwner && loadRecentRequests().catch(() => {})]);
+    const controls = [];
+    if (room.isOwner) {
+      for (const [key, req] of liveRequests) {
+        if (Date.now() - req.ts >= 600000) { liveRequests.delete(key); continue; }
+        if (activeGrant(key) || grants.get(key)?.issued >= req.ts) continue;
+        const code = await pairingCode(roomId, key, req.request);
+        controls.push(`<div data-device-request><p>${escapeHtml(req.name)} · ${escapeHtml(formatFingerprint(await computeFingerprint(key)))}</p>
+          <label>Code from the requesting device <input class="input" data-confirm-code autocomplete="off" maxlength="10"></label>
+          <select aria-label="Access duration"><option value="3600000">1 hour</option><option value="86400000">1 day</option><option value="0">Until revoked</option></select>
+          <button class="btn btn-primary" data-grant="${escapeHtml(key)}" data-request="${req.request}" data-code="${code}" disabled>Grant device control</button></div>`);
+      }
+      for (const record of grants.values()) {
+        if (record.role !== 'operator' || (record.expires && record.expires <= Date.now())) continue;
+        const fp = formatFingerprint(await computeFingerprint(record.subject));
+        const name = liveRequests.get(record.subject)?.name;
+        controls.push(`<p>${name ? escapeHtml(name) + ' · ' : ''}${escapeHtml(fp)} · ${record.expires ? new Date(record.expires).toLocaleString() : 'Until revoked'}
+          <button data-revoke="${escapeHtml(record.subject)}">Revoke</button></p>`);
+      }
+    } else if (!canOperate()) {
+      controls.push('<button class="btn btn-primary" id="request-control">Request owner access</button>');
+    } else {
+      const grant = activeGrant(room.identity.pubKey);
+      controls.push(grant?.expires ? 'Control until ' + new Date(grant.expires).toLocaleString() : 'Control until revoked');
+    }
+    if (!room.isOwner && canOperate() && [...state.hosts.values()].some(h => Date.now() - h.lastSeen < 60000 && !h.capabilities?.deviceAccess)) {
+      controls.push('<p>Update Collar CLI or Leash on older hosts to control them from this device.</p>');
+    }
     const me = getDeviceInfo();
     const list = Object.values(state.devices);
     openModal(
       'Your devices',
       `
+        <div id="device-controls">${controls.join('')}</div>
         <div style="display:flex;flex-direction:column;gap:10px;">
           ${list
             .map(
@@ -1982,6 +2127,28 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         </div>
       `
     );
+    document.querySelector('#request-control')?.addEventListener('click', async () => {
+      try {
+        const request = randomB64u(16);
+        const code = await pairingCode(roomId, room.identity.pubKey, request);
+        await sendPayload({ kind: 'access_request', request }, 'control', false);
+        openModal('Request sent', `Enter <strong id="access-request-code">${code}</strong> in Your devices on the owner browser. This request lasts 10 minutes.`);
+      } catch { showToast('Could not send request'); }
+    });
+    document.querySelectorAll('[data-grant]').forEach(btn => {
+      const input = btn.closest('[data-device-request]').querySelector('input');
+      input.oninput = () => { btn.disabled = input.value.trim().toUpperCase() !== btn.dataset.code; };
+    });
+    document.querySelectorAll('[data-grant], [data-revoke]').forEach(btn => btn.onclick = async () => {
+      btn.disabled = true;
+      try {
+        const subject = btn.dataset.grant || btn.dataset.revoke;
+        const req = liveRequests.get(subject);
+        if (btn.dataset.grant && (req?.request !== btn.dataset.request || Date.now() - req.ts >= 600000)) throw Error('Request expired');
+        await setAccess(subject, btn.dataset.grant ? Number(btn.closest('[data-device-request]').querySelector('select').value) : -1);
+        await showDevicesModal();
+      } catch (error) { showToast(error.message); btn.disabled = false; }
+    });
   }
 
   async function enablePushNotifications() {
@@ -2049,7 +2216,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         <div class="room-title-wrap" id="room-details-trigger" title="Room details">
           <div class="room-title-row">
             <h1 class="room-title">${escapeHtml(room.roomName)} <span style="font-weight:400;color:var(--muted);">(you)</span></h1>
-            <span class="badge ${room.isOwner ? 'badge-ok' : ''}" title="${room.isOwner ? 'This device holds the owner key' : 'Joined with a guest link: chat and watch only'}">${room.isOwner ? 'Owner' : 'Guest'}</span>
+            <span id="access-role" class="badge ${room.isOwner ? 'badge-ok' : ''}" title="${room.isOwner ? 'This device holds the owner key' : 'Joined with a guest link: chat and watch only'}">${room.isOwner ? 'Owner' : 'Guest'}</span>
           </div>
           <div class="room-sub">
             <span class="dot" id="status-dot"></span>
@@ -2151,7 +2318,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
 
   document.getElementById('open-term-btn').addEventListener('click', async () => {
     const active = getActiveTerminals();
-    const hosts = room.isOwner ? getLiveHosts('term') : [];
+    const hosts = canOperate() ? getLiveHosts('term') : [];
     const totalChoices = new Set([...active.map((t) => t.hostId), ...hosts.map((h) => h.hostId)]).size;
 
     if (totalChoices > 1 || active.length > 1) {
@@ -2167,7 +2334,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
 
   document.getElementById('open-screen-btn').addEventListener('click', async () => {
     const active = getActiveScreens();
-    const hosts = room.isOwner ? getLiveHosts('screen') : [];
+    const hosts = canOperate() ? getLiveHosts('screen') : [];
     const totalChoices = new Set([...active.map((s) => s.hostId), ...hosts.map((h) => h.hostId)]).size;
 
     if (totalChoices > 1 || active.length > 1) {
@@ -2182,7 +2349,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
   });
 
   document.getElementById('stop-agent-btn').addEventListener('click', async () => {
-    await sendPayload({ kind: 'stop', text: 'Stop requested by owner' }, 'control', true);
+    await sendPayload({ kind: 'stop', text: 'Stop requested' }, 'control', true);
     showToast('Stop signal sent');
   });
 
@@ -2290,6 +2457,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     state.ws = ws;
 
     ws.addEventListener('open', async () => {
+      void refreshAccess();
       renderHeaderStatus();
       if (room.isOwner) {
         // Announce this device in encrypted roster
@@ -2311,6 +2479,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     ws.addEventListener('message', async (evt) => {
       try {
         const frame = JSON.parse(evt.data);
+        if (frame.event === 'device_access') { await refreshAccess(); return; }
         if (frame.event === 'room_closed') {
           showToast('Room was closed by the owner');
           deleteRoomRecord(roomId);
@@ -2343,6 +2512,9 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
   }
 
   renderStream();
+  setInterval(refreshAccess, 10000);
+  setInterval(showAccessStatus, 1000);
+  await refreshAccess();
   connectWs();
   if (shouldPromptName) {
     // Check if the user is already authenticated via SSO before prompting for a name

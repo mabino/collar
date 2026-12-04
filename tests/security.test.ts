@@ -282,3 +282,61 @@ test('Security headers, trusted origin, and checksum-pinned client', async (t) =
   const md2 = await fetch(`${pinned.origin}/agents.md`).then((r) => r.text());
   assert.ok(md2.includes('https://collar.example.com/collar.mjs'));
 });
+
+test('Device control is owner-signed, room-bound, expires and remains revoked across CLI restarts', async (t) => {
+  const { origin } = await startApp(t);
+  const { owner, roomId, roomSecret, roomUrl } = await createRoom(origin);
+  const guest = await webCrypto.generateEd25519Identity();
+  const other = await webCrypto.generateEd25519Identity();
+  const stateDir = tmpState(t);
+  assert.equal((await runCli(['join', roomUrl], stateDir)).code, 0);
+  const url = `${origin}/api/rooms/${roomId}/device-access`;
+  const submit = async (statement: string, signer = owner) => {
+    const signature = await webCrypto.signDeviceAccess(signer, statement);
+    return (await fetch(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ statement, signature }),
+    })).status;
+  };
+
+  const now = Date.now();
+  const id = webCrypto.randomB64u(16);
+  const statement = ['collar-access-v1', roomId, guest.pubKey, 1, now - 30000, 0, 'operator', id].join('|');
+  assert.equal(await submit(statement, guest), 403);
+  assert.equal(await submit(statement.replace(roomId, 'different-room')), 400);
+  assert.equal(await submit(statement), 201);
+  assert.equal(await submit(statement), 200);
+  const snapshot = await fetch(url + '?subject=' + guest.pubKey).then(r => r.json());
+  assert.equal(snapshot.records.length, 1);
+  const record = await webCrypto.verifyDeviceAccess(owner.pubKey, snapshot.records[0], roomId);
+  assert.equal(record?.subject, guest.pubKey);
+  assert.equal(await webCrypto.verifyDeviceAccess(other.pubKey, snapshot.records[0], roomId), null);
+  assert.equal(await webCrypto.verifyDeviceAccess(owner.pubKey, snapshot.records[0], 'different-room'), null);
+
+  async function say(signer: typeof guest, grantId: string, text: string) {
+    const payload = { kind: 'say', text, grantId, senderName: 'Second browser', senderRole: 'human', ts: Date.now() };
+    const env = await webCrypto.encryptAndSign({ roomId, roomSecret, identity: signer, payload });
+    assert.equal((await post(origin, roomId, env)).status, 201);
+  }
+  await say(guest, id, 'active grant');
+  await say(other, id, 'wrong device');
+  await say(guest, webCrypto.randomB64u(16), 'wrong grant');
+  const active = await runCli(['inbox'], stateDir);
+  assert.equal(active.code, 0, active.stderr);
+  assert.match(active.stdout, /\[operator\] Second browser: active grant/);
+  assert.doesNotMatch(active.stdout, /wrong device|wrong grant/);
+
+  await say(guest, id, 'queued before revocation');
+  const revoked = ['collar-access-v1', roomId, guest.pubKey, 2, now, 0, 'revoked', webCrypto.randomB64u(16)].join('|');
+  assert.equal(await submit(revoked), 201);
+  assert.equal(await submit(statement), 409);
+  await say(guest, id, 'revoked input');
+  const inactive = await runCli(['inbox'], stateDir);
+  assert.equal(inactive.code, 0, inactive.stderr);
+  assert.doesNotMatch(inactive.stdout, /queued before revocation|revoked input/);
+  const expiredId = webCrypto.randomB64u(16);
+  assert.equal(await submit(['collar-access-v1', roomId, guest.pubKey, 3, now - 2000, now - 1000, 'operator', expiredId].join('|')), 201);
+  await say(guest, expiredId, 'expired input');
+  const expired = await runCli(['inbox'], stateDir);
+  assert.equal(expired.code, 0, expired.stderr);
+  assert.doesNotMatch(expired.stdout, /expired input/);
+});

@@ -148,3 +148,24 @@ export async function signRoomClose(roomId, identity) {
   const sigBuf = await crypto.subtle.sign({ name: 'Ed25519' }, privKey, enc.encode(`CLOSE:${roomId}`));
   return b64uEncode(new Uint8Array(sigBuf));
 }
+
+export async function signDeviceAccess(identity, statement) {
+  const signature = await crypto.subtle.sign('Ed25519', await importPrivateKey(identity), enc.encode(statement));
+  return b64uEncode(signature);
+}
+
+export async function verifyDeviceAccess(owner, record, roomId) {
+  const [version, room, subject, revision, issued, expires, role, id, ...extra] = record.statement.split('|');
+  if (extra.length || version !== 'collar-access-v1' || room !== roomId ||
+      !/^[\w-]{43}$/.test(subject) || !/^[1-9]\d{0,8}$/.test(revision) ||
+      !/^\d{13}$/.test(issued) || !/^(0|\d{13})$/.test(expires) ||
+      !['operator', 'revoked'].includes(role) || !/^[\w-]{22}$/.test(id)) return null;
+  if (!await crypto.subtle.verify('Ed25519', await importPublicKey(owner), b64uDecode(record.signature),
+      enc.encode(record.statement))) return null;
+  return { subject, revision: Number(revision), issued: Number(issued), expires: Number(expires), role, id };
+}
+
+export async function pairingCode(roomId, subject, request) {
+  const bytes = await crypto.subtle.digest('SHA-256', enc.encode(['collar-request-v1', roomId, subject, request].join('|')));
+  return Array.from(new Uint8Array(bytes).slice(0, 5), b => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+}
