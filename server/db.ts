@@ -13,6 +13,8 @@ export interface RoomRecord {
   creator_email: string | null;
   access_mode?: 'open' | 'invite';
   access_mode_changed_at?: number;
+  key_version?: number;
+  owner_pq_pub?: string | null;
 }
 
 export interface MessageEnvelope {
@@ -24,6 +26,9 @@ export interface MessageEnvelope {
   iv: string;
   senderPubKey: string;
   signature: string;
+  /** Version-2 rooms: the sender's kid and the ML-DSA-65 half of the hybrid signature. */
+  senderKid?: string;
+  pqSignature?: string;
   notify: boolean;
   createdAt: number;
 }
@@ -100,14 +105,16 @@ export class CollarDB {
     ownerPubKey: string,
     ownerFingerprint: string,
     creatorEmail: string | null = null,
-    accessMode: 'open' | 'invite' = 'open'
+    accessMode: 'open' | 'invite' = 'open',
+    ownerPqPub: string | null = null
   ): RoomRecord {
     const now = Date.now();
+    const keyVersion = ownerPqPub ? 2 : 1;
     this.db
       .prepare(
-        'INSERT INTO rooms (id, owner_pub_key, owner_fingerprint, created_at, last_activity_at, creator_email, access_mode) VALUES (?, ?, ?, ?, ?, ?, ?)'
+        'INSERT INTO rooms (id, owner_pub_key, owner_fingerprint, created_at, last_activity_at, creator_email, access_mode, key_version, owner_pq_pub) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
       )
-      .run(id, ownerPubKey, ownerFingerprint, now, now, creatorEmail, accessMode);
+      .run(id, ownerPubKey, ownerFingerprint, now, now, creatorEmail, accessMode, keyVersion, ownerPqPub);
     return {
       id,
       owner_pub_key: ownerPubKey,
@@ -118,6 +125,8 @@ export class CollarDB {
       creator_email: creatorEmail,
       access_mode: accessMode,
       access_mode_changed_at: 0,
+      key_version: keyVersion,
+      owner_pq_pub: ownerPqPub,
     };
   }
 
@@ -157,14 +166,16 @@ export class CollarDB {
     iv: string;
     senderPubKey: string;
     signature: string;
+    senderKid?: string;
+    pqSignature?: string;
     notify: boolean;
   }): MessageEnvelope {
     const now = Date.now();
     const tx = this.db.transaction(() => {
       const info = this.db
         .prepare(
-          `INSERT INTO messages (id, room_id, type, ciphertext, iv, sender_pub_key, signature, notify, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO messages (id, room_id, type, ciphertext, iv, sender_pub_key, signature, notify, created_at, sender_kid, pq_signature)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           input.id,
@@ -175,7 +186,9 @@ export class CollarDB {
           input.senderPubKey,
           input.signature,
           input.notify ? 1 : 0,
-          now
+          now,
+          input.senderKid ?? null,
+          input.pqSignature ?? null
         );
       this.db
         .prepare('UPDATE rooms SET last_activity_at = ? WHERE id = ?')
@@ -193,6 +206,7 @@ export class CollarDB {
       iv: input.iv,
       senderPubKey: input.senderPubKey,
       signature: input.signature,
+      ...(input.senderKid ? { senderKid: input.senderKid, pqSignature: input.pqSignature } : {}),
       notify: input.notify,
       createdAt: now,
     };
@@ -290,7 +304,7 @@ export class CollarDB {
   getMessages(roomId: string, afterSeq = 0, limit = 200, recentControl = false): MessageEnvelope[] {
     const rows = this.db
       .prepare(
-        `SELECT seq, id, room_id, type, ciphertext, iv, sender_pub_key, signature, notify, created_at
+        `SELECT seq, id, room_id, type, ciphertext, iv, sender_pub_key, signature, notify, created_at, sender_kid, pq_signature
          FROM messages
          WHERE room_id = ? AND seq > ? ${recentControl ? "AND type = 'control' AND created_at >= ?" : ''}
          ORDER BY seq ${recentControl ? 'DESC' : 'ASC'}
@@ -307,6 +321,8 @@ export class CollarDB {
       signature: string;
       notify: number;
       created_at: number;
+      sender_kid: string | null;
+      pq_signature: string | null;
     }>;
 
     return rows.map((r) => ({
@@ -318,6 +334,7 @@ export class CollarDB {
       iv: r.iv,
       senderPubKey: r.sender_pub_key,
       signature: r.signature,
+      ...(r.sender_kid ? { senderKid: r.sender_kid, pqSignature: r.pq_signature ?? '' } : {}),
       notify: r.notify === 1,
       createdAt: r.created_at,
     }));

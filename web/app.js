@@ -8,6 +8,7 @@ import {
   signRoomClose, signDeviceAccess, verifyDeviceAccess, pairingCode,
   verifyAndDecrypt,
   authToken, createInviteRequest, redeemInviteRequest, ownerStatement, signStatement,
+  generateIdentity, upgradeIdentity, identityId, isV2Fingerprint, kidFor, keyRegistrationBody, roomCloseBody,
 } from './crypto.js';
 import { generateQrSvg } from './qr.js';
 
@@ -553,11 +554,11 @@ async function renderLanding() {
         } else {
           const loc = localMap[targetId];
           if (!loc?.identity) throw new Error('Missing owner key');
-          const signature = await signRoomClose(targetId, loc.identity);
+          const closeBody = await roomCloseBody(targetId, loc.identity);
           res = await fetch(`${BASE}/api/rooms/${encodeURIComponent(targetId)}/close`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ signature }),
+            body: JSON.stringify(closeBody),
           });
         }
         if (!res.ok) {
@@ -599,7 +600,8 @@ async function renderLanding() {
     if (!roomName) return;
 
     try {
-      const identity = await generateEd25519Identity();
+      // Post-quantum hybrid owner key (Ed25519 + ML-DSA-65); the room pins its kid.
+      const identity = await generateIdentity({ v2: true });
       // 256-bit room secret: keeps a 128-bit margin even against Grover-style quantum search.
       const roomSecret = randomB64u(32);
       const headers = { 'Content-Type': 'application/json' };
@@ -608,10 +610,11 @@ async function renderLanding() {
       const res = await fetch(`${BASE}/api/rooms`, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ ownerPubKey: identity.pubKey, accessMode: 'invite' }),
+        body: JSON.stringify({ ownerPubKey: identity.pubKey, ownerPqPub: identity.pqPub, accessMode: 'invite' }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to create room');
+      if (data.ownerFingerprint !== identity.kid) throw new Error('The relay did not accept the post-quantum owner key. Reload and try again.');
 
       if (tokenInput) {
         if (rememberCheck?.checked && token) localStorage.setItem(CREATE_TOKEN_KEY, token);
@@ -657,11 +660,16 @@ async function initRoomView(roomId) {
     const pairVal = params.get('pair') || '';
     pairedRoomName = params.get('name') || '';
     pairedOwnerName = params.get('owner') || '';
-    const [sec, pub, seed] = pairVal.split('.');
+    const [sec, pub, seed, pqSeed] = pairVal.split('.');
     if (sec && pub && seed) {
       roomSecret = sec;
-      ownerFingerprint = await computeFingerprint(pub);
-      pairedIdentity = { pubKey: pub, privSeed: seed, fingerprint: ownerFingerprint };
+      if (pqSeed) {
+        pairedIdentity = await upgradeIdentity({ pubKey: pub, privSeed: seed }, pqSeed);
+        ownerFingerprint = pairedIdentity.kid;
+      } else {
+        ownerFingerprint = await computeFingerprint(pub);
+        pairedIdentity = { pubKey: pub, privSeed: seed, fingerprint: ownerFingerprint };
+      }
       // Clean sensitive private seed out of the address bar immediately
       history.replaceState(null, '', `${BASE}/r/${roomId}#${roomSecret}.${ownerFingerprint}`);
     }
@@ -702,7 +710,7 @@ async function initRoomView(roomId) {
       appEl.innerHTML = `<main class="landing"><div class="card"><h2>Missing room key</h2><p style="color:var(--muted)">This link is missing the #key fragment needed to decrypt messages.</p><a class="btn btn-primary" href="${HOME_HREF}">Go home</a></div></main>`;
       return;
     }
-    const guestIdentity = await generateEd25519Identity();
+    const guestIdentity = await generateIdentity({ v2: isV2Fingerprint(ownerFingerprint) });
     const device = getDeviceInfo();
     shouldPromptName = true;
     room = {
@@ -729,6 +737,21 @@ async function initRoomView(roomId) {
     }
     room.updatedAt = Date.now();
     saveRoomRecord(room);
+  }
+
+  const roomV2 = isV2Fingerprint(ownerFingerprint);
+  if (roomV2 && room?.identity?.version !== 2 && room?.identity && !room.isOwner) {
+    // A guest key from before this room used v2 keys: add an ML-DSA-65 key to it.
+    room.identity = await upgradeIdentity(room.identity);
+    saveRoomRecord(room);
+  }
+  if (roomV2 && room?.identity && !room.isOwner) {
+    // Register this device's public keys so others can verify its messages (idempotent).
+    await fetch(`${BASE}/api/rooms/${roomId}/keys`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(await keyRegistrationBody(room.identity, roomId)),
+    }).catch(() => {});
   }
 
   const renderNoAccess = (title, message) => {
@@ -819,6 +842,34 @@ async function initRoomView(roomId) {
   const accessUrl = `${BASE}/api/rooms/${roomId}/device-access`;
   const liveRequests = new Map();
 
+  // ── Identities: Ed25519 keys in v1 rooms, post-quantum kids in v2 rooms ──
+  const myId = () => identityId(room.identity);
+  const idOf = (dec) => dec?.senderId || dec?.envelope?.senderKid || dec?.envelope?.senderPubKey;
+  /** Display fingerprint for a subject id. */
+  const idFingerprint = async (subject) => (roomV2 ? subject : computeFingerprint(subject));
+  const keyCache = new Map(); // kid -> Promise<{ ed, pq } | null>
+  if (roomV2) {
+    if (room.identity?.version === 2) keyCache.set(room.identity.kid, Promise.resolve({ ed: room.identity.pubKey, pq: room.identity.pqPub }));
+    if (meta.ownerPqPub) {
+      keyCache.set(ownerFingerprint, kidFor(meta.ownerPubKey, meta.ownerPqPub)
+        .then((k) => (k === ownerFingerprint ? { ed: meta.ownerPubKey, pq: meta.ownerPqPub } : null)).catch(() => null));
+    }
+  }
+  /** Public keys for a kid, from the relay, accepted only if they hash to that kid. */
+  function resolveKeys(kid) {
+    if (!keyCache.has(kid)) {
+      keyCache.set(kid, fetch(`${BASE}/api/rooms/${roomId}/keys?kid=${encodeURIComponent(kid)}`, { cache: 'no-store' })
+        .then((r) => (r.ok ? r.json() : { keys: [] }))
+        .then(async ({ keys }) => {
+          const k = keys?.find((x) => x.kid === kid);
+          return k && (await kidFor(k.ed, k.pq)) === kid ? { ed: k.ed, pq: k.pq } : null;
+        })
+        .catch(() => { keyCache.delete(kid); return null; }));
+    }
+    return keyCache.get(kid);
+  }
+  const openEnvelope = (envelope) => verifyAndDecrypt({ roomId, roomSecret, envelope, v2Room: roomV2, resolveKeys });
+
   /** fetch() to this room's relay API, proving this device's key (needed in invite-only rooms). */
   async function roomFetch(path, init = {}) {
     const headers = { ...(init.headers || {}), 'X-Collar-Auth': await authToken(room.identity, roomId) };
@@ -839,7 +890,7 @@ async function initRoomView(roomId) {
   }
 
   function canOperate() {
-    return room.isOwner || Boolean(activeGrant(room.identity.pubKey));
+    return room.isOwner || Boolean(activeGrant(myId()));
   }
 
   function devicesMenuLabel() {
@@ -848,9 +899,9 @@ async function initRoomView(roomId) {
   }
 
   function showAccessStatus() {
-    const record = grants.get(room.identity.pubKey);
+    const record = grants.get(myId());
     const badge = document.getElementById('access-role');
-    const label = room.isOwner ? 'Owner' : activeGrant(room.identity.pubKey) ? 'Operator' : 'Guest';
+    const label = room.isOwner ? 'Owner' : activeGrant(myId()) ? 'Operator' : 'Guest';
     if (!badge) return;
     badge.title = label === 'Operator' ? (record.expires ? 'Access until ' + new Date(record.expires).toLocaleString() : 'Access until revoked') : label;
     if (displayedRole === label) return;
@@ -877,8 +928,10 @@ async function initRoomView(roomId) {
       const res = await fetch(accessUrl, { cache: 'no-store', signal: AbortSignal.timeout(4000) });
       if (!res.ok) throw Error('Device access unavailable');
       const data = await res.json();
-      if (await computeFingerprint(data.owner) !== ownerFingerprint) throw Error('Owner mismatch');
-      const records = await Promise.all(data.records.map(r => verifyDeviceAccess(data.owner, r, roomId)));
+      const ownerKeys = roomV2 ? { ed: data.owner, pq: data.ownerPq } : data.owner;
+      const ownerCheck = roomV2 ? await kidFor(data.owner, data.ownerPq || '').catch(() => '') : await computeFingerprint(data.owner);
+      if (ownerCheck !== ownerFingerprint) throw Error('Owner mismatch');
+      const records = await Promise.all(data.records.map(r => verifyDeviceAccess(ownerKeys, r, roomId)));
       if (seq !== refreshSequence) return;
       grants.clear();
       for (const r of records) if (r) grants.set(r.subject, r);
@@ -894,9 +947,8 @@ async function initRoomView(roomId) {
     const revision = (grants.get(subject)?.revision || 0) + 1;
     const statement = ['collar-access-v1', roomId, subject, revision, issued,
       duration > 0 ? issued + duration : 0, duration === -1 ? 'revoked' : 'operator', randomB64u(16)].join('|');
-    const signature = await signDeviceAccess(room.identity, statement);
     const res = await fetch(accessUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ statement, signature }) });
+      body: JSON.stringify(await ownerStatement(room.identity, statement.split('|'))) });
     await refreshAccess();
     if (!res.ok) throw Error('Access update failed. Reopen Devices and try again.');
   }
@@ -921,7 +973,7 @@ async function initRoomView(roomId) {
       identity: room.identity,
       payload: {
         ...payload,
-        grantId: activeGrant(room.identity.pubKey)?.id,
+        grantId: activeGrant(myId())?.id,
         senderName: room.displayName || (room.isOwner ? 'Owner' : 'Guest'),
         senderRole: 'human',
         deviceId: getDeviceInfo().deviceId,
@@ -1640,7 +1692,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       identity: room.identity,
       payload: {
         ...payload,
-        grantId: activeGrant(room.identity.pubKey)?.id,
+        grantId: activeGrant(myId())?.id,
         senderName: room.displayName || (room.isOwner ? 'Owner' : 'Guest'),
         senderRole: 'human',
         deviceId,
@@ -1662,8 +1714,8 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
 
   function rememberName(dec) {
     const name = dec?.payload?.senderName || dec?.payload?.hostName;
-    if (typeof name === 'string' && name && dec.envelope?.senderPubKey) {
-      state.names.set(dec.envelope.senderPubKey, name.slice(0, 60));
+    if (typeof name === 'string' && name && idOf(dec)) {
+      state.names.set(idOf(dec), name.slice(0, 60));
     }
   }
 
@@ -1745,7 +1797,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       }
     }
 
-    const grant = activeGrant(envelope.senderPubKey);
+    const grant = activeGrant(idOf(dec));
     dec.isOperator = Boolean(grant && grant.id === payload.grantId && payload.ts >= grant.issued);
     if (payload.kind === 'answer' || payload.kind === 'approval') {
       if (senderFingerprint !== ownerFingerprint && !dec.isOperator && !state.allowed.has(senderFingerprint)) return;
@@ -1954,7 +2006,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       }
 
       const canAllow =
-        room.isOwner && !isOwnerMsg && !activeGrant(envelope.senderPubKey) && !isAllowedMsg && payload.senderRole !== 'agent';
+        room.isOwner && !isOwnerMsg && !activeGrant(idOf(dec)) && !isAllowedMsg && payload.senderRole !== 'agent';
 
       parts.push(`
         <div class="msg ${isMine ? 'mine' : ''}">
@@ -2163,7 +2215,9 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         ? `&owner=${encodeURIComponent(room.displayName)}`
         : '';
     const pairUrl = `${BASE_ORIGIN}/r/${roomId}#pair=${encodeURIComponent(
-      `${roomSecret}.${room.identity.pubKey}.${room.identity.privSeed}`
+      room.identity.version === 2
+        ? `${roomSecret}.${room.identity.pubKey}.${room.identity.privSeed}.${room.identity.pqSeed}`
+        : `${roomSecret}.${room.identity.pubKey}.${room.identity.privSeed}`
     )}&name=${encodeURIComponent(room.roomName)}${ownerParam}`;
     const svg = generateQrSvg(pairUrl);
     openModal(
@@ -2204,7 +2258,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     if (!ids.size) { leashFingerprints = new Set(); return; }
     try {
       const access = await fetchAccess();
-      const fps = await Promise.all(access.members.filter((m) => ids.has(m.inviteId)).map((m) => computeFingerprint(m.subject)));
+      const fps = await Promise.all(access.members.filter((m) => ids.has(m.inviteId)).map((m) => idFingerprint(m.subject)));
       leashFingerprints = new Set(fps);
     } catch { /* keep the previous view */ }
     renderMenuIfChanged();
@@ -2243,7 +2297,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         if (roomMode === 'invite') {
           const access = await fetchAccess();
           for (const m of access.members) {
-            if ((await computeFingerprint(m.subject)) !== h.hostId) continue;
+            if ((await idFingerprint(m.subject)) !== h.hostId) continue;
             const res = await jsonPost('/members/remove', await ownerStatement(room.identity, ['collar-member-remove-v1', roomId, m.subject, Date.now()]));
             if (!res.ok) failed++;
           }
@@ -2313,13 +2367,13 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
   }
 
   async function keyLabel(subject, inviteId) {
-    const fp = formatFingerprint(await computeFingerprint(subject));
+    const fp = formatFingerprint(await idFingerprint(subject));
     const label = state.names.get(subject) || (inviteId && loadInviteCache()[inviteId]?.label) || '';
     return { fp, label };
   }
 
   async function relinquishAccess(scope) {
-    const fields = ['collar-relinquish-v1', roomId, room.identity.pubKey, scope, Date.now()];
+    const fields = ['collar-relinquish-v1', roomId, myId(), scope, Date.now()];
     const res = await jsonPost('/relinquish', await ownerStatement(room.identity, fields)).catch(() => null);
     if (!res?.ok) {
       showToast('Could not reach the relay. Try again.');
@@ -2329,7 +2383,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
   }
 
   async function leaveRoom() {
-    const hasControl = Boolean(activeGrant(room.identity.pubKey));
+    const hasControl = Boolean(activeGrant(myId()));
     const ok = await confirmDialog({
       title: 'Leave this room?',
       body: `This device gives up its access${hasControl ? ', including control of hosts,' : ''} and the room and its keys are removed from this browser. ${
@@ -2499,7 +2553,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       ...access.members.map((m) => m.subject),
       ...access.operators,
       ...access.seen.map((x) => x.subject),
-    ])].filter((k) => k !== room.identity.pubKey);
+    ])].filter((k) => k !== myId());
     const rows = await Promise.all(candidates.map(async (subject) => {
       const { fp, label } = await keyLabel(subject);
       const seen = access.seen.find((x) => x.subject === subject);
@@ -2639,13 +2693,15 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     });
   }
 
-  function rememberAccessRequest({ payload, envelope }) {
-    const previous = liveRequests.get(envelope.senderPubKey);
+  function rememberAccessRequest(decoded) {
+    const { payload, envelope } = decoded;
+    const sender = idOf(decoded);
+    const previous = liveRequests.get(sender);
     if (envelope.type !== 'control' || payload.kind !== 'access_request' ||
         typeof payload.request !== 'string' || !/^[\w-]{22}$/.test(payload.request) ||
         !Number.isFinite(payload.ts) || Math.abs(Date.now() - payload.ts) >= 600000 ||
         (previous && previous.ts >= payload.ts)) return false;
-    liveRequests.set(envelope.senderPubKey, { name: String(payload.senderName || 'Browser').slice(0, 60), request: payload.request, ts: payload.ts });
+    liveRequests.set(sender, { name: String(payload.senderName || 'Browser').slice(0, 60), request: payload.request, ts: payload.ts });
     return true;
   }
 
@@ -2657,7 +2713,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     if (!response.ok) return;
     const { messages } = await response.json();
     for (const envelope of messages) {
-      const dec = await verifyAndDecrypt({ roomId, roomSecret, envelope });
+      const dec = await openEnvelope(envelope);
       if (dec) rememberAccessRequest(dec);
     }
   }
@@ -2675,7 +2731,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         if (Date.now() - req.ts >= 600000) { liveRequests.delete(key); continue; }
         if (activeGrant(key) || grants.get(key)?.issued >= req.ts) continue;
         const code = await pairingCode(roomId, key, req.request);
-        const fp = formatFingerprint(await computeFingerprint(key));
+        const fp = formatFingerprint(await idFingerprint(key));
         requests.push(`<div class="request-card" data-device-request>
           <div class="access-row-main"><strong>${escapeHtml(req.name)}</strong>
             <span class="access-meta">${escapeHtml(fp)} · asked ${escapeHtml(relTime(req.ts))}</span></div>
@@ -2694,7 +2750,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       const operators = [];
       for (const record of grants.values()) {
         if (record.role !== 'operator' || (record.expires && record.expires <= Date.now())) continue;
-        const fp = formatFingerprint(await computeFingerprint(record.subject));
+        const fp = formatFingerprint(await idFingerprint(record.subject));
         const name = nameFor(record.subject);
         operators.push(`<div class="access-row">
           <div class="access-row-main"><strong>${escapeHtml(name || 'Unnamed device')}</strong>
@@ -2723,7 +2779,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         <button class="btn btn-primary btn-full" id="request-control">Request control</button>
       </section>`);
     } else {
-      const grant = activeGrant(room.identity.pubKey);
+      const grant = activeGrant(myId());
       sections.push(`<section class="access-section">
         <div class="access-head"><h4>Control</h4><span class="pill pill-accent">Operator</span></div>
         <div class="access-row">
@@ -2754,7 +2810,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     document.querySelector('#request-control')?.addEventListener('click', async () => {
       try {
         const request = randomB64u(16);
-        const code = await pairingCode(roomId, room.identity.pubKey, request);
+        const code = await pairingCode(roomId, myId(), request);
         await sendPayload({ kind: 'access_request', request }, 'control', false);
         openModal('Request sent', `<p class="dialog-text">Read this code to the owner. They enter it in <strong>Devices &amp; access</strong> to approve this browser.</p>
           <div class="code-display" id="access-request-code">${code}</div>
@@ -2881,11 +2937,11 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       }))) {
       return;
     }
-    const signature = await signRoomClose(roomId, room.identity);
+    const closeBody = await roomCloseBody(roomId, room.identity);
     const res = await fetch(`${BASE}/api/rooms/${roomId}/close`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ signature }),
+      body: JSON.stringify(closeBody),
     });
     if (res.ok) {
       deleteRoomRecord(roomId);
@@ -3226,17 +3282,17 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
           return;
         }
         if (frame.event === 'term') {
-          const dec = await verifyAndDecrypt({ roomId, roomSecret, envelope: frame.data });
+          const dec = await openEnvelope(frame.data);
           if (dec && acceptEnvelope(dec, state.seenSignatures)) handleTermFrame(dec);
           return;
         }
         if (frame.event === 'screen') {
-          const dec = await verifyAndDecrypt({ roomId, roomSecret, envelope: frame.data });
+          const dec = await openEnvelope(frame.data);
           if (dec && acceptEnvelope(dec, state.seenSignatures)) handleScreenFrame(dec);
           return;
         }
         if (frame.event === 'message' || frame.event === 'presence') {
-          const dec = await verifyAndDecrypt({ roomId, roomSecret, envelope: frame.data });
+          const dec = await openEnvelope(frame.data);
           if (dec && acceptEnvelope(dec, state.seenSignatures)) handleDecrypted(dec, frame.event === 'presence');
         }
       } catch {

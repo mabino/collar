@@ -1,9 +1,6 @@
 #!/usr/bin/env node
-/**
- * collar.mjs — Zero-dependency E2EE agent client & MCP server for Collar.
- * Requires Node.js 20+.
- */
 
+// client/collar.src.mjs
 import {
   createCipheriv,
   createDecipheriv,
@@ -12,152 +9,1615 @@ import {
   createPublicKey,
   generateKeyPairSync,
   hkdfSync,
-  randomBytes,
+  randomBytes as randomBytes3,
   sign as cryptoSign,
-  verify as cryptoVerify,
-} from 'node:crypto';
-import { execFile, spawn } from 'node:child_process';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import readline from 'node:readline';
-import { fileURLToPath } from 'node:url';
+  verify as cryptoVerify
+} from "node:crypto";
+import { execFile, spawn } from "node:child_process";
 
-const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
-const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
+// node_modules/@noble/hashes/utils.js
+function isBytes(a) {
+  return a instanceof Uint8Array || ArrayBuffer.isView(a) && a.constructor.name === "Uint8Array" && "BYTES_PER_ELEMENT" in a && a.BYTES_PER_ELEMENT === 1;
+}
+var atitle = (title) => title ? `"${title}" ` : "";
+function anumber(n, title = "") {
+  if (typeof n !== "number")
+    throw new TypeError(atitle(title) + "expected number, got " + typeof n);
+  if (!Number.isSafeInteger(n) || n < 0)
+    throw new RangeError(atitle(title) + "expected integer >= 0, got " + n);
+  return n;
+}
+function abool(value, title = "") {
+  if (typeof value !== "boolean")
+    throw new TypeError(atitle(title) + "expected boolean, got type=" + typeof value);
+  return value;
+}
+function abytes(value, length, title = "") {
+  if (isBytes(value) && (length === void 0 || value.length === length))
+    return value;
+  if (length !== void 0)
+    anumber(length, "length");
+  const bytes = isBytes(value);
+  const ofLen = length !== void 0 ? ` of length ${length}` : "";
+  const got = bytes ? `length=${value.length}` : `type=${typeof value}`;
+  const message = atitle(title) + "expected Uint8Array" + ofLen + ", got " + got;
+  if (!bytes)
+    throw new TypeError(message);
+  throw new RangeError(message);
+}
+function ahash(h) {
+  if (typeof h !== "function" || typeof h.create !== "function")
+    throw new TypeError("expected hash wrapped by utils.createHasher");
+  anumber(h.outputLen);
+  anumber(h.blockLen);
+  if (h.outputLen < 1 || h.blockLen < 1)
+    throw new Error("hash blockLen / outputLen must be >= 1");
+}
+var aobject = (value, label) => {
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    throw new TypeError((label === "object" ? "" : `"${label}" `) + "expected object, got type=" + typeof value);
+};
+var aopts = (value, label) => {
+  aobject(value, label);
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null)
+    throw new TypeError(`"${label}" expected plain object`);
+  if (Object.hasOwn(value, "__proto__"))
+    throw new TypeError(`"${label}.__proto__" is not allowed`);
+};
+function aexists(instance, checkFinished = true) {
+  if (instance.destroyed)
+    throw new Error("hash was destroyed");
+  if (checkFinished && instance.finished)
+    throw new Error("digest() was already called");
+}
+function aoutput(out, instance) {
+  abytes(out, void 0, "output");
+  const min = instance.outputLen;
+  if (!(out.length >= min)) {
+    throw new RangeError('"output" expected length >= ' + min);
+  }
+}
+function u32(arr) {
+  return new Uint32Array(arr.buffer, arr.byteOffset, Math.floor(arr.byteLength / 4));
+}
+function clean(...arrays) {
+  for (let i = 0; i < arrays.length; i++) {
+    arrays[i].fill(0);
+  }
+}
+var isLE = /* @__PURE__ */ (() => new Uint8Array(new Uint32Array([287454020]).buffer)[0] === 68)();
+function byteSwap(word) {
+  return word << 24 & 4278190080 | word << 8 & 16711680 | word >>> 8 & 65280 | word >>> 24 & 255;
+}
+function byteSwap32(arr) {
+  for (let i = 0; i < arr.length; i++) {
+    arr[i] = byteSwap(arr[i]);
+  }
+  return arr;
+}
+var swap32IfBE = isLE ? (u) => u : byteSwap32;
+var hasHexBuiltin = /* @__PURE__ */ (() => (
+  // @ts-ignore
+  typeof Uint8Array.from([]).toHex === "function" && typeof Uint8Array.fromHex === "function"
+))();
+var hexes = /* @__PURE__ */ Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+function bytesToHex(bytes) {
+  abytes(bytes);
+  if (hasHexBuiltin)
+    return bytes.toHex();
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) {
+    hex += hexes[bytes[i]];
+  }
+  return hex;
+}
+function concatBytes(...arrays) {
+  let sum = 0;
+  for (let i = 0; i < arrays.length; i++) {
+    const a = arrays[i];
+    abytes(a);
+    sum += a.length;
+  }
+  const res = new Uint8Array(sum);
+  for (let i = 0, pad = 0; i < arrays.length; i++) {
+    const a = arrays[i];
+    res.set(a, pad);
+    pad += a.length;
+  }
+  return res;
+}
+function checkOpts(defaults, opts, title = "opts") {
+  aopts(defaults, "defaults");
+  if (opts !== void 0)
+    aopts(opts, title);
+  const merged = Object.assign(/* @__PURE__ */ Object.create(null), defaults, opts);
+  return merged;
+}
+function createHasher(hashCons, info = {}) {
+  if (typeof hashCons !== "function")
+    throw new TypeError('"hashCons" expected function, got type=' + typeof hashCons);
+  info = checkOpts({}, info, "info");
+  const hashC = (msg, opts) => hashCons(opts).update(msg).digest();
+  const tmp = hashCons(void 0);
+  hashC.outputLen = tmp.outputLen;
+  hashC.blockLen = tmp.blockLen;
+  hashC.canXOF = tmp.canXOF;
+  hashC.create = (opts) => hashCons(opts);
+  Object.assign(hashC, info);
+  return Object.freeze(hashC);
+}
+function randomBytes(bytesLength = 32) {
+  anumber(bytesLength, "bytesLength");
+  const cr = typeof globalThis === "object" ? globalThis.crypto : null;
+  if (typeof cr?.getRandomValues !== "function")
+    throw new Error("crypto.getRandomValues must be defined");
+  if (bytesLength > 65536)
+    throw new RangeError(`"bytesLength" expected <= 65536, got ${bytesLength}`);
+  return cr.getRandomValues(new Uint8Array(bytesLength));
+}
+var oidNist = (suffix) => ({
+  // Current NIST hashAlgs suffixes used here fit in one DER subidentifier octet.
+  // Larger suffix values would need base-128 OID encoding and a different length byte.
+  oid: Uint8Array.from([6, 9, 96, 134, 72, 1, 101, 3, 4, 2, suffix])
+});
 
-// ─── Base64url & Crypto Helpers ──────────────────────────────────────────────
+// node_modules/@noble/curves/utils.js
+/*! noble-curves - MIT License (c) 2022 Paul Miller (paulmillr.com) */
+function aobject2(value, title = "object") {
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    throw new TypeError(title === "object" ? "expected valid options object" : `"${title}" expected object, got type=${typeof value}`);
+  return value;
+}
+var atitle2 = (title) => title ? `"${title}" ` : "";
+function abool2(value, title = "") {
+  if (typeof value !== "boolean")
+    throw new TypeError(atitle2(title) + "expected boolean, got type=" + typeof value);
+  return value;
+}
+function validateObject(object, fields = {}, optFields = {}, title = "object") {
+  aobject2(object, title);
+  aobject2(fields, "fields");
+  aobject2(optFields, "optFields");
+  function checkField(fieldName, expectedType, isOpt) {
+    const label = title === "object" ? `param "${String(fieldName)}"` : `"${title}.${String(fieldName)}"`;
+    const val = object[fieldName];
+    if (!Object.hasOwn(object, fieldName) && (isOpt ? val !== void 0 : expectedType !== "function")) {
+      throw new TypeError(`${label} is invalid: expected own property`);
+    }
+    if (isOpt && val === void 0)
+      return;
+    const current = typeof val;
+    if (current !== expectedType || val === null)
+      throw new TypeError(`${label} is invalid: expected ${expectedType}, got ${current}`);
+  }
+  const iter = (f, isOpt) => Object.entries(f).forEach(([k, v]) => checkField(k, v, isOpt));
+  iter(fields, false);
+  iter(optFields, true);
+}
 
+// node_modules/@noble/hashes/_u64.js
+var U32_MASK64 = /* @__PURE__ */ (() => BigInt(2 ** 32 - 1))();
+var _32n = /* @__PURE__ */ BigInt(32);
+function fromBig(n, le = false) {
+  if (le)
+    return { h: Number(n & U32_MASK64), l: Number(n >> _32n & U32_MASK64) };
+  return { h: Number(n >> _32n & U32_MASK64) | 0, l: Number(n & U32_MASK64) | 0 };
+}
+function split(lst, le = false) {
+  const len = lst.length;
+  let Ah = new Uint32Array(len);
+  let Al = new Uint32Array(len);
+  for (let i = 0; i < len; i++) {
+    const { h, l } = fromBig(lst[i], le);
+    [Ah[i], Al[i]] = [h, l];
+  }
+  return [Ah, Al];
+}
+
+// node_modules/@noble/hashes/sha3.js
+var _0n = BigInt(0);
+var _1n = BigInt(1);
+var _2n = BigInt(2);
+var _7n = BigInt(7);
+var _256n = BigInt(256);
+var _0x71n = BigInt(113);
+var SHA3_PI = [];
+var SHA3_ROTL = [];
+var _SHA3_IOTA = [];
+for (let round = 0, R = _1n, x = 1, y = 0; round < 24; round++) {
+  [x, y] = [y, (2 * x + 3 * y) % 5];
+  SHA3_PI.push(2 * (5 * y + x));
+  SHA3_ROTL.push((round + 1) * (round + 2) / 2 % 64);
+  let t = _0n;
+  for (let j = 0; j < 7; j++) {
+    R = (R << _1n ^ (R >> _7n) * _0x71n) % _256n;
+    if (R & _2n)
+      t ^= _1n << (_1n << BigInt(j)) - _1n;
+  }
+  _SHA3_IOTA.push(t);
+}
+var IOTAS = split(_SHA3_IOTA, true);
+var SHA3_IOTA_H = IOTAS[0];
+var SHA3_IOTA_L = IOTAS[1];
+var rotlSH = (h, l, s) => h << s | l >>> 32 - s;
+var rotlSL = (h, l, s) => l << s | h >>> 32 - s;
+var rotlBH = (h, l, s) => l << s - 32 | h >>> 64 - s;
+var rotlBL = (h, l, s) => h << s - 32 | l >>> 64 - s;
+var rotlH = (h, l, s) => s > 32 ? rotlBH(h, l, s) : rotlSH(h, l, s);
+var rotlL = (h, l, s) => s > 32 ? rotlBL(h, l, s) : rotlSL(h, l, s);
+var B = new Uint32Array(5 * 2);
+function keccakP(s, rounds = 24) {
+  if (!(s instanceof Uint32Array))
+    throw new TypeError('"s" expected Uint32Array(50), got type=' + typeof s);
+  if (s.length !== 50)
+    throw new RangeError('"s" expected Uint32Array(50), got length=' + s.length);
+  anumber(rounds, "rounds");
+  if (rounds < 1 || rounds > 24)
+    throw new Error('"rounds" expected integer 1..24');
+  for (let round = 24 - rounds; round < 24; round++) {
+    for (let x = 0; x < 10; x++)
+      B[x] = s[x] ^ s[x + 10] ^ s[x + 20] ^ s[x + 30] ^ s[x + 40];
+    for (let x = 0; x < 10; x += 2) {
+      const idx1 = (x + 8) % 10;
+      const idx0 = (x + 2) % 10;
+      const B0 = B[idx0];
+      const B1 = B[idx0 + 1];
+      const Th = rotlH(B0, B1, 1) ^ B[idx1];
+      const Tl = rotlL(B0, B1, 1) ^ B[idx1 + 1];
+      for (let y = 0; y < 50; y += 10) {
+        s[x + y] ^= Th;
+        s[x + y + 1] ^= Tl;
+      }
+    }
+    let curH = s[2];
+    let curL = s[3];
+    for (let t = 0; t < 24; t++) {
+      const shift = SHA3_ROTL[t];
+      const Th = rotlH(curH, curL, shift);
+      const Tl = rotlL(curH, curL, shift);
+      const PI = SHA3_PI[t];
+      curH = s[PI];
+      curL = s[PI + 1];
+      s[PI] = Th;
+      s[PI + 1] = Tl;
+    }
+    for (let y = 0; y < 50; y += 10) {
+      const b0 = s[y], b1 = s[y + 1], b2 = s[y + 2], b3 = s[y + 3];
+      s[y] ^= ~s[y + 2] & s[y + 4];
+      s[y + 1] ^= ~s[y + 3] & s[y + 5];
+      s[y + 2] ^= ~s[y + 4] & s[y + 6];
+      s[y + 3] ^= ~s[y + 5] & s[y + 7];
+      s[y + 4] ^= ~s[y + 6] & s[y + 8];
+      s[y + 5] ^= ~s[y + 7] & s[y + 9];
+      s[y + 6] ^= ~s[y + 8] & b0;
+      s[y + 7] ^= ~s[y + 9] & b1;
+      s[y + 8] ^= ~b0 & b2;
+      s[y + 9] ^= ~b1 & b3;
+    }
+    s[0] ^= SHA3_IOTA_H[round];
+    s[1] ^= SHA3_IOTA_L[round];
+  }
+  clean(B);
+}
+var Keccak = class _Keccak {
+  state;
+  pos = 0;
+  posOut = 0;
+  finished = false;
+  state32;
+  destroyed = false;
+  blockLen;
+  suffix;
+  outputLen;
+  canXOF;
+  enableXOF = false;
+  rounds;
+  // NOTE: we accept arguments in bytes instead of bits here.
+  constructor(blockLen, suffix, outputLen, enableXOF = false, rounds = 24) {
+    anumber(blockLen, "blockLen");
+    anumber(suffix, "suffix");
+    anumber(rounds, "rounds");
+    abool(enableXOF, "enableXOF");
+    this.blockLen = blockLen;
+    this.suffix = suffix;
+    this.outputLen = outputLen;
+    this.enableXOF = enableXOF;
+    this.canXOF = enableXOF;
+    this.rounds = rounds;
+    anumber(outputLen, "outputLen");
+    if (!(0 < blockLen && blockLen < 200))
+      throw new Error('"blockLen" must be 1..199');
+    this.state = new Uint8Array(200);
+    this.state32 = u32(this.state);
+  }
+  clone() {
+    return this._cloneInto();
+  }
+  keccak() {
+    swap32IfBE(this.state32);
+    keccakP(this.state32, this.rounds);
+    swap32IfBE(this.state32);
+    this.posOut = 0;
+    this.pos = 0;
+  }
+  update(data) {
+    aexists(this);
+    abytes(data);
+    const { blockLen, state, state32 } = this;
+    const len = data.length;
+    const canUseU32 = blockLen % 4 === 0 && data.byteOffset % 4 === 0;
+    const blockLen32 = blockLen / 4;
+    const data32 = canUseU32 && len >= blockLen ? u32(data) : void 0;
+    for (let pos = 0; pos < len; ) {
+      if (data32 !== void 0 && this.pos === 0 && pos % 4 === 0 && len - pos >= blockLen) {
+        for (let i = 0, o = pos / 4; i < blockLen32; i++)
+          state32[i] ^= data32[o + i];
+        pos += blockLen;
+        this.pos = blockLen;
+        this.keccak();
+        continue;
+      }
+      const take = Math.min(blockLen - this.pos, len - pos);
+      for (let i = 0; i < take; i++)
+        state[this.pos++] ^= data[pos++];
+      if (this.pos === blockLen)
+        this.keccak();
+    }
+    return this;
+  }
+  finish() {
+    if (this.finished)
+      return;
+    this.finished = true;
+    const { state, suffix, pos, blockLen } = this;
+    state[pos] ^= suffix;
+    if ((suffix & 128) !== 0 && pos === blockLen - 1)
+      this.keccak();
+    state[blockLen - 1] ^= 128;
+    this.keccak();
+  }
+  writeInto(out) {
+    aexists(this, false);
+    abytes(out);
+    this.finish();
+    const bufferOut = this.state;
+    const { blockLen } = this;
+    for (let pos = 0, len = out.length; pos < len; ) {
+      if (this.posOut >= blockLen)
+        this.keccak();
+      const take = Math.min(blockLen - this.posOut, len - pos);
+      out.set(bufferOut.subarray(this.posOut, this.posOut + take), pos);
+      this.posOut += take;
+      pos += take;
+    }
+    return out;
+  }
+  xofInto(out) {
+    if (!this.enableXOF)
+      throw new Error("XOF is not enabled");
+    return this.writeInto(out);
+  }
+  xof(bytes) {
+    anumber(bytes);
+    return this.xofInto(new Uint8Array(bytes));
+  }
+  digestInto(out) {
+    aoutput(out, this);
+    if (this.finished)
+      throw new Error("digest() was already called");
+    this.writeInto(out.length === this.outputLen ? out : out.subarray(0, this.outputLen));
+    this.destroy();
+  }
+  digest() {
+    const out = new Uint8Array(this.outputLen);
+    this.digestInto(out);
+    return out;
+  }
+  destroy() {
+    this.destroyed = true;
+    clean(this.state);
+  }
+  _cloneInto(to) {
+    const { blockLen, suffix, outputLen, rounds, enableXOF } = this;
+    to ||= new _Keccak(blockLen, suffix, outputLen, enableXOF, rounds);
+    to.blockLen = blockLen;
+    to.state32.set(this.state32);
+    to.pos = this.pos;
+    to.posOut = this.posOut;
+    to.finished = this.finished;
+    to.rounds = rounds;
+    to.suffix = suffix;
+    to.outputLen = outputLen;
+    to.enableXOF = enableXOF;
+    to.canXOF = this.canXOF;
+    to.destroyed = this.destroyed;
+    return to;
+  }
+};
+var genShake = (suffix, blockLen, outputLen, info = {}) => createHasher((opts = {}) => {
+  opts = checkOpts({}, opts);
+  return new Keccak(blockLen, suffix, opts.dkLen === void 0 ? outputLen : opts.dkLen, true);
+}, info);
+var shake128 = /* @__PURE__ */ genShake(31, 168, 16, /* @__PURE__ */ oidNist(11));
+var shake256 = /* @__PURE__ */ genShake(31, 136, 32, /* @__PURE__ */ oidNist(12));
+
+// node_modules/@noble/curves/abstract/fft.js
+function checkU32(n, title = "n") {
+  if (typeof n !== "number")
+    throw new TypeError(`wrong u32 integer "${title}": expected number, got type=${typeof n}`);
+  if (!Number.isSafeInteger(n) || n < 0 || n > 4294967295)
+    throw new RangeError(`wrong u32 integer "${title}": expected 0..4294967295, got ${n}`);
+  return n;
+}
+function isPowerOfTwo(x) {
+  checkU32(x, "x");
+  return (x & x - 1) === 0 && x !== 0;
+}
+function reverseBits(n, bits) {
+  checkU32(n);
+  if (typeof bits !== "number")
+    throw new TypeError('"bits" expected number, got type=' + typeof bits);
+  if (!Number.isSafeInteger(bits) || bits < 0 || bits > 32)
+    throw new Error(`expected integer 0 <= bits <= 32, got ${bits}`);
+  let reversed = 0;
+  for (let i = 0; i < bits; i++, n >>>= 1)
+    reversed = reversed << 1 | n & 1;
+  return reversed >>> 0;
+}
+function log2(n) {
+  checkU32(n);
+  return 31 - Math.clz32(n);
+}
+function bitReversalInplace(values) {
+  if (!values || typeof values !== "object" || typeof values.length !== "number")
+    throw new TypeError('"values" expected array-like, got type=' + typeof values);
+  const n = values.length;
+  if (!isPowerOfTwo(n))
+    throw new Error("expected positive power-of-two length, got " + n);
+  const bits = log2(n);
+  for (let i = 0; i < n; i++) {
+    const j = reverseBits(i, bits);
+    if (i < j) {
+      const tmp = values[i];
+      values[i] = values[j];
+      values[j] = tmp;
+    }
+  }
+  return values;
+}
+var FFTCore = (F2, coreOpts) => {
+  validateObject(coreOpts, { N: "number", roots: "object", dit: "boolean" }, { invertButterflies: "boolean", skipStages: "number", brp: "boolean" }, "coreOpts");
+  const { N: N2, roots, dit, invertButterflies = false, skipStages = 0, brp = true } = coreOpts;
+  checkU32(N2, "coreOpts.N");
+  const bits = log2(N2);
+  if (!isPowerOfTwo(N2))
+    throw new Error("FFT: Polynomial size should be power of two");
+  checkU32(skipStages, "coreOpts.skipStages");
+  const maxSkipStages = bits === 0 ? 0 : bits - 1;
+  if (skipStages > maxSkipStages)
+    throw new Error(`FFT: wrong skipStages: expected 0 <= skipStages <= ${maxSkipStages}`);
+  if (roots.length !== N2)
+    throw new Error(`FFT: wrong roots length: expected ${N2}, got ${roots.length}`);
+  const isDit = dit !== invertButterflies;
+  return (values) => {
+    if (values.length !== N2)
+      throw new Error("FFT: wrong Polynomial length");
+    if (dit && brp)
+      bitReversalInplace(values);
+    for (let i = 0, g = 1; i < bits - skipStages; i++) {
+      const s = dit ? i + 1 + skipStages : bits - i;
+      const m = 1 << s;
+      const m2 = m >> 1;
+      const stride = N2 >> s;
+      for (let k = 0; k < N2; k += m) {
+        for (let j = 0, grp = g++; j < m2; j++) {
+          const rootPos = invertButterflies ? dit ? N2 - grp : grp : j * stride;
+          const i0 = k + j;
+          const i1 = k + j + m2;
+          const omega = roots[rootPos];
+          const b = values[i1];
+          const a = values[i0];
+          if (isDit) {
+            const t = F2.mul(b, omega);
+            values[i0] = F2.add(a, t);
+            values[i1] = F2.sub(a, t);
+          } else if (invertButterflies) {
+            values[i0] = F2.add(b, a);
+            values[i1] = F2.mul(F2.sub(b, a), omega);
+          } else {
+            values[i0] = F2.add(a, b);
+            values[i1] = F2.mul(F2.sub(a, b), omega);
+          }
+        }
+      }
+    }
+    if (!dit && brp)
+      bitReversalInplace(values);
+    return values;
+  };
+};
+
+// node_modules/@noble/post-quantum/utils.js
+/*! noble-post-quantum - MIT License (c) 2024 Paul Miller (paulmillr.com) */
+var abytesDoc = abytes;
+var randomBytes2 = randomBytes;
+function aarray2(item, title, inner = () => {
+}) {
+  if (!Array.isArray(item))
+    throw new TypeError(`"${title}" expected array, got type=${typeof item}`);
+  for (let i = 0; i < item.length; i++)
+    inner(item[i], `${title}[${i}]`);
+  return item;
+}
+function aobject3(value, title = "object") {
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    throw new TypeError(title === "object" ? "expected valid options object" : `"${title}" expected object, got type=${typeof value}`);
+  return value;
+}
+function equalBytes(a, b) {
+  a = abytes(a);
+  b = abytes(b);
+  if (a.length !== b.length)
+    return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++)
+    diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+function validateOpts(opts) {
+  if (isBytes(opts))
+    throw new TypeError('"opts" expected object, got Uint8Array');
+  aobject3(opts, "opts");
+  const proto = Object.getPrototypeOf(opts);
+  if (proto !== null && proto !== Object.prototype)
+    throw new TypeError('"opts" expected a plain object');
+}
+var VER_OPT_KEYS = /* @__PURE__ */ Object.freeze([
+  "context"
+]);
+var SIG_OPT_KEYS = /* @__PURE__ */ Object.freeze([
+  "context",
+  "extraEntropy"
+]);
+function checkOptKeys(opts, allowed) {
+  validateOpts(opts);
+  const normalized = Object.assign(/* @__PURE__ */ Object.create(null), opts);
+  for (const [k, v] of Object.entries(normalized)) {
+    if (v === void 0)
+      continue;
+    if (!allowed.includes(k))
+      throw new TypeError('unexpected option "' + String(k) + '"; expected one of: ' + allowed.join(", "));
+  }
+  return Object.freeze(normalized);
+}
+function validateVerOpts(opts, allowed = VER_OPT_KEYS) {
+  const normalized = checkOptKeys(opts, allowed);
+  if (normalized.context !== void 0)
+    abytes(normalized.context, void 0, "opts.context");
+  return normalized;
+}
+function validateSigOpts(opts, allowed = SIG_OPT_KEYS) {
+  const normalized = checkOptKeys(opts, allowed);
+  if (normalized.context !== void 0)
+    abytes(normalized.context, void 0, "opts.context");
+  if (normalized.extraEntropy !== false && normalized.extraEntropy !== void 0)
+    abytes(normalized.extraEntropy, void 0, "opts.extraEntropy");
+  return normalized;
+}
+function splitCoder(label, ...lengths) {
+  const getLength = (c) => typeof c === "number" ? c : c.bytesLen;
+  const bytesLen = lengths.reduce((sum, a) => sum + getLength(a), 0);
+  return {
+    bytesLen,
+    encode: (bufs) => {
+      const res = new Uint8Array(bytesLen);
+      for (let i = 0, pos = 0; i < lengths.length; i++) {
+        const c = lengths[i];
+        const l = getLength(c);
+        const b = typeof c === "number" ? bufs[i] : c.encode(bufs[i]);
+        abytes(b, l, label);
+        res.set(b, pos);
+        if (typeof c !== "number")
+          b.fill(0);
+        pos += l;
+      }
+      return res;
+    },
+    decode: (buf) => {
+      abytes(buf, bytesLen, label);
+      const res = [];
+      for (const c of lengths) {
+        const l = getLength(c);
+        const b = buf.subarray(0, l);
+        res.push(typeof c === "number" ? b : c.decode(b));
+        buf = buf.subarray(l);
+      }
+      return res;
+    }
+  };
+}
+function vecCoder(c, vecLen) {
+  const coder = c;
+  const bytesLen = vecLen * coder.bytesLen;
+  return {
+    bytesLen,
+    encode: (u) => {
+      const uArr = aarray2(u, "u");
+      if (uArr.length !== vecLen)
+        throw new RangeError(`vecCoder.encode: wrong length=${uArr.length}. Expected: ${vecLen}`);
+      const res = new Uint8Array(bytesLen);
+      for (let i = 0, pos = 0; i < uArr.length; i++) {
+        const b = coder.encode(uArr[i]);
+        res.set(b, pos);
+        b.fill(0);
+        pos += b.length;
+      }
+      return res;
+    },
+    decode: (a) => {
+      abytes(a, bytesLen);
+      const r = [];
+      for (let i = 0; i < a.length; i += coder.bytesLen)
+        r.push(coder.decode(a.subarray(i, i + coder.bytesLen)));
+      return r;
+    }
+  };
+}
+function cleanBytes(...list) {
+  for (const t of list) {
+    if (Array.isArray(t))
+      for (const b of t)
+        b.fill(0);
+    else
+      t.fill(0);
+  }
+}
+function getMask(bits) {
+  anumber(bits, "bits");
+  if (bits > 32)
+    throw new RangeError('"bits" expected <= 32, got ' + bits);
+  return bits === 32 ? 4294967295 : ~(-1 << bits) >>> 0;
+}
+var EMPTY = /* @__PURE__ */ Uint8Array.of();
+function getMessage(msg, ctx = EMPTY) {
+  abytes(msg, void 0, "msg");
+  abytes(ctx, void 0, "ctx");
+  if (ctx.length > 255)
+    throw new RangeError("context should be 255 bytes or less");
+  return concatBytes(new Uint8Array([0, ctx.length]), ctx, msg);
+}
+var oidNistP = /* @__PURE__ */ Uint8Array.from([6, 9, 96, 134, 72, 1, 101, 3, 4, 2]);
+var XOF_OID_OUTPUT_LEN = /* @__PURE__ */ (() => ({
+  "060960864801650304020b": 32,
+  // id-shake128, SHAKE128(M, 256)
+  "060960864801650304020c": 64
+  // id-shake256, SHAKE256(M, 512)
+}))();
+function checkHash(hash, requiredStrength = 0) {
+  if (typeof hash !== "function" || typeof hash.create !== "function")
+    throw new TypeError('"hash" expected hash function, got type=' + typeof hash);
+  ahash(hash);
+  anumber(requiredStrength, "requiredStrength");
+  const oid = hash.oid;
+  abytes(oid, void 0, "hash.oid");
+  if (!equalBytes(oid.subarray(0, 10), oidNistP))
+    throw new Error('"hash.oid" is invalid: expected NIST hash');
+  const xofLen = XOF_OID_OUTPUT_LEN[bytesToHex(oid)];
+  if (xofLen !== void 0 && hash.outputLen !== xofLen) {
+    throw new Error("Pre-hash XOF output length must be " + xofLen + " bytes for this OID, got: " + hash.outputLen);
+  }
+  const collisionResistance = hash.outputLen * 8 / 2;
+  if (requiredStrength > collisionResistance) {
+    throw new Error("Pre-hash security strength too low: " + collisionResistance + ", required: " + requiredStrength);
+  }
+}
+function getMessagePrehash(hash, msg, ctx = EMPTY) {
+  checkHash(hash);
+  abytes(msg, void 0, "msg");
+  abytes(ctx, void 0, "ctx");
+  if (ctx.length > 255)
+    throw new RangeError("context should be 255 bytes or less");
+  const hashed = hash(msg);
+  return concatBytes(new Uint8Array([1, ctx.length]), ctx, hash.oid, hashed);
+}
+
+// node_modules/@noble/post-quantum/_crystals.js
+/*! noble-post-quantum - MIT License (c) 2024 Paul Miller (paulmillr.com) */
+var genCrystals = (opts) => {
+  const { newPoly: newPoly2, N: N2, Q: Q2, F: F2, ROOT_OF_UNITY: ROOT_OF_UNITY2, brvBits, isKyber } = opts;
+  const mod = (a, modulo = Q2) => {
+    const result = a % modulo | 0;
+    return (result >= 0 ? result | 0 : modulo + result | 0) | 0;
+  };
+  const smod = (a, modulo = Q2) => {
+    const r = mod(a, modulo) | 0;
+    return (r > modulo >> 1 ? r - modulo | 0 : r) | 0;
+  };
+  function getZettas() {
+    const out = newPoly2(N2);
+    for (let i = 0; i < N2; i++) {
+      const b = reverseBits(i, brvBits);
+      const p = BigInt(ROOT_OF_UNITY2) ** BigInt(b) % BigInt(Q2);
+      out[i] = Number(p) | 0;
+    }
+    return out;
+  }
+  const nttZetas = getZettas();
+  const inv = (_a) => {
+    throw new Error("not implemented");
+  };
+  const field = isKyber ? {
+    add: (a, b) => {
+      const r = a + b | 0;
+      return r >= Q2 ? r - Q2 | 0 : r;
+    },
+    sub: (a, b) => {
+      const r = a - b | 0;
+      return r < 0 ? r + Q2 | 0 : r;
+    },
+    mul: (a, b) => mod((a | 0) * (b | 0)) | 0,
+    inv
+  } : {
+    add: (a, b) => mod((a | 0) + (b | 0)) | 0,
+    sub: (a, b) => mod((a | 0) - (b | 0)) | 0,
+    mul: (a, b) => mod((a | 0) * (b | 0)) | 0,
+    inv
+  };
+  const nttOpts = {
+    N: N2,
+    roots: nttZetas,
+    invertButterflies: true,
+    skipStages: isKyber ? 1 : 0,
+    brp: false
+  };
+  const dif = FFTCore(field, { dit: false, ...nttOpts });
+  const dit = FFTCore(field, { dit: true, ...nttOpts });
+  const NTT = {
+    encode: (r) => {
+      return dif(r);
+    },
+    decode: (r) => {
+      dit(r);
+      for (let i = 0; i < r.length; i++)
+        r[i] = mod(F2 * r[i]);
+      return r;
+    }
+  };
+  const bitsCoder = (d, c) => {
+    for (let i = 0, bufLen = 0; i < N2; i++) {
+      bufLen += d;
+      if (bufLen > 32)
+        getMask(bufLen);
+      bufLen %= 8;
+    }
+    const mask = getMask(d);
+    const bytesLen = d * (N2 / 8);
+    return {
+      bytesLen,
+      encode: (poly_) => {
+        const poly = poly_;
+        const r = new Uint8Array(bytesLen);
+        for (let i = 0, buf = 0, bufLen = 0, pos = 0; i < poly.length; i++) {
+          buf |= (c.encode(poly[i]) & mask) << bufLen;
+          bufLen += d;
+          for (; bufLen >= 8; bufLen -= 8, buf >>= 8)
+            r[pos++] = buf & 255;
+        }
+        return r;
+      },
+      decode: (bytes) => {
+        const r = newPoly2(N2);
+        for (let i = 0, buf = 0, bufLen = 0, pos = 0; i < bytes.length; i++) {
+          buf |= bytes[i] << bufLen;
+          bufLen += 8;
+          for (; bufLen >= d; bufLen -= d, buf >>= d)
+            r[pos++] = c.decode(buf & mask);
+        }
+        return r;
+      }
+    };
+  };
+  return {
+    mod,
+    smod,
+    nttZetas,
+    NTT: {
+      encode: (r) => NTT.encode(r),
+      decode: (r) => NTT.decode(r)
+    },
+    bitsCoder
+  };
+};
+var createXofShake = (shake) => (seed, blockLen) => {
+  if (!blockLen)
+    blockLen = shake.blockLen;
+  const _seed = new Uint8Array(seed.length + 2);
+  _seed.set(seed);
+  const seedLen = seed.length;
+  const buf = new Uint8Array(blockLen);
+  let h = shake.create({});
+  let calls = 0;
+  let xofs = 0;
+  return {
+    stats: () => ({ calls, xofs }),
+    get: (x, y) => {
+      _seed[seedLen + 0] = x;
+      _seed[seedLen + 1] = y;
+      h.destroy();
+      h = shake.create({}).update(_seed);
+      calls++;
+      return () => {
+        xofs++;
+        return h.xofInto(buf);
+      };
+    },
+    clean: () => {
+      h.destroy();
+      cleanBytes(buf, _seed);
+    }
+  };
+};
+var XOF128 = /* @__PURE__ */ createXofShake(shake128);
+var XOF256 = /* @__PURE__ */ createXofShake(shake256);
+
+// node_modules/@noble/post-quantum/ml-dsa.js
+/*! noble-post-quantum - MIT License (c) 2024 Paul Miller (paulmillr.com) */
+var INTERNAL_SIG_OPT_KEYS = /* @__PURE__ */ Object.freeze([
+  "extraEntropy",
+  "externalMu"
+]);
+var INTERNAL_VER_OPT_KEYS = /* @__PURE__ */ Object.freeze(["externalMu"]);
+function validateInternalOpts(opts, allowed) {
+  const normalized = checkOptKeys(opts, allowed);
+  if (normalized.externalMu !== void 0)
+    abool2(normalized.externalMu, "opts.externalMu");
+  return normalized;
+}
+var N = 256;
+var Q = 8380417;
+var ROOT_OF_UNITY = 1753;
+var F = 8347681;
+var D = 13;
+var GAMMA2_1 = Math.floor((Q - 1) / 88) | 0;
+var GAMMA2_2 = Math.floor((Q - 1) / 32) | 0;
+var PARAMS = /* @__PURE__ */ (() => Object.freeze({
+  2: Object.freeze({
+    K: 4,
+    L: 4,
+    D,
+    GAMMA1: 2 ** 17,
+    GAMMA2: GAMMA2_1,
+    TAU: 39,
+    ETA: 2,
+    OMEGA: 80
+  }),
+  3: Object.freeze({
+    K: 6,
+    L: 5,
+    D,
+    GAMMA1: 2 ** 19,
+    GAMMA2: GAMMA2_2,
+    TAU: 49,
+    ETA: 4,
+    OMEGA: 55
+  }),
+  5: Object.freeze({
+    K: 8,
+    L: 7,
+    D,
+    GAMMA1: 2 ** 19,
+    GAMMA2: GAMMA2_2,
+    TAU: 60,
+    ETA: 2,
+    OMEGA: 75
+  })
+}))();
+var newPoly = (n) => new Int32Array(n);
+var crystals = /* @__PURE__ */ genCrystals({
+  N,
+  Q,
+  F,
+  ROOT_OF_UNITY,
+  newPoly,
+  isKyber: false,
+  brvBits: 8
+});
+var id = (n) => n;
+var polyCoder = (d, compress = id, verify = id) => crystals.bitsCoder(d, {
+  encode: (i) => compress(verify(i)),
+  decode: (i) => verify(compress(i))
+});
+var polyAdd = (a_, b_) => {
+  const a = a_;
+  const b = b_;
+  for (let i = 0; i < a.length; i++)
+    a[i] = crystals.mod(a[i] + b[i]);
+  return a;
+};
+var polySub = (a_, b_) => {
+  const a = a_;
+  const b = b_;
+  for (let i = 0; i < a.length; i++)
+    a[i] = crystals.mod(a[i] - b[i]);
+  return a;
+};
+var polyShiftl = (p_) => {
+  const p = p_;
+  for (let i = 0; i < N; i++)
+    p[i] <<= D;
+  return p;
+};
+var polyChknorm = (p_, B2) => {
+  const p = p_;
+  for (let i = 0; i < N; i++)
+    if (Math.abs(crystals.smod(p[i])) >= B2)
+      return true;
+  return false;
+};
+var MultiplyNTTs = (a_, b_) => {
+  const a = a_;
+  const b = b_;
+  const c = newPoly(N);
+  for (let i = 0; i < a.length; i++)
+    c[i] = crystals.mod(a[i] * b[i]);
+  return c;
+};
+function RejNTTPoly(xof_) {
+  const xof = xof_;
+  const r = newPoly(N);
+  for (let j = 0; j < N; ) {
+    const b = xof();
+    if (b.length % 3)
+      throw new Error("RejNTTPoly: unaligned block");
+    for (let i = 0; j < N && i <= b.length - 3; i += 3) {
+      const t = (b[i + 0] | b[i + 1] << 8 | b[i + 2] << 16) & 8388607;
+      if (t < Q)
+        r[j++] = t;
+    }
+  }
+  return r;
+}
+function getDilithium(opts_) {
+  const opts = opts_;
+  const { K, L, GAMMA1, GAMMA2, TAU, ETA, OMEGA } = opts;
+  const { CRH_BYTES, TR_BYTES, C_TILDE_BYTES, XOF128: XOF1282, XOF256: XOF2562, securityLevel } = opts;
+  if (![2, 4].includes(ETA))
+    throw new Error("Wrong ETA");
+  if (![1 << 17, 1 << 19].includes(GAMMA1))
+    throw new Error("Wrong GAMMA1");
+  if (![GAMMA2_1, GAMMA2_2].includes(GAMMA2))
+    throw new Error("Wrong GAMMA2");
+  const BETA = TAU * ETA;
+  const decompose = (r) => {
+    const rPlus = crystals.mod(r);
+    const r0 = crystals.smod(rPlus, 2 * GAMMA2) | 0;
+    if (rPlus - r0 === Q - 1)
+      return { r1: 0 | 0, r0: r0 - 1 | 0 };
+    const r1 = Math.floor((rPlus - r0) / (2 * GAMMA2)) | 0;
+    return { r1, r0 };
+  };
+  const HighBits = (r) => decompose(r).r1;
+  const LowBits = (r) => decompose(r).r0;
+  const MakeHint = (z, r) => {
+    const res0 = z <= GAMMA2 || z > Q - GAMMA2 || z === Q - GAMMA2 && r === 0 ? 0 : 1;
+    return res0;
+  };
+  const HINT_M = Math.floor((Q - 1) / (2 * GAMMA2));
+  const UseHint = (h, r) => {
+    const { r1, r0 } = decompose(r);
+    if (h === 1)
+      return r0 > 0 ? crystals.mod(r1 + 1, HINT_M) | 0 : crystals.mod(r1 - 1, HINT_M) | 0;
+    return r1 | 0;
+  };
+  const Power2Round = (r) => {
+    const rPlus = crystals.mod(r);
+    const r0 = crystals.smod(rPlus, 2 ** D) | 0;
+    return { r1: Math.floor((rPlus - r0) / 2 ** D) | 0, r0 };
+  };
+  const hintCoder = {
+    bytesLen: OMEGA + K,
+    encode: (h_) => {
+      const h = h_;
+      if (h === false)
+        throw new Error("hint.encode: hint is false");
+      const res = new Uint8Array(OMEGA + K);
+      for (let i = 0, k = 0; i < K; i++) {
+        for (let j = 0; j < N; j++)
+          if (h[i][j] !== 0)
+            res[k++] = j;
+        res[OMEGA + i] = k;
+      }
+      return res;
+    },
+    decode: (buf) => {
+      const h = [];
+      let k = 0;
+      for (let i = 0; i < K; i++) {
+        const hi = newPoly(N);
+        if (buf[OMEGA + i] < k || buf[OMEGA + i] > OMEGA)
+          return false;
+        for (let j = k; j < buf[OMEGA + i]; j++) {
+          if (j > k && buf[j] <= buf[j - 1])
+            return false;
+          hi[buf[j]] = 1;
+        }
+        k = buf[OMEGA + i];
+        h.push(hi);
+      }
+      for (let j = k; j < OMEGA; j++)
+        if (buf[j] !== 0)
+          return false;
+      return h;
+    }
+  };
+  const ETACoder = polyCoder(ETA === 2 ? 3 : 4, (i) => ETA - i, (i) => {
+    if (!(-ETA <= i && i <= ETA))
+      throw new Error(`malformed key s1/s3 ${i} outside of ETA range [${-ETA}, ${ETA}]`);
+    return i;
+  });
+  const T0Coder = polyCoder(13, (i) => (1 << D - 1) - i);
+  const T1Coder = polyCoder(10);
+  const ZCoder = polyCoder(GAMMA1 === 1 << 17 ? 18 : 20, (i) => crystals.smod(GAMMA1 - i));
+  const W1Coder = polyCoder(GAMMA2 === GAMMA2_1 ? 6 : 4);
+  const W1Vec = vecCoder(W1Coder, K);
+  const publicCoder = splitCoder("publicKey", 32, vecCoder(T1Coder, K));
+  const secretCoder = splitCoder("secretKey", 32, 32, TR_BYTES, vecCoder(ETACoder, L), vecCoder(ETACoder, K), vecCoder(T0Coder, K));
+  const sigCoder = splitCoder("signature", C_TILDE_BYTES, vecCoder(ZCoder, L), hintCoder);
+  const CoefFromHalfByte = ETA === 2 ? (n) => n < 15 ? 2 - n % 5 : false : (n) => n < 9 ? 4 - n : false;
+  function RejBoundedPoly(xof_) {
+    const xof = xof_;
+    const r = newPoly(N);
+    for (let j = 0; j < N; ) {
+      const b = xof();
+      for (let i = 0; j < N && i < b.length; i += 1) {
+        const d1 = CoefFromHalfByte(b[i] & 15);
+        const d2 = CoefFromHalfByte(b[i] >> 4 & 15);
+        if (d1 !== false)
+          r[j++] = d1;
+        if (j < N && d2 !== false)
+          r[j++] = d2;
+      }
+    }
+    return r;
+  }
+  const SampleInBall = (seed) => {
+    const pre = newPoly(N);
+    const s = shake256.create({}).update(seed);
+    const buf = new Uint8Array(shake256.blockLen);
+    s.xofInto(buf);
+    const masks = buf.slice(0, 8);
+    for (let i = N - TAU, pos = 8, maskPos = 0, maskBit = 0; i < N; i++) {
+      let b = i + 1;
+      for (; b > i; ) {
+        b = buf[pos++];
+        if (pos < shake256.blockLen)
+          continue;
+        s.xofInto(buf);
+        pos = 0;
+      }
+      pre[i] = pre[b];
+      pre[b] = 1 - ((masks[maskPos] >> maskBit++ & 1) << 1);
+      if (maskBit >= 8) {
+        maskPos++;
+        maskBit = 0;
+      }
+    }
+    return pre;
+  };
+  const polyPowerRound = (p_) => {
+    const p = p_;
+    const res0 = newPoly(N);
+    const res1 = newPoly(N);
+    for (let i = 0; i < p.length; i++) {
+      const { r0, r1 } = Power2Round(p[i]);
+      res0[i] = r0;
+      res1[i] = r1;
+    }
+    return { r0: res0, r1: res1 };
+  };
+  const polyUseHint = (u_, h_) => {
+    const u = u_;
+    const h = h_;
+    for (let i = 0; i < N; i++)
+      u[i] = UseHint(h[i], u[i]);
+    return u;
+  };
+  const polyMakeHint = (a_, b_) => {
+    const a = a_;
+    const b = b_;
+    const v = newPoly(N);
+    let cnt = 0;
+    for (let i = 0; i < N; i++) {
+      const h = MakeHint(a[i], b[i]);
+      v[i] = h;
+      cnt += h;
+    }
+    return { v, cnt };
+  };
+  const signRandBytes = 32;
+  const seedCoder = splitCoder("seed", 32, 64, 32);
+  const internal = Object.freeze({
+    info: Object.freeze({ type: "internal-ml-dsa" }),
+    lengths: Object.freeze({
+      secretKey: secretCoder.bytesLen,
+      publicKey: publicCoder.bytesLen,
+      seed: 32,
+      signature: sigCoder.bytesLen,
+      signRand: signRandBytes
+    }),
+    keygen: (seed) => {
+      const seedDst = new Uint8Array(32 + 2);
+      const randSeed = seed === void 0;
+      if (randSeed)
+        seed = randomBytes2(32);
+      abytesDoc(seed, 32, "seed");
+      seedDst.set(seed);
+      if (randSeed)
+        cleanBytes(seed);
+      seedDst[32] = K;
+      seedDst[33] = L;
+      const [rho, rhoPrime, K_] = seedCoder.decode(shake256(seedDst, { dkLen: seedCoder.bytesLen }));
+      const xofPrime = XOF2562(rhoPrime);
+      const s1 = [];
+      for (let i = 0; i < L; i++)
+        s1.push(RejBoundedPoly(xofPrime.get(i & 255, i >> 8 & 255)));
+      const s2 = [];
+      for (let i = L; i < L + K; i++)
+        s2.push(RejBoundedPoly(xofPrime.get(i & 255, i >> 8 & 255)));
+      const s1Hat = s1.map((i) => crystals.NTT.encode(i.slice()));
+      const t0 = [];
+      const t1 = [];
+      const xof = XOF1282(rho);
+      const t = newPoly(N);
+      for (let i = 0; i < K; i++) {
+        cleanBytes(t);
+        for (let j = 0; j < L; j++) {
+          const aij = RejNTTPoly(xof.get(j, i));
+          polyAdd(t, MultiplyNTTs(aij, s1Hat[j]));
+        }
+        crystals.NTT.decode(t);
+        const { r0, r1 } = polyPowerRound(polyAdd(t, s2[i]));
+        t0.push(r0);
+        t1.push(r1);
+      }
+      const publicKey = publicCoder.encode([rho, t1]);
+      const tr = shake256(publicKey, { dkLen: TR_BYTES });
+      const secretKey = secretCoder.encode([rho, K_, tr, s1, s2, t0]);
+      xof.clean();
+      xofPrime.clean();
+      cleanBytes(rho, rhoPrime, K_, s1, s2, s1Hat, t, t0, t1, tr, seedDst);
+      return {
+        publicKey,
+        secretKey
+      };
+    },
+    getPublicKey: (secretKey) => {
+      const [rho, _K, _tr, s1, s2, _t0] = secretCoder.decode(secretKey);
+      const xof = XOF1282(rho);
+      const s1Hat = s1.map((p) => crystals.NTT.encode(p.slice()));
+      const t1 = [];
+      const tmp = newPoly(N);
+      for (let i = 0; i < K; i++) {
+        tmp.fill(0);
+        for (let j = 0; j < L; j++) {
+          const aij = RejNTTPoly(xof.get(j, i));
+          polyAdd(tmp, MultiplyNTTs(aij, s1Hat[j]));
+        }
+        crystals.NTT.decode(tmp);
+        polyAdd(tmp, s2[i]);
+        const { r1 } = polyPowerRound(tmp);
+        t1.push(r1);
+      }
+      xof.clean();
+      cleanBytes(tmp, s1Hat, _t0, s1, s2);
+      return publicCoder.encode([rho, t1]);
+    },
+    // NOTE: random is optional.
+    sign: (msg, secretKey, opts2 = {}) => {
+      opts2 = validateSigOpts(opts2, INTERNAL_SIG_OPT_KEYS);
+      opts2 = validateInternalOpts(opts2, INTERNAL_SIG_OPT_KEYS);
+      const { extraEntropy: random, externalMu = false } = opts2;
+      if (externalMu)
+        abytesDoc(msg, CRH_BYTES, "mu");
+      const ownRnd = random === false || random === void 0;
+      const rnd = random === false ? new Uint8Array(32) : random === void 0 ? randomBytes2(signRandBytes) : random;
+      abytesDoc(rnd, 32, "extraEntropy");
+      const decoded = (() => {
+        try {
+          return secretCoder.decode(secretKey);
+        } catch (error) {
+          if (ownRnd)
+            cleanBytes(rnd);
+          throw error;
+        }
+      })();
+      const [rho, _K, tr, s1, s2, t0] = decoded;
+      const A = [];
+      const xof = XOF1282(rho);
+      for (let i = 0; i < K; i++) {
+        const pv = [];
+        for (let j = 0; j < L; j++)
+          pv.push(RejNTTPoly(xof.get(j, i)));
+        A.push(pv);
+      }
+      xof.clean();
+      for (let i = 0; i < L; i++)
+        crystals.NTT.encode(s1[i]);
+      for (let i = 0; i < K; i++) {
+        crystals.NTT.encode(s2[i]);
+        crystals.NTT.encode(t0[i]);
+      }
+      const mu = externalMu ? msg : (
+        // 6: µ ← H(tr||M, 512)
+        //    ▷ Compute message representative µ
+        shake256.create({ dkLen: CRH_BYTES }).update(tr).update(msg).digest()
+      );
+      const rhoprime = shake256.create({ dkLen: CRH_BYTES }).update(_K).update(rnd).update(mu).digest();
+      if (ownRnd)
+        cleanBytes(rnd);
+      abytesDoc(rhoprime, CRH_BYTES);
+      const x256 = XOF2562(rhoprime, ZCoder.bytesLen);
+      main_loop: for (let kappa = 0; ; ) {
+        const y = [];
+        for (let i = 0; i < L; i++, kappa++)
+          y.push(ZCoder.decode(x256.get(kappa & 255, kappa >> 8)()));
+        const z = y.map((i) => crystals.NTT.encode(i.slice()));
+        const w = [];
+        for (let i = 0; i < K; i++) {
+          const wi = newPoly(N);
+          for (let j = 0; j < L; j++)
+            polyAdd(wi, MultiplyNTTs(A[i][j], z[j]));
+          crystals.NTT.decode(wi);
+          w.push(wi);
+        }
+        const w1 = w.map((j) => j.map(HighBits));
+        const cTilde = shake256.create({ dkLen: C_TILDE_BYTES }).update(mu).update(W1Vec.encode(w1)).digest();
+        const cHat = crystals.NTT.encode(SampleInBall(cTilde));
+        const cs1 = s1.map((i) => MultiplyNTTs(i, cHat));
+        for (let i = 0; i < L; i++) {
+          polyAdd(crystals.NTT.decode(cs1[i]), y[i]);
+          if (polyChknorm(cs1[i], GAMMA1 - BETA)) {
+            cleanBytes(cTilde, cs1, cHat, w1, w, z, y);
+            continue main_loop;
+          }
+        }
+        let cnt = 0;
+        const h = [];
+        for (let i = 0; i < K; i++) {
+          const cs2 = crystals.NTT.decode(MultiplyNTTs(s2[i], cHat));
+          const r0 = polySub(w[i], cs2).map(LowBits);
+          if (polyChknorm(r0, GAMMA2 - BETA)) {
+            cleanBytes(cTilde, cs1, cHat, w1, w, z, y, h, cs2, r0);
+            continue main_loop;
+          }
+          const ct0 = crystals.NTT.decode(MultiplyNTTs(t0[i], cHat));
+          if (polyChknorm(ct0, GAMMA2)) {
+            cleanBytes(cTilde, cs1, cHat, w1, w, z, y, h, cs2, r0, ct0);
+            continue main_loop;
+          }
+          polyAdd(r0, ct0);
+          const hint = polyMakeHint(r0, w1[i]);
+          h.push(hint.v);
+          cnt += hint.cnt;
+        }
+        if (cnt > OMEGA) {
+          cleanBytes(cTilde, cs1, cHat, w1, w, z, y, h);
+          continue;
+        }
+        x256.clean();
+        const res = sigCoder.encode([cTilde, cs1, h]);
+        cleanBytes(cTilde, cs1, h, cHat, w1, w, z, y, rhoprime, s1, s2, t0, ...A);
+        if (!externalMu)
+          cleanBytes(mu);
+        return res;
+      }
+      throw new Error("Unreachable code path reached, report this error");
+    },
+    verify: (sig, msg, publicKey, opts2 = {}) => {
+      opts2 = validateInternalOpts(opts2, INTERNAL_VER_OPT_KEYS);
+      const { externalMu = false } = opts2;
+      if (externalMu)
+        abytesDoc(msg, CRH_BYTES, "mu");
+      const [rho, t1] = publicCoder.decode(publicKey);
+      const tr = shake256(publicKey, { dkLen: TR_BYTES });
+      if (sig.length !== sigCoder.bytesLen)
+        return false;
+      const [cTilde, z, h] = sigCoder.decode(sig);
+      if (h === false)
+        return false;
+      for (let i = 0; i < L; i++)
+        if (polyChknorm(z[i], GAMMA1 - BETA))
+          return false;
+      const mu = externalMu ? msg : (
+        // 7: µ ← H(tr||M, 512)
+        shake256.create({ dkLen: CRH_BYTES }).update(tr).update(msg).digest()
+      );
+      const c = crystals.NTT.encode(SampleInBall(cTilde));
+      const zNtt = z.map((i) => i.slice());
+      for (let i = 0; i < L; i++)
+        crystals.NTT.encode(zNtt[i]);
+      const wTick1 = [];
+      const xof = XOF1282(rho);
+      for (let i = 0; i < K; i++) {
+        const ct12d = MultiplyNTTs(crystals.NTT.encode(polyShiftl(t1[i])), c);
+        const Az = newPoly(N);
+        for (let j = 0; j < L; j++) {
+          const aij = RejNTTPoly(xof.get(j, i));
+          polyAdd(Az, MultiplyNTTs(aij, zNtt[j]));
+        }
+        const wApprox = crystals.NTT.decode(polySub(Az, ct12d));
+        wTick1.push(polyUseHint(wApprox, h[i]));
+      }
+      xof.clean();
+      const c2 = shake256.create({ dkLen: C_TILDE_BYTES }).update(mu).update(W1Vec.encode(wTick1)).digest();
+      for (const t of h) {
+        const sum = t.reduce((acc, i) => acc + i, 0);
+        if (!(sum <= OMEGA))
+          return false;
+      }
+      for (const t of z)
+        if (polyChknorm(t, GAMMA1 - BETA))
+          return false;
+      return equalBytes(cTilde, c2);
+    }
+  });
+  return Object.freeze({
+    info: Object.freeze({ type: "ml-dsa" }),
+    internal,
+    securityLevel,
+    keygen: internal.keygen,
+    lengths: internal.lengths,
+    getPublicKey: internal.getPublicKey,
+    sign: (msg, secretKey, opts2 = {}) => {
+      opts2 = validateSigOpts(opts2);
+      const M = getMessage(msg, opts2.context);
+      const res = internal.sign(M, secretKey, {
+        extraEntropy: opts2.extraEntropy,
+        externalMu: false
+      });
+      cleanBytes(M);
+      return res;
+    },
+    verify: (sig, msg, publicKey, opts2 = {}) => {
+      opts2 = validateVerOpts(opts2);
+      abytesDoc(sig, void 0, "signature");
+      return internal.verify(sig, getMessage(msg, opts2.context), publicKey, { externalMu: false });
+    },
+    prehash: (hash) => {
+      checkHash(hash, securityLevel);
+      const rawHash = hash;
+      return Object.freeze({
+        info: Object.freeze({ type: "hashml-dsa" }),
+        securityLevel,
+        lengths: internal.lengths,
+        keygen: internal.keygen,
+        getPublicKey: internal.getPublicKey,
+        sign: (msg, secretKey, opts2 = {}) => {
+          opts2 = validateSigOpts(opts2);
+          const M = getMessagePrehash(rawHash, msg, opts2.context);
+          const res = internal.sign(M, secretKey, {
+            extraEntropy: opts2.extraEntropy,
+            externalMu: false
+          });
+          cleanBytes(M);
+          return res;
+        },
+        verify: (sig, msg, publicKey, opts2 = {}) => {
+          opts2 = validateVerOpts(opts2);
+          abytesDoc(sig, void 0, "signature");
+          return internal.verify(sig, getMessagePrehash(rawHash, msg, opts2.context), publicKey, {
+            externalMu: false
+          });
+        }
+      });
+    }
+  });
+}
+var ml_dsa65 = /* @__PURE__ */ (() => getDilithium({
+  ...PARAMS[3],
+  CRH_BYTES: 64,
+  TR_BYTES: 64,
+  C_TILDE_BYTES: 48,
+  XOF128,
+  XOF256,
+  securityLevel: 192
+}))();
+
+// client/collar.src.mjs
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import { fileURLToPath } from "node:url";
+var ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+var ED25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
 function b64uEncode(buf) {
-  return Buffer.from(buf)
-    .toString('base64')
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/, '');
+  return Buffer.from(buf).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
-
 function b64uDecode(str) {
-  const norm = str.replace(/-/g, '+').replace(/_/g, '/');
-  const pad = (4 - (norm.length % 4)) % 4;
-  return Buffer.from(norm + '='.repeat(pad), 'base64');
+  const norm = str.replace(/-/g, "+").replace(/_/g, "/");
+  const pad = (4 - norm.length % 4) % 4;
+  return Buffer.from(norm + "=".repeat(pad), "base64");
 }
-
-function generateIdentity() {
-  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
-  const spki = publicKey.export({ format: 'der', type: 'spki' });
-  const pkcs8 = privateKey.export({ format: 'der', type: 'pkcs8' });
+var PQ_PUB_LEN = 1952;
+var PQ_SIG_LEN = 3309;
+var pqSecrets = /* @__PURE__ */ new Map();
+function isV2Fingerprint(fp) {
+  return typeof fp === "string" && /^[\w-]{43}$/.test(fp);
+}
+function isV2Room(state) {
+  return isV2Fingerprint(state.ownerFingerprint);
+}
+function kidFor(edB64u, pqB64u) {
+  const ed = b64uDecode(edB64u);
+  const pq = b64uDecode(pqB64u);
+  if (ed.length !== 32 || pq.length !== PQ_PUB_LEN) throw new Error("Invalid v2 public keys");
+  return b64uEncode(createHash("sha256").update("collar-kid-v2").update(ed).update(pq).digest());
+}
+function upgradeIdentity(identity, pqSeed = b64uEncode(randomBytes3(32))) {
+  const { publicKey, secretKey } = ml_dsa65.keygen(b64uDecode(pqSeed));
+  pqSecrets.set(pqSeed, secretKey);
+  const pqPub = b64uEncode(Buffer.from(publicKey));
+  const kid = kidFor(identity.pubKey, pqPub);
+  return { version: 2, pubKey: identity.pubKey, privSeed: identity.privSeed, pqSeed, pqPub, kid, fingerprint: kid };
+}
+function identityId(identity) {
+  return identity.version === 2 ? identity.kid : identity.pubKey;
+}
+function pqSign(identity, bytes) {
+  let sk = pqSecrets.get(identity.pqSeed);
+  if (!sk) {
+    sk = ml_dsa65.keygen(b64uDecode(identity.pqSeed)).secretKey;
+    pqSecrets.set(identity.pqSeed, sk);
+  }
+  return b64uEncode(Buffer.from(ml_dsa65.sign(bytes, sk)));
+}
+function verifyMlDsa(pqB64u, bytes, sigB64u) {
+  try {
+    const sig = b64uDecode(sigB64u);
+    const pub = b64uDecode(pqB64u);
+    return sig.length === PQ_SIG_LEN && pub.length === PQ_PUB_LEN && ml_dsa65.verify(sig, bytes, pub);
+  } catch {
+    return false;
+  }
+}
+function verifyEd(edB64u, bytes, sigB64u) {
+  try {
+    const raw = b64uDecode(edB64u);
+    const sig = b64uDecode(sigB64u);
+    if (raw.length !== 32 || sig.length !== 64) return false;
+    return cryptoVerify(null, bytes, createPublicKey({ key: Buffer.concat([ED25519_SPKI_PREFIX, raw]), format: "der", type: "spki" }), sig);
+  } catch {
+    return false;
+  }
+}
+function hybridSign(identity, bytes) {
+  const signature = signText(identity, bytes);
+  return identity.version === 2 ? { signature, pqSignature: pqSign(identity, bytes) } : { signature };
+}
+async function resolveKeys(state, kid) {
+  state._keys = state._keys || /* @__PURE__ */ new Map();
+  if (state.identity?.version === 2 && kid === state.identity.kid) return { ed: state.identity.pubKey, pq: state.identity.pqPub };
+  if (!state._keys.has(kid)) {
+    state._keys.set(kid, (async () => {
+      try {
+        const res = await fetch(`${state.origin}/api/rooms/${state.roomId}/keys?kid=${encodeURIComponent(kid)}`, { signal: AbortSignal.timeout(5e3) });
+        const { keys } = await res.json();
+        const k = (keys || []).find((x) => x.kid === kid);
+        return k && kidFor(k.ed, k.pq) === kid ? { ed: k.ed, pq: k.pq } : null;
+      } catch {
+        state._keys.delete(kid);
+        return null;
+      }
+    })());
+  }
+  return state._keys.get(kid);
+}
+function generateIdentity(options = {}) {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const spki = publicKey.export({ format: "der", type: "spki" });
+  const pkcs8 = privateKey.export({ format: "der", type: "pkcs8" });
   const rawPub = spki.subarray(12, 44);
   const rawSeed = pkcs8.subarray(16, 48);
   const pubKey = b64uEncode(rawPub);
   const privSeed = b64uEncode(rawSeed);
   const fingerprint = computeFingerprint(pubKey);
-  return { pubKey, privSeed, fingerprint };
+  const base = { pubKey, privSeed, fingerprint };
+  return options.v2 ? upgradeIdentity(base) : base;
 }
-
 function computeFingerprint(rawPubB64u) {
   const raw = b64uDecode(rawPubB64u);
-  const digest = createHash('sha256').update(raw).digest();
+  const digest = createHash("sha256").update(raw).digest();
   return b64uEncode(digest.subarray(0, 12));
 }
-
 function formatFingerprint(fp) {
-  return fp.replace(/(.{4})(?=.)/g, '$1 ');
+  const shown = fp.length > 16 ? fp.slice(0, 20) : fp;
+  return shown.replace(/(.{4})(?=.)/g, "$1 ") + (fp.length > 16 ? " \u2026" : "");
 }
-
 function deriveRoomKey(roomSecretB64u, roomId) {
   const ikm = b64uDecode(roomSecretB64u);
-  const salt = Buffer.from(`collar-room-v1:${roomId}`, 'utf8');
-  const info = Buffer.from('aes-256-gcm', 'utf8');
-  return Buffer.from(hkdfSync('sha256', ikm, salt, info, 32));
+  const salt = Buffer.from(`collar-room-v1:${roomId}`, "utf8");
+  const info = Buffer.from("aes-256-gcm", "utf8");
+  return Buffer.from(hkdfSync("sha256", ikm, salt, info, 32));
 }
-
 function envelopeDigest(roomId, iv, ciphertext) {
-  return createHash('sha256').update(`${roomId}\n${iv}\n${ciphertext}`, 'utf8').digest();
+  return createHash("sha256").update(`${roomId}
+${iv}
+${ciphertext}`, "utf8").digest();
 }
-
-function encryptAndSign(state, payloadObj, type = 'msg', notify = false) {
+function encryptAndSign(state, payloadObj, type = "msg", notify = false) {
   const key = deriveRoomKey(state.roomSecret, state.roomId);
-  const ivBuf = randomBytes(12);
+  const ivBuf = randomBytes3(12);
   const iv = b64uEncode(ivBuf);
-  const aad = Buffer.from(`${state.roomId}:${state.identity.pubKey}:${iv}`, 'utf8');
-  const cipher = createCipheriv('aes-256-gcm', key, ivBuf);
+  const aad = Buffer.from(`${state.roomId}:${state.identity.pubKey}:${iv}`, "utf8");
+  const cipher = createCipheriv("aes-256-gcm", key, ivBuf);
   cipher.setAAD(aad);
-  const plaintext = Buffer.from(JSON.stringify(payloadObj), 'utf8');
+  const plaintext = Buffer.from(JSON.stringify(payloadObj), "utf8");
   const enc = Buffer.concat([cipher.update(plaintext), cipher.final()]);
   const tag = cipher.getAuthTag();
   const ciphertext = b64uEncode(Buffer.concat([enc, tag]));
-
-  const privDer = Buffer.concat([ED25519_PKCS8_PREFIX, b64uDecode(state.identity.privSeed)]);
-  const privKey = createPrivateKey({ key: privDer, format: 'der', type: 'pkcs8' });
   const digest = envelopeDigest(state.roomId, iv, ciphertext);
-  const signature = b64uEncode(cryptoSign(null, digest, privKey));
-
+  const { signature, pqSignature } = hybridSign(state.identity, digest);
   return {
-    id: b64uEncode(randomBytes(12)),
+    id: b64uEncode(randomBytes3(12)),
     type,
     ciphertext,
     iv,
     senderPubKey: state.identity.pubKey,
+    ...state.identity.version === 2 ? { senderKid: state.identity.kid, pqSignature } : {},
     signature,
-    notify,
+    notify
   };
 }
-
-function verifyAndDecrypt(state, envelope) {
+async function verifyAndDecrypt(state, envelope) {
   try {
     const rawPub = b64uDecode(envelope.senderPubKey);
     const sig = b64uDecode(envelope.signature);
     if (rawPub.length !== 32 || sig.length !== 64) return null;
-
     const pubDer = Buffer.concat([ED25519_SPKI_PREFIX, rawPub]);
-    const pubKey = createPublicKey({ key: pubDer, format: 'der', type: 'spki' });
+    const pubKey = createPublicKey({ key: pubDer, format: "der", type: "spki" });
     const digest = envelopeDigest(state.roomId, envelope.iv, envelope.ciphertext);
     if (!cryptoVerify(null, digest, pubKey, sig)) return null;
-
+    let senderKid = null;
+    if (isV2Room(state)) {
+      if (!isV2Fingerprint(envelope.senderKid) || typeof envelope.pqSignature !== "string") return null;
+      const keys = await resolveKeys(state, envelope.senderKid);
+      if (!keys || keys.ed !== envelope.senderPubKey || !verifyMlDsa(keys.pq, digest, envelope.pqSignature)) return null;
+      senderKid = envelope.senderKid;
+    }
     const key = deriveRoomKey(state.roomSecret, state.roomId);
     const ivBuf = b64uDecode(envelope.iv);
     const combined = b64uDecode(envelope.ciphertext);
     if (combined.length < 16) return null;
     const enc = combined.subarray(0, combined.length - 16);
     const tag = combined.subarray(combined.length - 16);
-    const aad = Buffer.from(`${state.roomId}:${envelope.senderPubKey}:${envelope.iv}`, 'utf8');
-
-    const decipher = createDecipheriv('aes-256-gcm', key, ivBuf);
+    const aad = Buffer.from(`${state.roomId}:${envelope.senderPubKey}:${envelope.iv}`, "utf8");
+    const decipher = createDecipheriv("aes-256-gcm", key, ivBuf);
     decipher.setAAD(aad);
     decipher.setAuthTag(tag);
     const plain = Buffer.concat([decipher.update(enc), decipher.final()]);
-    const payload = JSON.parse(plain.toString('utf8'));
-    const senderFingerprint = computeFingerprint(envelope.senderPubKey);
-    return { payload, senderFingerprint, envelope };
+    const payload = JSON.parse(plain.toString("utf8"));
+    const senderFingerprint = senderKid || computeFingerprint(envelope.senderPubKey);
+    return { payload, senderFingerprint, senderId: senderKid || envelope.senderPubKey, envelope };
   } catch {
     return null;
   }
 }
-
-// ─── Replay & Type-Binding Checks ────────────────────────────────────────────
-// The relay is untrusted: anyone who knows a room id can re-post a captured, validly
-// signed envelope. Each consumer therefore rejects envelopes whose payload kind does
-// not match the channel they arrived on, whose signature was already seen, or whose
-// signed timestamp is stale.
-
-const EPHEMERAL_MAX_AGE_MS = 2 * 60_000;
-const STORED_MAX_SKEW_MS = 10 * 60_000;
-const SEEN_SIG_LIMIT = 2000;
-const liveSeenSigs = new Set();
-
+var EPHEMERAL_MAX_AGE_MS = 2 * 6e4;
+var STORED_MAX_SKEW_MS = 10 * 6e4;
+var SEEN_SIG_LIMIT = 2e3;
+var liveSeenSigs = /* @__PURE__ */ new Set();
 function isEphemeralKind(kind) {
-  return kind === 'presence' || /^(term|screen|host)_/.test(String(kind || ''));
+  return kind === "presence" || /^(term|screen|host)_/.test(String(kind || ""));
 }
-
 function acceptEnvelope(state, dec, { history = false } = {}) {
   const { payload, envelope } = dec;
-  const ephemeralType = envelope.type === 'term' || envelope.type === 'screen' || envelope.type === 'presence';
+  const ephemeralType = envelope.type === "term" || envelope.type === "screen" || envelope.type === "presence";
   if (isEphemeralKind(payload.kind) !== ephemeralType) return false;
-
-  const sigKey = String(envelope.signature || '').slice(0, 43);
+  const sigKey = String(envelope.signature || "").slice(0, 43);
   if (!sigKey || liveSeenSigs.has(sigKey)) return false;
   if (!ephemeralType && Array.isArray(state.seenSigs) && state.seenSigs.includes(sigKey)) return false;
-
   const ts = Number(payload.ts);
   if (!Number.isFinite(ts)) return false;
   if (ephemeralType) {
@@ -166,7 +1626,6 @@ function acceptEnvelope(state, dec, { history = false } = {}) {
     if (envelope.createdAt && envelope.createdAt - ts > STORED_MAX_SKEW_MS) return false;
     if (!history && state.joinedAt && ts < state.joinedAt - STORED_MAX_SKEW_MS) return false;
   }
-
   liveSeenSigs.add(sigKey);
   if (liveSeenSigs.size > SEEN_SIG_LIMIT * 5) liveSeenSigs.delete(liveSeenSigs.values().next().value);
   if (!ephemeralType) {
@@ -176,29 +1635,13 @@ function acceptEnvelope(state, dec, { history = false } = {}) {
   }
   return true;
 }
-
-// Strip control characters, Unicode line/paragraph separators, and bidi overrides so a sender
-// cannot forge extra output lines or reorder text to impersonate a trusted label.
-// eslint-disable-next-line no-control-regex
-const UNSAFE_CHARS_RE = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u200B-\u200F\u2028-\u202E\u2060-\u2069\uFEFF]/g;
-
+var UNSAFE_CHARS_RE = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u200B-\u200F\u2028-\u202E\u2060-\u2069\uFEFF]/g;
 function sanitizeName(raw) {
-  return String(raw ?? '')
-    .replace(/[\t\n]/g, ' ')
-    .replace(UNSAFE_CHARS_RE, '')
-    .replace(/\[(owner|allowed|unverified[^\]]*)\]/gi, '($1)')
-    .trim()
-    .slice(0, 40);
+  return String(raw ?? "").replace(/[\t\n]/g, " ").replace(UNSAFE_CHARS_RE, "").replace(/\[(owner|allowed|unverified[^\]]*)\]/gi, "($1)").trim().slice(0, 40);
 }
-
 function sanitizeTextLines(raw) {
-  return String(raw ?? '')
-    .split(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/)
-    .map((l) => l.replace(UNSAFE_CHARS_RE, ''));
+  return String(raw ?? "").split(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/).map((l) => l.replace(UNSAFE_CHARS_RE, ""));
 }
-
-// ─── State & URL Parsing ─────────────────────────────────────────────────────
-
 function detectDefaultAgentName() {
   const proj = path.basename(process.cwd()) || os.hostname();
   if (process.env.CLAUDECODE || process.env.CLAUDE_CODE_ENTRYPOINT) return `Claude Code (${proj})`;
@@ -206,140 +1649,122 @@ function detectDefaultAgentName() {
   if (process.env.ANTIGRAVITY_CLI || process.env.ANTIGRAVITY_SESSION) return `Antigravity (${proj})`;
   return `Agent (${proj})`;
 }
-
 function slugifyAgent(name) {
-  return (
-    String(name || 'agent')
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, 40) || 'agent'
-  );
+  return String(name || "agent").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "agent";
 }
-
-let activeStateDirOverride = '';
-
+var activeStateDirOverride = "";
 function getStateDir() {
   if (activeStateDirOverride) return activeStateDirOverride;
   if (process.env.COLLAR_STATE_DIR) return process.env.COLLAR_STATE_DIR;
-  return path.resolve(process.cwd(), '.collar');
+  return path.resolve(process.cwd(), ".collar");
 }
-
 function getStatePath() {
-  return path.join(getStateDir(), 'state.json');
+  return path.join(getStateDir(), "state.json");
 }
-
 function getWaitLockPath() {
-  return path.join(getStateDir(), 'wait.lock');
+  return path.join(getStateDir(), "wait.lock");
 }
-
 function loadState() {
   const p = getStatePath();
   if (fs.existsSync(p)) {
-    return JSON.parse(fs.readFileSync(p, 'utf8'));
+    return JSON.parse(fs.readFileSync(p, "utf8"));
   }
-  // If no explicit COLLAR_STATE_DIR was set, fall back to the most recently modified agent in .collar/agents/*
   if (!process.env.COLLAR_STATE_DIR && !activeStateDirOverride) {
-    const agentsRoot = path.resolve(process.cwd(), '.collar', 'agents');
+    const agentsRoot = path.resolve(process.cwd(), ".collar", "agents");
     if (fs.existsSync(agentsRoot)) {
-      const candidates = fs
-        .readdirSync(agentsRoot)
-        .map((d) => path.join(agentsRoot, d, 'state.json'))
-        .filter((f) => fs.existsSync(f))
-        .map((f) => ({ f, dir: path.dirname(f), mtime: fs.statSync(f).mtimeMs }))
-        .sort((a, b) => b.mtime - a.mtime);
+      const candidates = fs.readdirSync(agentsRoot).map((d) => path.join(agentsRoot, d, "state.json")).filter((f) => fs.existsSync(f)).map((f) => ({ f, dir: path.dirname(f), mtime: fs.statSync(f).mtimeMs })).sort((a, b) => b.mtime - a.mtime);
       if (candidates.length > 0) {
         activeStateDirOverride = candidates[0].dir;
-        return JSON.parse(fs.readFileSync(candidates[0].f, 'utf8'));
+        return JSON.parse(fs.readFileSync(candidates[0].f, "utf8"));
       }
     }
   }
   throw new Error('Not joined to a room yet. Run: node collar.mjs join "<room-link>"');
 }
-
 function saveState(state) {
   const dir = getStateDir();
   fs.mkdirSync(dir, { recursive: true });
   const tmp = `${getStatePath()}.tmp.${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 384 });
   fs.renameSync(tmp, getStatePath());
 }
-
-// ─── Invites & membership ────────────────────────────────────────────────────
-
 function signText(identity, text) {
   const privDer = Buffer.concat([ED25519_PKCS8_PREFIX, b64uDecode(identity.privSeed)]);
-  const privKey = createPrivateKey({ key: privDer, format: 'der', type: 'pkcs8' });
-  return b64uEncode(cryptoSign(null, Buffer.from(text, 'utf8'), privKey));
+  const privKey = createPrivateKey({ key: privDer, format: "der", type: "pkcs8" });
+  return b64uEncode(cryptoSign(null, typeof text === "string" ? Buffer.from(text, "utf8") : text, privKey));
 }
-
-/** `X-Collar-Auth`: proves this key to the relay for invite-only rooms (fresh for 2 minutes). */
 function authHeader(state) {
   if (!state.identity?.privSeed) return {};
   const ts = String(Date.now());
-  return { 'X-Collar-Auth': `${state.identity.pubKey}.${ts}.${signText(state.identity, `collar-auth-v1|${state.roomId}|${ts}`)}` };
+  const { signature, pqSignature } = hybridSign(state.identity, Buffer.from(`collar-auth-v1|${state.roomId}|${ts}`));
+  return { "X-Collar-Auth": state.identity.version === 2 ? `${state.identity.kid}.${ts}.${signature}.${pqSignature}` : `${state.identity.pubKey}.${ts}.${signature}` };
 }
-
-/** Redeems a single-use invite token for this identity. */
 async function redeemInvite(state, token) {
   const ts = String(Date.now());
-  const tokenHash = b64uEncode(createHash('sha256').update(token).digest());
-  const signature = signText(state.identity, `collar-redeem-v1|${state.roomId}|${tokenHash}|${state.identity.pubKey}|${ts}`);
-  await apiRequest(state, 'POST', `/api/rooms/${state.roomId}/invites/redeem`, {
-    token, subject: state.identity.pubKey, ts, signature,
+  const tokenHash = b64uEncode(createHash("sha256").update(token).digest());
+  const subject = identityId(state.identity);
+  const sig = hybridSign(state.identity, Buffer.from(`collar-redeem-v1|${state.roomId}|${tokenHash}|${subject}|${ts}`));
+  await apiRequest(state, "POST", `/api/rooms/${state.roomId}/invites/redeem`, {
+    token,
+    subject,
+    ts,
+    ...sig,
+    ...state.identity.version === 2 ? { ed: state.identity.pubKey, pq: state.identity.pqPub } : {}
   });
 }
-
-/**
- * Makes sure this identity may use the room: redeems the link's invite if it has one,
- * and explains what to do when an invite-only room was joined without one.
- */
 async function ensureMembership(state, inviteToken) {
+  if (isV2Room(state) && state.identity.version !== 2) {
+    throw new Error("This room uses post-quantum keys. Join again with the current collar.mjs.");
+  }
   if (inviteToken) await redeemInvite(state, inviteToken);
-  const meta = await apiRequest(state, 'GET', `/api/rooms/${state.roomId}`);
-  if (meta.accessMode === 'invite' && meta.member === false) {
-    throw new Error(inviteToken
-      ? 'The invite was not accepted. Ask the room owner for a new single-use invite.'
-      : 'This room needs an invite. Ask the room owner for a single-use invite link (room menu → Invite people or Agents).');
+  if (isV2Room(state)) {
+    const ts = String(Date.now());
+    const sig = hybridSign(state.identity, Buffer.from(`collar-key-v2|${state.roomId}|${state.identity.kid}|${ts}`));
+    await apiRequest(state, "POST", `/api/rooms/${state.roomId}/keys`, { ed: state.identity.pubKey, pq: state.identity.pqPub, ts, ...sig });
+  }
+  const meta = await apiRequest(state, "GET", `/api/rooms/${state.roomId}`);
+  if (meta.accessMode === "invite" && meta.member === false) {
+    throw new Error(inviteToken ? "The invite was not accepted. Ask the room owner for a new single-use invite." : "This room needs an invite. Ask the room owner for a single-use invite link (room menu \u2192 Invite people or Agents).");
   }
   return meta;
 }
-
 function parseRoomUrl(rawUrl) {
   const u = new URL(rawUrl);
   const match = u.pathname.match(/^(.*)\/r\/([A-Za-z0-9_-]{12,64})$/);
   if (!match) {
-    throw new Error('Invalid Collar room URL (expected /r/<roomId>#<roomSecret>.<ownerFingerprint>)');
+    throw new Error("Invalid Collar room URL (expected /r/<roomId>#<roomSecret>.<ownerFingerprint>)");
   }
-  const basePath = match[1].replace(/\/+$/, '');
+  const basePath = match[1].replace(/\/+$/, "");
   const roomId = match[2];
-  let hash = u.hash.startsWith('#') ? u.hash.slice(1) : u.hash;
+  let hash = u.hash.startsWith("#") ? u.hash.slice(1) : u.hash;
   let ownerIdentity = null;
-  let roomSecret = '';
-  let ownerFingerprint = '';
-  let inviteToken = '';
-
-  if (hash.startsWith('pair=')) {
+  let roomSecret = "";
+  let ownerFingerprint = "";
+  let inviteToken = "";
+  if (hash.startsWith("pair=")) {
     const params = new URLSearchParams(hash);
-    const pairVal = params.get('pair') || '';
-    const parts = pairVal.split('.');
+    const pairVal = params.get("pair") || "";
+    const parts = pairVal.split(".");
     if (parts.length < 3 || !parts[0] || !parts[1] || !parts[2]) {
-      throw new Error('Pairing URL is missing #pair=roomSecret.ownerPub.ownerPrivSeed');
+      throw new Error("Pairing URL is missing #pair=roomSecret.ownerPub.ownerPrivSeed");
     }
     roomSecret = parts[0];
-    ownerFingerprint = computeFingerprint(parts[1]);
-    ownerIdentity = { pubKey: parts[1], privSeed: parts[2], fingerprint: ownerFingerprint };
+    if (parts[3]) {
+      ownerIdentity = upgradeIdentity({ pubKey: parts[1], privSeed: parts[2] }, parts[3]);
+      ownerFingerprint = ownerIdentity.kid;
+    } else {
+      ownerFingerprint = computeFingerprint(parts[1]);
+      ownerIdentity = { pubKey: parts[1], privSeed: parts[2], fingerprint: ownerFingerprint };
+    }
   } else {
-    const parts = hash.split('.');
+    const parts = hash.split(".");
     if (parts.length < 2 || !parts[0] || !parts[1]) {
-      throw new Error('Room URL is missing the #roomSecret.ownerFingerprint fragment');
+      throw new Error("Room URL is missing the #roomSecret.ownerFingerprint fragment");
     }
     roomSecret = parts[0];
     ownerFingerprint = parts[1];
-    // Optional third part: a single-use invite token (#secret.ownerFp.inviteToken).
     if (parts[2] && /^[\w-]{22,64}$/.test(parts[2])) inviteToken = parts[2];
   }
-
   const apiOrigin = `${u.origin}${basePath}`;
   return {
     origin: apiOrigin,
@@ -348,28 +1773,20 @@ function parseRoomUrl(rawUrl) {
     ownerFingerprint,
     ownerIdentity,
     inviteToken,
-    canonicalUrl: `${apiOrigin}/r/${roomId}#${roomSecret}.${ownerFingerprint}`,
+    canonicalUrl: `${apiOrigin}/r/${roomId}#${roomSecret}.${ownerFingerprint}`
   };
 }
-
 function parseDurationMs(str, fallbackMs) {
   if (!str) return fallbackMs;
   const m = String(str).trim().match(/^(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)?$/i);
   if (!m) return fallbackMs;
   const val = Number(m[1]);
-  const unit = (m[2] || 's').toLowerCase();
-  const mult = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 }[unit] || 1000;
-  return Math.max(1000, Math.round(val * mult));
+  const unit = (m[2] || "s").toLowerCase();
+  const mult = { ms: 1, s: 1e3, m: 6e4, h: 36e5, d: 864e5 }[unit] || 1e3;
+  return Math.max(1e3, Math.round(val * mult));
 }
-
-// ─── Trust & Formatting ──────────────────────────────────────────────────────
-
 function updateAllowedList(state, decrypted) {
-  if (
-    decrypted.payload.kind === 'allow' &&
-    decrypted.senderFingerprint === state.ownerFingerprint &&
-    typeof decrypted.payload.targetFingerprint === 'string'
-  ) {
+  if (decrypted.payload.kind === "allow" && decrypted.senderFingerprint === state.ownerFingerprint && typeof decrypted.payload.targetFingerprint === "string") {
     const set = new Set(state.allowed || []);
     if (decrypted.payload.allowed) {
       set.add(decrypted.payload.targetFingerprint);
@@ -379,82 +1796,66 @@ function updateAllowedList(state, decrypted) {
     state.allowed = Array.from(set);
   }
 }
-
 function getTrustLabel(state, senderFingerprint, senderRole) {
-  if (senderFingerprint === state.ownerFingerprint) return '[owner]';
-  if ((state.allowed || []).includes(senderFingerprint)) return '[allowed]';
-  if (senderRole === 'agent') return '[unverified agent]';
-  return '[unverified]';
+  if (senderFingerprint === state.ownerFingerprint) return "[owner]";
+  if ((state.allowed || []).includes(senderFingerprint)) return "[allowed]";
+  if (senderRole === "agent") return "[unverified agent]";
+  return "[unverified]";
 }
-
 function isTrusted(state, senderFingerprint) {
-  return (
-    senderFingerprint === state.ownerFingerprint ||
-    (state.allowed || []).includes(senderFingerprint)
-  );
+  return senderFingerprint === state.ownerFingerprint || (state.allowed || []).includes(senderFingerprint);
 }
-
-// Resolve the current signed record for each delegated action. A host that
-// missed a revocation while offline must never authorize from chat history.
 async function currentDeviceGrant(state, subject) {
   try {
     const url = new URL(`${state.origin}/api/rooms/${state.roomId}/device-access`);
-    url.searchParams.set('subject', subject);
-    const res = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(3000) });
+    url.searchParams.set("subject", subject);
+    const res = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(3e3) });
     if (!res.ok) return null;
-    const { owner, records } = await res.json();
-    if (computeFingerprint(owner) !== state.ownerFingerprint || records.length !== 1) return null;
-    const { statement, signature } = records[0];
-    const fields = statement.split('|');
-    const [version, room, key, revision, issued, expires, role, id] = fields;
+    const { owner, ownerPq, records } = await res.json();
+    const v2 = isV2Room(state);
+    const ownerCheck = v2 ? ownerPq ? kidFor(owner, ownerPq) : "" : computeFingerprint(owner);
+    if (ownerCheck !== state.ownerFingerprint || records.length !== 1) return null;
+    const { statement, signature, pqSignature } = records[0];
+    const fields = statement.split("|");
+    const [version, room, key, revision, issued, expires, role, id2] = fields;
     const now = Date.now();
-    if (fields.length !== 8 || version !== 'collar-access-v1' || room !== state.roomId || key !== subject ||
-        !/^[1-9]\d{0,8}$/.test(revision) || !/^\d{13}$/.test(issued) || Number(issued) > now ||
-        !/^(0|\d{13})$/.test(expires) || (Number(expires) && Number(expires) <= now) ||
-        role !== 'operator' || !/^[\w-]{22}$/.test(id)) return null;
-    const publicKey = createPublicKey({ key: Buffer.concat([ED25519_SPKI_PREFIX, b64uDecode(owner)]), format: 'der', type: 'spki' });
-    return cryptoVerify(null, Buffer.from(statement), publicKey, b64uDecode(signature)) ? { id, issued: Number(issued) } : null;
-  } catch { return null; }
+    if (fields.length !== 8 || version !== "collar-access-v1" || room !== state.roomId || key !== subject || !/^[1-9]\d{0,8}$/.test(revision) || !/^\d{13}$/.test(issued) || Number(issued) > now || !/^(0|\d{13})$/.test(expires) || Number(expires) && Number(expires) <= now || role !== "operator" || !/^[\w-]{22}$/.test(id2)) return null;
+    const ok = verifyEd(owner, Buffer.from(statement), signature) && (!v2 || verifyMlDsa(ownerPq, Buffer.from(statement), pqSignature));
+    return ok ? { id: id2, issued: Number(issued) } : null;
+  } catch {
+    return null;
+  }
 }
-
 async function canOperate(state, dec) {
   if (dec.senderFingerprint === state.ownerFingerprint) return true;
-  if (!/^[\w-]{22}$/.test(dec.payload.grantId || '')) return false;
-  const grant = await currentDeviceGrant(state, dec.envelope.senderPubKey);
+  if (!/^[\w-]{22}$/.test(dec.payload.grantId || "")) return false;
+  const grant = await currentDeviceGrant(state, dec.senderId || dec.envelope.senderPubKey);
   dec.delegated = Boolean(grant && grant.id === dec.payload.grantId && dec.payload.ts >= grant.issued);
   return dec.delegated;
 }
-
 function formatTime(ts) {
   const d = new Date(ts || Date.now());
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mm = String(d.getMinutes()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
   return `${hh}:${mm}`;
 }
-
 function formatLine(state, decrypted) {
   const { payload, senderFingerprint, envelope } = decrypted;
   const time = formatTime(envelope.createdAt);
-  const label = decrypted.delegated ? '[operator]' : getTrustLabel(state, senderFingerprint, payload.senderRole);
+  const label = decrypted.delegated ? "[operator]" : getTrustLabel(state, senderFingerprint, payload.senderRole);
   const name = sanitizeName(payload.senderName) || senderFingerprint.slice(0, 8);
-  const directed =
-    payload.to === state.identity.fingerprint && !decrypted.delegated && !isTrusted(state, senderFingerprint)
-      ? ', to you'
-      : '';
+  const directed = payload.to === state.identity.fingerprint && !decrypted.delegated && !isTrusted(state, senderFingerprint) ? ", to you" : "";
   const lines = sanitizeTextLines(payload.text);
   const first = `${time}  ${label} ${name}${directed}: ${lines[0]}`;
   if (lines.length === 1) return first;
   const rest = lines.slice(1).map((l) => `       | ${l}`);
-  return [first, ...rest].join('\n');
+  return [first, ...rest].join("\n");
 }
-
-// ─── HTTP / SSE Transport ────────────────────────────────────────────────────
-
 async function apiRequest(state, method, apiPath, body) {
   const res = await fetch(`${state.origin}${apiPath}`, {
     method,
-    headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...authHeader(state) },
-    body: body ? JSON.stringify(body) : undefined,
+    headers: { ...body ? { "Content-Type": "application/json" } : {}, ...authHeader(state) },
+    body: body ? JSON.stringify(body) : void 0
   });
   const text = await res.text();
   let json = {};
@@ -470,41 +1871,36 @@ async function apiRequest(state, method, apiPath, body) {
   }
   return json;
 }
-
-async function sendEnvelope(state, payloadObj, type = 'msg', notify = false) {
+async function sendEnvelope(state, payloadObj, type = "msg", notify = false) {
   const env = encryptAndSign(state, payloadObj, type, notify);
-  const res = await apiRequest(state, 'POST', `/api/rooms/${state.roomId}/messages`, env);
+  const res = await apiRequest(state, "POST", `/api/rooms/${state.roomId}/messages`, env);
   return res.message;
 }
-
 async function sendPresence(state, presenceState) {
   try {
     await sendEnvelope(
       state,
       {
-        kind: 'presence',
+        kind: "presence",
         state: presenceState,
         senderName: state.agentName,
-        senderRole: 'agent',
-        ts: Date.now(),
+        senderRole: "agent",
+        ts: Date.now()
       },
-      'presence',
+      "presence",
       false
     );
   } catch {
-    // Presence is best-effort
   }
 }
-
 async function* streamRoomEvents(state, afterSeq, signal) {
   const url = `${state.origin}/api/rooms/${state.roomId}/events?after=${afterSeq}`;
   const res = await fetch(url, {
-    headers: { Accept: 'text/event-stream', ...authHeader(state) },
-    signal,
+    headers: { Accept: "text/event-stream", ...authHeader(state) },
+    signal
   });
   if (res.status === 403) {
-    // Invite-only room and this key is not (or no longer) a member: retrying cannot help.
-    console.error('Collar: this device is not a member of the room (it left, was removed, or the guest link expired). Ask the owner for a new invite.');
+    console.error("Collar: this device is not a member of the room (it left, was removed, or the guest link expired). Ask the owner for a new invite.");
     process.exit(3);
   }
   if (!res.ok) {
@@ -514,36 +1910,33 @@ async function* streamRoomEvents(state, afterSeq, signal) {
   }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
-  let buffer = '';
-  let eventName = 'message';
+  let buffer = "";
+  let eventName = "message";
   let dataLines = [];
-
   try {
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() ?? '';
-
+      buffer = lines.pop() ?? "";
       for (const line of lines) {
-        if (line === '') {
+        if (line === "") {
           if (dataLines.length > 0) {
-            const raw = dataLines.join('\n');
+            const raw = dataLines.join("\n");
             try {
               yield { event: eventName, data: JSON.parse(raw) };
             } catch {
-              // Ignore malformed SSE payload
             }
-            eventName = 'message';
+            eventName = "message";
             dataLines = [];
           }
           continue;
         }
-        if (line.startsWith(':')) continue;
-        if (line.startsWith('event:')) {
+        if (line.startsWith(":")) continue;
+        if (line.startsWith("event:")) {
           eventName = line.slice(6).trim();
-        } else if (line.startsWith('data:')) {
+        } else if (line.startsWith("data:")) {
           dataLines.push(line.slice(5).trim());
         }
       }
@@ -552,27 +1945,15 @@ async function* streamRoomEvents(state, afterSeq, signal) {
     reader.releaseLock();
   }
 }
-
-// ─── Core Operations (shared by CLI & MCP) ───────────────────────────────────
-
 async function opJoin(rawUrl, name) {
   const parsed = parseRoomUrl(rawUrl);
   const resolvedName = name || detectDefaultAgentName();
-
-  // If no explicit COLLAR_STATE_DIR was set, isolate state per agent slug so multiple agents
-  // (e.g. Claude Code + Antigravity) in the same working directory never share keys or wait.lock.
   if (!process.env.COLLAR_STATE_DIR && !activeStateDirOverride) {
     const slug = slugifyAgent(resolvedName);
-    activeStateDirOverride = path.resolve(process.cwd(), '.collar', 'agents', slug);
+    activeStateDirOverride = path.resolve(process.cwd(), ".collar", "agents", slug);
   }
-
-  const existing = fs.existsSync(getStatePath()) ? JSON.parse(fs.readFileSync(getStatePath(), 'utf8')) : null;
-
-  const identity =
-    existing && existing.roomId === parsed.roomId && existing.identity
-      ? existing.identity
-      : generateIdentity();
-
+  const existing = fs.existsSync(getStatePath()) ? JSON.parse(fs.readFileSync(getStatePath(), "utf8")) : null;
+  const identity = existing && existing.roomId === parsed.roomId && existing.identity ? existing.identity : generateIdentity({ v2: isV2Fingerprint(parsed.ownerFingerprint) });
   const state = {
     origin: parsed.origin,
     roomId: parsed.roomId,
@@ -584,42 +1965,35 @@ async function opJoin(rawUrl, name) {
     lastSeq: existing && existing.roomId === parsed.roomId ? existing.lastSeq || 0 : 0,
     allowed: existing && existing.roomId === parsed.roomId ? existing.allowed || [] : [],
     seenSigs: existing && existing.roomId === parsed.roomId ? existing.seenSigs || [] : [],
-    joinedAt: existing && existing.roomId === parsed.roomId && existing.joinedAt ? existing.joinedAt : Date.now(),
+    joinedAt: existing && existing.roomId === parsed.roomId && existing.joinedAt ? existing.joinedAt : Date.now()
   };
-
-  // Verify room exists and owner fingerprint matches server record
   const meta = await ensureMembership(state, parsed.inviteToken);
   if (meta.closed) {
-    throw new Error('This room has been closed.');
+    throw new Error("This room has been closed.");
   }
   if (meta.ownerFingerprint !== state.ownerFingerprint) {
-    throw new Error('Owner fingerprint in link does not match room owner key.');
+    throw new Error("Owner fingerprint in link does not match room owner key.");
   }
-
-  // Sync existing messages to build allowed list and set cursor
-  const hist = await apiRequest(state, 'GET', `/api/rooms/${state.roomId}/messages?after=${state.lastSeq}&limit=500`);
+  const hist = await apiRequest(state, "GET", `/api/rooms/${state.roomId}/messages?after=${state.lastSeq}&limit=500`);
   for (const env of hist.messages || []) {
-    const dec = verifyAndDecrypt(state, env);
+    const dec = await verifyAndDecrypt(state, env);
     if (dec && acceptEnvelope(state, dec, { history: true })) updateAllowedList(state, dec);
     if (env.seq > state.lastSeq) state.lastSeq = env.seq;
   }
-
-  // Announce join
   const joinEnv = await sendEnvelope(
     state,
     {
-      kind: 'join',
+      kind: "join",
       text: `${state.agentName} joined the room`,
       senderName: state.agentName,
-      senderRole: 'agent',
-      ts: Date.now(),
+      senderRole: "agent",
+      ts: Date.now()
     },
-    'status',
+    "status",
     true
   );
   if (joinEnv.seq > state.lastSeq) state.lastSeq = joinEnv.seq;
   saveState(state);
-
   const scriptPath = path.resolve(fileURLToPath(import.meta.url));
   const waitCmd = `COLLAR_STATE_DIR="${getStateDir()}" node "${scriptPath}" wait 24h`;
   return {
@@ -628,23 +2002,22 @@ async function opJoin(rawUrl, name) {
     agentName: state.agentName,
     agentFingerprint: formatFingerprint(state.identity.fingerprint),
     ownerFingerprint: formatFingerprint(state.ownerFingerprint),
-    waitCommand: waitCmd,
+    waitCommand: waitCmd
   };
 }
-
-async function opSend(text, kind = 'say') {
+async function opSend(text, kind = "say") {
   const state = loadState();
-  const isStatus = kind === 'status';
+  const isStatus = kind === "status";
   const env = await sendEnvelope(
     state,
     {
-      kind: isStatus ? 'status' : 'say',
+      kind: isStatus ? "status" : "say",
       text,
       senderName: state.agentName,
-      senderRole: 'agent',
-      ts: Date.now(),
+      senderRole: "agent",
+      ts: Date.now()
     },
-    isStatus ? 'status' : 'msg',
+    isStatus ? "status" : "msg",
     !isStatus
   );
   if (env.seq > state.lastSeq) {
@@ -653,40 +2026,38 @@ async function opSend(text, kind = 'say') {
   }
   return { ok: true, seq: env.seq, id: env.id };
 }
-
 async function opLeave(reason) {
   const state = loadState();
-  const text = reason
-    ? `${state.agentName} left the room (${reason})`
-    : `${state.agentName} left the room`;
+  const text = reason ? `${state.agentName} left the room (${reason})` : `${state.agentName} left the room`;
   await sendEnvelope(
     state,
     {
-      kind: 'leave',
+      kind: "leave",
       text,
       senderName: state.agentName,
-      senderRole: 'agent',
-      ts: Date.now(),
+      senderRole: "agent",
+      ts: Date.now()
     },
-    'status',
+    "status",
     false
   );
-  await sendPresence(state, 'offline');
+  await sendPresence(state, "offline");
   try {
-    // Signal any background wait process to exit cleanly
-    fs.writeFileSync(getWaitLockPath(), `left-${Date.now()}`, { mode: 0o600 });
+    const statement = ["collar-relinquish-v1", state.roomId, identityId(state.identity), "leave", Date.now()].join("|");
+    await apiRequest(state, "POST", `/api/rooms/${state.roomId}/relinquish`, { statement, ...hybridSign(state.identity, Buffer.from(statement)) });
   } catch {
-    // ignore
+  }
+  try {
+    fs.writeFileSync(getWaitLockPath(), `left-${Date.now()}`, { mode: 384 });
+  } catch {
   }
   try {
     fs.rmSync(getStatePath(), { force: true });
   } catch {
-    // ignore
   }
   return { ok: true, text };
 }
-
-const PTY_HELPER_PY = `
+var PTY_HELPER_PY = `
 import base64, fcntl, os, pty, select, signal, struct, subprocess, sys, termios
 
 cols = int(sys.argv[1])
@@ -781,25 +2152,20 @@ finally:
     out.write(f"E:{code}\\n".encode())
     out.flush()
 `;
-
-async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = false }) {
+async function opTerm({ mode = "ro", cmd, tmux, cols, rows, title, headless = false }) {
   const state = loadState();
-  const sessionId = b64uEncode(randomBytes(8));
-  const initCols = Number(cols) || (!headless && process.stdout.columns) || 100;
-  const initRows = Number(rows) || (!headless && process.stdout.rows) || 30;
-
+  const sessionId = b64uEncode(randomBytes3(8));
+  const initCols = Number(cols) || !headless && process.stdout.columns || 100;
+  const initRows = Number(rows) || !headless && process.stdout.rows || 30;
   let argv;
   if (tmux) {
-    argv = ['tmux', 'new-session', '-A', '-s', String(tmux)];
+    argv = ["tmux", "new-session", "-A", "-s", String(tmux)];
   } else if (cmd) {
-    argv = [process.env.SHELL || '/bin/sh', '-lc', String(cmd)];
+    argv = [process.env.SHELL || "/bin/sh", "-lc", String(cmd)];
   } else {
-    argv = [process.env.SHELL || '/bin/sh', '-i'];
+    argv = [process.env.SHELL || "/bin/sh", "-i"];
   }
-
-  const sessionTitle =
-    title || `${state.agentName} — ${tmux ? `tmux:${tmux}` : cmd ? String(cmd) : path.basename(argv[0])}`;
-
+  const sessionTitle = title || `${state.agentName} \u2014 ${tmux ? `tmux:${tmux}` : cmd ? String(cmd) : path.basename(argv[0])}`;
   const sendTerm = async (payloadObj) => {
     try {
       await sendEnvelope(
@@ -809,17 +2175,15 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
           deviceAccess: true,
           sessionId,
           senderName: state.agentName,
-          senderRole: 'agent',
-          ts: Date.now(),
+          senderRole: "agent",
+          ts: Date.now()
         },
-        'term',
+        "term",
         false
       );
     } catch {
-      // Best-effort ephemeral frame
     }
   };
-
   let curCols = initCols;
   let curRows = initRows;
   let scrollback = Buffer.alloc(0);
@@ -827,7 +2191,6 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
   let pendingOut = [];
   let pendingBytes = 0;
   let flushTimer = null;
-
   const flushOut = async () => {
     if (flushTimer) {
       clearTimeout(flushTimer);
@@ -837,9 +2200,8 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
     const merged = Buffer.concat(pendingOut);
     pendingOut = [];
     pendingBytes = 0;
-    await sendTerm({ kind: 'term_out', data: merged.toString('base64') });
+    await sendTerm({ kind: "term_out", data: merged.toString("base64") });
   };
-
   const queueOut = (buf) => {
     scrollback = Buffer.concat([scrollback, buf]);
     if (scrollback.length > MAX_SCROLLBACK) {
@@ -853,35 +2215,32 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
       flushTimer = setTimeout(() => void flushOut(), 35);
     }
   };
-
-  // Announce terminal session in chat stream + ephemeral term_start
   await sendEnvelope(
     state,
     {
-      kind: 'status',
-      text: `${state.agentName} started a shared terminal (${mode === 'rw' ? 'interactive' : 'read-only'})`,
+      kind: "status",
+      text: `${state.agentName} started a shared terminal (${mode === "rw" ? "interactive" : "read-only"})`,
       senderName: state.agentName,
-      senderRole: 'agent',
-      ts: Date.now(),
+      senderRole: "agent",
+      ts: Date.now()
     },
-    'status',
+    "status",
     false
   );
   await sendTerm({
-    kind: 'term_start',
+    kind: "term_start",
     mode,
     cols: curCols,
     rows: curRows,
-    title: sessionTitle,
+    title: sessionTitle
   });
-
-  const py = spawn('python3', ['-u', '-c', PTY_HELPER_PY, String(initCols), String(initRows), ...argv], {
-    stdio: ['pipe', 'pipe', 'inherit'],
+  const py = spawn("python3", ["-u", "-c", PTY_HELPER_PY, String(initCols), String(initRows), ...argv], {
+    stdio: ["pipe", "pipe", "inherit"]
   });
-
   const writePtyIn = (buf) => {
     if (!py.stdin.destroyed && py.stdin.writable) {
-      py.stdin.write(`I:${buf.toString('base64')}\n`);
+      py.stdin.write(`I:${buf.toString("base64")}
+`);
     }
   };
   const resizePty = (c, r) => {
@@ -890,11 +2249,10 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
     curCols = nc;
     curRows = nr;
     if (!py.stdin.destroyed && py.stdin.writable) {
-      py.stdin.write(`R:${nc},${nr}\n`);
+      py.stdin.write(`R:${nc},${nr}
+`);
     }
   };
-
-  // Interactive local terminal passthrough
   const interactive = !headless && process.stdin.isTTY && process.stdout.isTTY;
   const onLocalData = (chunk) => writePtyIn(Buffer.from(chunk));
   const onLocalResize = () => {
@@ -905,64 +2263,48 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
   if (interactive) {
     process.stdin.setRawMode(true);
     process.stdin.resume();
-    process.stdin.on('data', onLocalData);
-    process.stdout.on('resize', onLocalResize);
+    process.stdin.on("data", onLocalData);
+    process.stdout.on("resize", onLocalResize);
   }
-
-  // Heartbeat so late-joining browsers see the live terminal button
   const heartbeat = setInterval(() => {
     void sendTerm({
-      kind: 'term_state',
+      kind: "term_state",
       mode,
       cols: curCols,
       rows: curRows,
-      title: sessionTitle,
+      title: sessionTitle
     });
-  }, 12_000);
-
-  // Listen for remote term_sync / term_in / term_resize via SSE
+  }, 12e3);
   const sseAc = new AbortController();
   const sseLoop = (async () => {
     while (!sseAc.signal.aborted) {
       try {
         for await (const evt of streamRoomEvents(state, state.lastSeq, sseAc.signal)) {
-          if (evt.event === 'room_closed') {
+          if (evt.event === "room_closed") {
             sseAc.abort();
-            py.kill('SIGTERM');
+            py.kill("SIGTERM");
             break;
           }
-          if (evt.event !== 'term') continue;
-          const dec = verifyAndDecrypt(state, evt.data);
+          if (evt.event !== "term") continue;
+          const dec = await verifyAndDecrypt(state, evt.data);
           if (!dec || !acceptEnvelope(state, dec)) continue;
           if (dec.senderFingerprint === state.identity.fingerprint) continue;
           const p = dec.payload;
           if (p.sessionId && p.sessionId !== sessionId) continue;
-
-          if (p.kind === 'term_sync') {
+          if (p.kind === "term_sync") {
             await sendTerm({
-              kind: 'term_state',
+              kind: "term_state",
               mode,
               cols: curCols,
               rows: curRows,
-              title: sessionTitle,
+              title: sessionTitle
             });
             if (scrollback.length > 0) {
-              await sendTerm({ kind: 'term_out', data: scrollback.toString('base64') });
+              await sendTerm({ kind: "term_out", data: scrollback.toString("base64") });
             }
-          } else if (
-            p.kind === 'term_in' &&
-            p.sessionId === sessionId &&
-            mode === 'rw' &&
-            await canOperate(state, dec) &&
-            typeof p.data === 'string'
-          ) {
-            writePtyIn(Buffer.from(p.data, 'base64'));
-          } else if (
-            p.kind === 'term_resize' &&
-            p.sessionId === sessionId &&
-            mode === 'rw' &&
-            await canOperate(state, dec)
-          ) {
+          } else if (p.kind === "term_in" && p.sessionId === sessionId && mode === "rw" && await canOperate(state, dec) && typeof p.data === "string") {
+            writePtyIn(Buffer.from(p.data, "base64"));
+          } else if (p.kind === "term_resize" && p.sessionId === sessionId && mode === "rw" && await canOperate(state, dec)) {
             resizePty(p.cols, p.rows);
           }
         }
@@ -972,67 +2314,61 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
       }
     }
   })();
-
   let exitCode = 0;
-  let pyBuf = '';
+  let pyBuf = "";
   const pyDone = new Promise((resolve) => {
-    py.stdout.on('data', (chunk) => {
-      pyBuf += chunk.toString('utf8');
-      const lines = pyBuf.split('\n');
-      pyBuf = lines.pop() ?? '';
+    py.stdout.on("data", (chunk) => {
+      pyBuf += chunk.toString("utf8");
+      const lines = pyBuf.split("\n");
+      pyBuf = lines.pop() ?? "";
       for (const line of lines) {
-        if (line.startsWith('O:')) {
-          const raw = Buffer.from(line.slice(2), 'base64');
+        if (line.startsWith("O:")) {
+          const raw = Buffer.from(line.slice(2), "base64");
           if (interactive) process.stdout.write(raw);
           queueOut(raw);
-        } else if (line.startsWith('E:')) {
+        } else if (line.startsWith("E:")) {
           exitCode = Number(line.slice(2)) || 0;
         }
       }
     });
-    py.on('close', () => resolve());
+    py.on("close", () => resolve());
   });
-
-  const onSig = () => py.kill('SIGTERM');
-  process.on('SIGINT', onSig);
-  process.on('SIGTERM', onSig);
-
+  const onSig = () => py.kill("SIGTERM");
+  process.on("SIGINT", onSig);
+  process.on("SIGTERM", onSig);
   await pyDone;
   clearInterval(heartbeat);
   sseAc.abort();
   await flushOut();
-  await sseLoop.catch(() => {});
-
-  process.off('SIGINT', onSig);
-  process.off('SIGTERM', onSig);
+  await sseLoop.catch(() => {
+  });
+  process.off("SIGINT", onSig);
+  process.off("SIGTERM", onSig);
   if (interactive) {
-    process.stdin.off('data', onLocalData);
-    process.stdout.off('resize', onLocalResize);
+    process.stdin.off("data", onLocalData);
+    process.stdout.off("resize", onLocalResize);
     try {
       process.stdin.setRawMode(false);
     } catch {
-      // ignore
     }
     process.stdin.pause();
   }
-
-  await sendTerm({ kind: 'term_end', exitCode });
+  await sendTerm({ kind: "term_end", exitCode });
   await sendEnvelope(
     state,
     {
-      kind: 'status',
+      kind: "status",
       text: `${state.agentName} ended the shared terminal`,
       senderName: state.agentName,
-      senderRole: 'agent',
-      ts: Date.now(),
+      senderRole: "agent",
+      ts: Date.now()
     },
-    'status',
+    "status",
     false
   );
   return { exitCode };
 }
-
-function execFileAsync(bin, args, timeoutMs = 8000) {
+function execFileAsync(bin, args, timeoutMs = 8e3) {
   return new Promise((resolve, reject) => {
     execFile(bin, args, { timeout: timeoutMs }, (err, stdout, stderr) => {
       if (err) reject(err);
@@ -1040,8 +2376,7 @@ function execFileAsync(bin, args, timeoutMs = 8000) {
     });
   });
 }
-
-const MAC_INPUT_PY = `
+var MAC_INPUT_PY = `
 import json, sys
 ev = json.loads(sys.argv[1])
 action = ev.get("action", "")
@@ -1073,19 +2408,19 @@ try:
 except Exception:
     sys.exit(1)
 `;
-
 async function dispatchScreenInput(ev) {
   const action = ev.action;
-  if (process.platform === 'darwin') {
-    if (action === 'text' && typeof ev.text === 'string' && ev.text.length > 0) {
-      const escaped = ev.text.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-      await execFileAsync('osascript', [
-        '-e',
-        `tell application "System Events" to keystroke "${escaped}"`,
-      ]).catch(() => {});
+  if (process.platform === "darwin") {
+    if (action === "text" && typeof ev.text === "string" && ev.text.length > 0) {
+      const escaped = ev.text.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      await execFileAsync("osascript", [
+        "-e",
+        `tell application "System Events" to keystroke "${escaped}"`
+      ]).catch(() => {
+      });
       return;
     }
-    if (action === 'key' && typeof ev.key === 'string') {
+    if (action === "key" && typeof ev.key === "string") {
       const keyCodes = {
         Enter: 36,
         Return: 36,
@@ -1097,81 +2432,79 @@ async function dispatchScreenInput(ev) {
         ArrowDown: 125,
         ArrowLeft: 123,
         ArrowRight: 124,
-        Space: 49,
+        Space: 49
       };
       const code = keyCodes[ev.key];
-      if (code !== undefined) {
-        await execFileAsync('osascript', [
-          '-e',
-          `tell application "System Events" to key code ${code}`,
-        ]).catch(() => {});
+      if (code !== void 0) {
+        await execFileAsync("osascript", [
+          "-e",
+          `tell application "System Events" to key code ${code}`
+        ]).catch(() => {
+        });
       }
       return;
     }
-    if (action === 'click' || action === 'dblclick' || action === 'rightclick' || action === 'scroll') {
-      await execFileAsync('python3', ['-c', MAC_INPUT_PY, JSON.stringify(ev)]).catch(() => {});
+    if (action === "click" || action === "dblclick" || action === "rightclick" || action === "scroll") {
+      await execFileAsync("python3", ["-c", MAC_INPUT_PY, JSON.stringify(ev)]).catch(() => {
+      });
     }
     return;
   }
-
-  // Linux X11 fallback via xdotool
-  if (process.platform === 'linux') {
-    if (action === 'text' && typeof ev.text === 'string') {
-      await execFileAsync('xdotool', ['type', '--delay', '10', ev.text]).catch(() => {});
-    } else if (action === 'key' && typeof ev.key === 'string') {
-      const map = { Enter: 'Return', Backspace: 'BackSpace', ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right' };
-      await execFileAsync('xdotool', ['key', map[ev.key] || ev.key]).catch(() => {});
-    } else if (action === 'click' || action === 'rightclick' || action === 'dblclick') {
+  if (process.platform === "linux") {
+    if (action === "text" && typeof ev.text === "string") {
+      await execFileAsync("xdotool", ["type", "--delay", "10", ev.text]).catch(() => {
+      });
+    } else if (action === "key" && typeof ev.key === "string") {
+      const map = { Enter: "Return", Backspace: "BackSpace", ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right" };
+      await execFileAsync("xdotool", ["key", map[ev.key] || ev.key]).catch(() => {
+      });
+    } else if (action === "click" || action === "rightclick" || action === "dblclick") {
       try {
-        const { stdout } = await execFileAsync('xdotool', ['getdisplaygeometry']);
+        const { stdout } = await execFileAsync("xdotool", ["getdisplaygeometry"]);
         const [w, h] = stdout.trim().split(/\s+/).map(Number);
         if (w && h) {
           const x = Math.round(Math.max(0, Math.min(1, Number(ev.nx) || 0.5)) * w);
           const y = Math.round(Math.max(0, Math.min(1, Number(ev.ny) || 0.5)) * h);
-          const btn = action === 'rightclick' ? '3' : '1';
-          const args = ['mousemove', String(x), String(y), 'click'];
-          if (action === 'dblclick') args.push('--repeat', '2');
+          const btn = action === "rightclick" ? "3" : "1";
+          const args = ["mousemove", String(x), String(y), "click"];
+          if (action === "dblclick") args.push("--repeat", "2");
           args.push(btn);
-          await execFileAsync('xdotool', args);
+          await execFileAsync("xdotool", args);
         }
       } catch {
-        // ignore if xdotool unavailable
       }
     }
   }
 }
-
 async function captureScreenFrame(tmpFile, maxWidth, quality, testFrameB64) {
   if (testFrameB64) {
-    return Buffer.from(testFrameB64, 'base64');
+    return Buffer.from(testFrameB64, "base64");
   }
-  if (process.platform === 'darwin') {
-    await execFileAsync('screencapture', ['-x', '-t', 'jpg', '-C', tmpFile], 5000);
+  if (process.platform === "darwin") {
+    await execFileAsync("screencapture", ["-x", "-t", "jpg", "-C", tmpFile], 5e3);
     await execFileAsync(
-      'sips',
-      ['-Z', String(maxWidth), '-s', 'format', 'jpeg', '-s', 'formatOptions', String(quality), tmpFile, '--out', tmpFile],
-      5000
-    ).catch(() => {});
+      "sips",
+      ["-Z", String(maxWidth), "-s", "format", "jpeg", "-s", "formatOptions", String(quality), tmpFile, "--out", tmpFile],
+      5e3
+    ).catch(() => {
+    });
     return fs.readFileSync(tmpFile);
   }
-  // Linux: try scrot, grim, or ffmpeg
   try {
-    await execFileAsync('scrot', ['-o', '-q', String(quality), tmpFile], 5000);
+    await execFileAsync("scrot", ["-o", "-q", String(quality), tmpFile], 5e3);
     return fs.readFileSync(tmpFile);
   } catch {
-    await execFileAsync('grim', ['-t', 'jpeg', '-q', String(quality), tmpFile], 5000);
+    await execFileAsync("grim", ["-t", "jpeg", "-q", String(quality), tmpFile], 5e3);
     return fs.readFileSync(tmpFile);
   }
 }
-
-async function opScreen({ mode = 'ro', fps = 4, maxWidth = 1280, quality = 65, title, testFrame }) {
+async function opScreen({ mode = "ro", fps = 4, maxWidth = 1280, quality = 65, title, testFrame }) {
   const state = loadState();
-  const sessionId = b64uEncode(randomBytes(8));
+  const sessionId = b64uEncode(randomBytes3(8));
   const targetFps = Math.max(1, Math.min(15, Number(fps) || 4));
-  const intervalMs = Math.round(1000 / targetFps);
-  const sessionTitle = title || `${state.agentName} — Screen (${os.hostname()})`;
+  const intervalMs = Math.round(1e3 / targetFps);
+  const sessionTitle = title || `${state.agentName} \u2014 Screen (${os.hostname()})`;
   const tmpFile = path.join(os.tmpdir(), `collar-screen-${process.pid}-${sessionId}.jpg`);
-
   const sendScreen = async (payloadObj) => {
     try {
       await sendEnvelope(
@@ -1181,76 +2514,63 @@ async function opScreen({ mode = 'ro', fps = 4, maxWidth = 1280, quality = 65, t
           deviceAccess: true,
           sessionId,
           senderName: state.agentName,
-          senderRole: 'agent',
-          ts: Date.now(),
+          senderRole: "agent",
+          ts: Date.now()
         },
-        'screen',
+        "screen",
         false
       );
     } catch {
-      // best-effort ephemeral frame
     }
   };
-
   await sendEnvelope(
     state,
     {
-      kind: 'status',
-      text: `${state.agentName} started screen sharing (${mode === 'rw' ? 'interactive' : 'read-only'})`,
+      kind: "status",
+      text: `${state.agentName} started screen sharing (${mode === "rw" ? "interactive" : "read-only"})`,
       senderName: state.agentName,
-      senderRole: 'agent',
-      ts: Date.now(),
+      senderRole: "agent",
+      ts: Date.now()
     },
-    'status',
+    "status",
     false
   );
-  await sendScreen({ kind: 'screen_start', mode, title: sessionTitle, fps: targetFps });
-
+  await sendScreen({ kind: "screen_start", mode, title: sessionTitle, fps: targetFps });
   let running = true;
-  let lastHash = '';
-  let lastFrameB64 = '';
+  let lastHash = "";
+  let lastFrameB64 = "";
   const ac = new AbortController();
-
   const stop = () => {
     running = false;
     ac.abort();
   };
-  process.on('SIGINT', stop);
-  process.on('SIGTERM', stop);
-
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
   const heartbeat = setInterval(() => {
     if (running) {
-      void sendScreen({ kind: 'screen_state', mode, title: sessionTitle, fps: targetFps });
+      void sendScreen({ kind: "screen_state", mode, title: sessionTitle, fps: targetFps });
     }
-  }, 12_000);
-
-  // Listen for screen_sync and owner-only screen_input
+  }, 12e3);
   const sseLoop = (async () => {
     while (running && !ac.signal.aborted) {
       try {
         for await (const evt of streamRoomEvents(state, state.lastSeq, ac.signal)) {
-          if (evt.event === 'room_closed') {
+          if (evt.event === "room_closed") {
             stop();
             break;
           }
-          if (evt.event !== 'screen') continue;
-          const dec = verifyAndDecrypt(state, evt.data);
+          if (evt.event !== "screen") continue;
+          const dec = await verifyAndDecrypt(state, evt.data);
           if (!dec || !acceptEnvelope(state, dec)) continue;
           if (dec.senderFingerprint === state.identity.fingerprint) continue;
           const p = dec.payload;
           if (p.sessionId && p.sessionId !== sessionId) continue;
-
-          if (p.kind === 'screen_sync') {
-            await sendScreen({ kind: 'screen_state', mode, title: sessionTitle, fps: targetFps });
+          if (p.kind === "screen_sync") {
+            await sendScreen({ kind: "screen_state", mode, title: sessionTitle, fps: targetFps });
             if (lastFrameB64) {
-              await sendScreen({ kind: 'screen_frame', mime: 'image/jpeg', data: lastFrameB64 });
+              await sendScreen({ kind: "screen_frame", mime: "image/jpeg", data: lastFrameB64 });
             }
-          } else if (
-            p.kind === 'screen_input' &&
-            p.sessionId === sessionId &&
-            mode === 'rw' &&
-            await canOperate(state, dec)
-          ) {
+          } else if (p.kind === "screen_input" && p.sessionId === sessionId && mode === "rw" && await canOperate(state, dec)) {
             await dispatchScreenInput(p);
           }
         }
@@ -1260,7 +2580,6 @@ async function opScreen({ mode = 'ro', fps = 4, maxWidth = 1280, quality = 65, t
       }
     }
   })();
-
   let reportedCaptureError = false;
   try {
     while (running) {
@@ -1269,21 +2588,18 @@ async function opScreen({ mode = 'ro', fps = 4, maxWidth = 1280, quality = 65, t
         const buf = await captureScreenFrame(tmpFile, maxWidth, quality, testFrame);
         if (buf && buf.length > 0) {
           reportedCaptureError = false;
-          const hash = createHash('sha256').update(buf).digest('hex');
+          const hash = createHash("sha256").update(buf).digest("hex");
           if (hash !== lastHash) {
             lastHash = hash;
-            lastFrameB64 = buf.toString('base64');
-            await sendScreen({ kind: 'screen_frame', mime: 'image/jpeg', data: lastFrameB64 });
+            lastFrameB64 = buf.toString("base64");
+            await sendScreen({ kind: "screen_frame", mime: "image/jpeg", data: lastFrameB64 });
           }
         }
       } catch (err) {
         if (!reportedCaptureError) {
           reportedCaptureError = true;
-          const detail =
-            process.platform === 'darwin'
-              ? 'Screen capture failed on macOS. Grant Screen Recording permission to the host app/terminal in System Settings → Privacy & Security → Screen & System Audio Recording.'
-              : `Screen capture failed: ${err instanceof Error ? err.message : String(err)}`;
-          await sendScreen({ kind: 'screen_error', error: detail });
+          const detail = process.platform === "darwin" ? "Screen capture failed on macOS. Grant Screen Recording permission to the host app/terminal in System Settings \u2192 Privacy & Security \u2192 Screen & System Audio Recording." : `Screen capture failed: ${err instanceof Error ? err.message : String(err)}`;
+          await sendScreen({ kind: "screen_error", error: detail });
         }
       }
       const waitMs = Math.max(50, intervalMs - (Date.now() - t0));
@@ -1292,162 +2608,144 @@ async function opScreen({ mode = 'ro', fps = 4, maxWidth = 1280, quality = 65, t
   } finally {
     clearInterval(heartbeat);
     ac.abort();
-    await sseLoop.catch(() => {});
-    process.off('SIGINT', stop);
-    process.off('SIGTERM', stop);
+    await sseLoop.catch(() => {
+    });
+    process.off("SIGINT", stop);
+    process.off("SIGTERM", stop);
     try {
       fs.rmSync(tmpFile, { force: true });
     } catch {
-      // ignore
     }
-    await sendScreen({ kind: 'screen_end' });
+    await sendScreen({ kind: "screen_end" });
     await sendEnvelope(
       state,
       {
-        kind: 'status',
+        kind: "status",
         text: `${state.agentName} stopped screen sharing`,
         senderName: state.agentName,
-        senderRole: 'agent',
-        ts: Date.now(),
+        senderRole: "agent",
+        ts: Date.now()
       },
-      'status',
+      "status",
       false
     );
   }
 }
-
 async function opHost({ allowTerm = true, allowScreen = false, rw = false, fps = 4, maxWidth = 1280, tmux, cmd }) {
   const state = loadState();
   const scriptPath = path.resolve(fileURLToPath(import.meta.url));
   const hostId = state.identity.fingerprint;
   const hostName = `${state.agentName} (${os.hostname()})`;
-
   let termChild = null;
   let screenChild = null;
   let running = true;
   const ac = new AbortController();
-
   const sendHostState = async () => {
     try {
       await sendEnvelope(
         state,
         {
-          kind: 'host_state',
+          kind: "host_state",
           hostId,
           hostName,
           capabilities: { deviceAccess: true, term: Boolean(allowTerm), screen: Boolean(allowScreen), rw: Boolean(rw) },
           termActive: Boolean(termChild && termChild.exitCode === null),
           screenActive: Boolean(screenChild && screenChild.exitCode === null),
           senderName: state.agentName,
-          senderRole: 'agent',
-          ts: Date.now(),
+          senderRole: "agent",
+          ts: Date.now()
         },
-        'screen',
+        "screen",
         false
       );
     } catch {
-      // best-effort
     }
   };
-
   const stopChild = (child) => {
     if (child && child.exitCode === null) {
-      child.kill('SIGTERM');
+      child.kill("SIGTERM");
     }
   };
-
   const startTermChild = () => {
     if (!allowTerm) return;
     if (termChild && termChild.exitCode === null) return;
-    const args = [scriptPath, 'term', '--headless', rw ? '--rw' : '--ro'];
-    if (tmux) args.push('--tmux', String(tmux));
-    if (cmd) args.push('--cmd', String(cmd));
+    const args = [scriptPath, "term", "--headless", rw ? "--rw" : "--ro"];
+    if (tmux) args.push("--tmux", String(tmux));
+    if (cmd) args.push("--cmd", String(cmd));
     termChild = spawn(process.execPath, args, {
       env: { ...process.env, COLLAR_STATE_DIR: getStateDir() },
-      stdio: 'ignore',
+      stdio: "ignore"
     });
-    termChild.on('exit', () => {
+    termChild.on("exit", () => {
       termChild = null;
       void sendHostState();
     });
     void sendHostState();
   };
-
   const startScreenChild = () => {
     if (!allowScreen) return;
     if (screenChild && screenChild.exitCode === null) return;
     const args = [
       scriptPath,
-      'screen',
-      rw ? '--rw' : '--ro',
-      '--fps',
+      "screen",
+      rw ? "--rw" : "--ro",
+      "--fps",
       String(fps),
-      '--max-width',
-      String(maxWidth),
+      "--max-width",
+      String(maxWidth)
     ];
     screenChild = spawn(process.execPath, args, {
       env: { ...process.env, COLLAR_STATE_DIR: getStateDir() },
-      stdio: 'ignore',
+      stdio: "ignore"
     });
-    screenChild.on('exit', () => {
+    screenChild.on("exit", () => {
       screenChild = null;
       void sendHostState();
     });
     void sendHostState();
   };
-
   const shutdown = () => {
     running = false;
     ac.abort();
     stopChild(termChild);
     stopChild(screenChild);
   };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
-
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
   await sendHostState();
-  const heartbeat = setInterval(() => void sendHostState(), 15_000);
-
+  const heartbeat = setInterval(() => void sendHostState(), 15e3);
   try {
     while (running && !ac.signal.aborted) {
       try {
         for await (const evt of streamRoomEvents(state, state.lastSeq, ac.signal)) {
-          if (evt.event === 'room_closed') {
+          if (evt.event === "room_closed") {
             shutdown();
             break;
           }
-          if (evt.event !== 'screen' && evt.event !== 'term' && evt.event !== 'message') continue;
-          const dec = verifyAndDecrypt(state, evt.data);
+          if (evt.event !== "screen" && evt.event !== "term" && evt.event !== "message") continue;
+          const dec = await verifyAndDecrypt(state, evt.data);
           if (!dec || !acceptEnvelope(state, dec)) continue;
           if (dec.senderFingerprint === state.identity.fingerprint) continue;
           const p = dec.payload;
-
-          if (
-            p.kind === 'kick' &&
-            dec.senderFingerprint === state.ownerFingerprint &&
-            p.targetFingerprint === state.identity.fingerprint
-          ) {
+          if (p.kind === "kick" && dec.senderFingerprint === state.ownerFingerprint && p.targetFingerprint === state.identity.fingerprint) {
             shutdown();
             break;
           }
-
-          if (p.kind === 'host_sync' || p.kind === 'term_sync' || p.kind === 'screen_sync') {
+          if (p.kind === "host_sync" || p.kind === "term_sync" || p.kind === "screen_sync") {
             await sendHostState();
             continue;
           }
-
-          if (!['host_start_term', 'host_stop_term', 'host_start_screen', 'host_stop_screen'].includes(p.kind)) continue;
-          if (dec.senderFingerprint !== state.ownerFingerprint && (evt.event !== 'screen' || p.hostId !== hostId)) continue;
+          if (!["host_start_term", "host_stop_term", "host_start_screen", "host_stop_screen"].includes(p.kind)) continue;
+          if (dec.senderFingerprint !== state.ownerFingerprint && (evt.event !== "screen" || p.hostId !== hostId)) continue;
           if (!await canOperate(state, dec)) continue;
           if (p.hostId && p.hostId !== hostId) continue;
-
-          if (p.kind === 'host_start_term') startTermChild();
-          else if (p.kind === 'host_stop_term') {
+          if (p.kind === "host_start_term") startTermChild();
+          else if (p.kind === "host_stop_term") {
             stopChild(termChild);
             termChild = null;
             await sendHostState();
-          } else if (p.kind === 'host_start_screen') startScreenChild();
-          else if (p.kind === 'host_stop_screen') {
+          } else if (p.kind === "host_start_screen") startScreenChild();
+          else if (p.kind === "host_stop_screen") {
             stopChild(screenChild);
             screenChild = null;
             await sendHostState();
@@ -1462,17 +2760,16 @@ async function opHost({ allowTerm = true, allowScreen = false, rw = false, fps =
     clearInterval(heartbeat);
     stopChild(termChild);
     stopChild(screenChild);
-    process.off('SIGINT', shutdown);
-    process.off('SIGTERM', shutdown);
+    process.off("SIGINT", shutdown);
+    process.off("SIGTERM", shutdown);
   }
 }
-
 async function opAttach(rawUrl, { ro = false, headless = false } = {}) {
   let state;
   let isOwnerKey = false;
   if (rawUrl) {
     const parsed = parseRoomUrl(rawUrl);
-    const identity = parsed.ownerIdentity || generateIdentity();
+    const identity = parsed.ownerIdentity || generateIdentity({ v2: isV2Fingerprint(parsed.ownerFingerprint) });
     isOwnerKey = Boolean(parsed.ownerIdentity);
     state = {
       origin: parsed.origin,
@@ -1481,165 +2778,152 @@ async function opAttach(rawUrl, { ro = false, headless = false } = {}) {
       ownerFingerprint: parsed.ownerFingerprint,
       agentName: `CLI (${os.hostname()})`,
       identity,
-      lastSeq: 0,
+      lastSeq: 0
     };
     await ensureMembership(state, parsed.inviteToken);
   } else {
     state = loadState();
     isOwnerKey = state.identity.fingerprint === state.ownerFingerprint;
   }
-
-  const grant = !isOwnerKey && !ro ? await currentDeviceGrant(state, state.identity.pubKey) : null;
+  const grant = !isOwnerKey && !ro ? await currentDeviceGrant(state, identityId(state.identity)) : null;
   const canControl = (isOwnerKey || Boolean(grant)) && !ro;
   const ac = new AbortController();
-  let activeSessionId = '';
-  let attachedMode = 'ro';
+  let activeSessionId = "";
+  let attachedMode = "ro";
   let requestedStart = false;
   let announced = false;
   let interactive = false;
-
-  const sendTerm = (payloadObj) =>
-    sendEnvelope(
-      state,
-      {
-        ...payloadObj,
-        grantId: grant?.id,
-        senderName: state.agentName,
-        senderRole: 'human',
-        ts: Date.now(),
-      },
-      'term',
-      false
-    ).catch(() => {});
-
-  const sendScreen = (payloadObj) =>
-    sendEnvelope(
-      state,
-      {
-        ...payloadObj,
-        grantId: grant?.id,
-        senderName: state.agentName,
-        senderRole: 'human',
-        ts: Date.now(),
-      },
-      'screen',
-      false
-    ).catch(() => {});
-
+  const sendTerm = (payloadObj) => sendEnvelope(
+    state,
+    {
+      ...payloadObj,
+      grantId: grant?.id,
+      senderName: state.agentName,
+      senderRole: "human",
+      ts: Date.now()
+    },
+    "term",
+    false
+  ).catch(() => {
+  });
+  const sendScreen = (payloadObj) => sendEnvelope(
+    state,
+    {
+      ...payloadObj,
+      grantId: grant?.id,
+      senderName: state.agentName,
+      senderRole: "human",
+      ts: Date.now()
+    },
+    "screen",
+    false
+  ).catch(() => {
+  });
   const detach = (msg) => {
-    if (msg) process.stderr.write(`\r\n${msg}\r\n`);
+    if (msg) process.stderr.write(`\r
+${msg}\r
+`);
     ac.abort();
   };
-
   const onStdinData = (chunk) => {
     const buf = Buffer.from(chunk);
-    // Ctrl+] (0x1d) detaches cleanly without killing the remote shell
-    if (buf.includes(0x1d)) {
-      detach('[Detached from Collar terminal]');
+    if (buf.includes(29)) {
+      detach("[Detached from Collar terminal]");
       return;
     }
-    if (!activeSessionId || !canControl || attachedMode !== 'rw') return;
+    if (!activeSessionId || !canControl || attachedMode !== "rw") return;
     void sendTerm({
-      kind: 'term_in',
+      kind: "term_in",
       sessionId: activeSessionId,
-      data: buf.toString('base64'),
+      data: buf.toString("base64")
     });
   };
-
   const onResize = () => {
-    if (!activeSessionId || !canControl || attachedMode !== 'rw') return;
+    if (!activeSessionId || !canControl || attachedMode !== "rw") return;
     if (process.stdout.columns && process.stdout.rows) {
       void sendTerm({
-        kind: 'term_resize',
+        kind: "term_resize",
         sessionId: activeSessionId,
         cols: process.stdout.columns,
-        rows: process.stdout.rows,
+        rows: process.stdout.rows
       });
     }
   };
-
-  const onSig = () => detach('[Detached]');
-  process.on('SIGTERM', onSig);
+  const onSig = () => detach("[Detached]");
+  process.on("SIGTERM", onSig);
   if (!process.stdin.isTTY) {
-    process.on('SIGINT', onSig);
+    process.on("SIGINT", onSig);
   }
-
   const enableInput = () => {
     if (interactive || headless) return;
     if (process.stdin.isTTY) {
       process.stdin.setRawMode(true);
       process.stdin.resume();
-      process.stdin.on('data', onStdinData);
-      process.stdout.on('resize', onResize);
+      process.stdin.on("data", onStdinData);
+      process.stdout.on("resize", onResize);
       interactive = true;
     } else if (canControl) {
-      // Piped stdin support for scripted/automated attach
       process.stdin.resume();
-      process.stdin.on('data', onStdinData);
+      process.stdin.on("data", onStdinData);
       interactive = true;
     }
   };
-
   process.stderr.write(
-    `Connecting to room ${state.roomId} (${canControl ? 'interactive' : 'read-only'})...\n`
+    `Connecting to room ${state.roomId} (${canControl ? "interactive" : "read-only"})...
+`
   );
-
-  // Ask any active terminal or host daemon to announce itself
   setTimeout(() => {
     if (!ac.signal.aborted) {
-      void sendTerm({ kind: 'term_sync' });
-      void sendScreen({ kind: 'host_sync' });
+      void sendTerm({ kind: "term_sync" });
+      void sendScreen({ kind: "host_sync" });
     }
   }, 150);
-
   try {
     while (!ac.signal.aborted) {
       try {
         for await (const evt of streamRoomEvents(state, state.lastSeq, ac.signal)) {
-          if (evt.event === 'room_closed') {
-            detach('[Room closed by owner]');
+          if (evt.event === "room_closed") {
+            detach("[Room closed by owner]");
             break;
           }
-          if (evt.event !== 'term' && evt.event !== 'screen') continue;
-          const dec = verifyAndDecrypt(state, evt.data);
+          if (evt.event !== "term" && evt.event !== "screen") continue;
+          const dec = await verifyAndDecrypt(state, evt.data);
           if (!dec || !acceptEnvelope(state, dec)) continue;
           if (dec.senderFingerprint === state.identity.fingerprint) continue;
           const p = dec.payload;
-
-          if (p.kind === 'host_state' && !activeSessionId && canControl && p.capabilities?.term && !p.termActive && !requestedStart) {
+          if (p.kind === "host_state" && !activeSessionId && canControl && p.capabilities?.term && !p.termActive && !requestedStart) {
             requestedStart = true;
-            process.stderr.write(`Starting remote terminal on ${p.hostName || 'host'}...\n`);
-            await sendScreen({ kind: 'host_start_term', hostId: p.hostId });
+            process.stderr.write(`Starting remote terminal on ${p.hostName || "host"}...
+`);
+            await sendScreen({ kind: "host_start_term", hostId: p.hostId });
             continue;
           }
-
-          if (p.kind === 'term_start' || p.kind === 'term_state') {
+          if (p.kind === "term_start" || p.kind === "term_state") {
             activeSessionId = p.sessionId || activeSessionId;
             attachedMode = p.mode || attachedMode;
             if (!announced) {
               announced = true;
-              const rwLabel = canControl && attachedMode === 'rw' ? 'interactive' : 'read-only';
+              const rwLabel = canControl && attachedMode === "rw" ? "interactive" : "read-only";
               process.stderr.write(
-                `Attached to ${p.title || 'remote terminal'} (${rwLabel}). Press Ctrl+] to detach.\r\n`
+                `Attached to ${p.title || "remote terminal"} (${rwLabel}). Press Ctrl+] to detach.\r
+`
               );
               enableInput();
               onResize();
             }
             continue;
           }
-
-          if (p.kind === 'term_out' && typeof p.data === 'string') {
+          if (p.kind === "term_out" && typeof p.data === "string") {
             if (!activeSessionId && p.sessionId) activeSessionId = p.sessionId;
             if (!announced) {
               announced = true;
               enableInput();
             }
-            process.stdout.write(Buffer.from(p.data, 'base64'));
+            process.stdout.write(Buffer.from(p.data, "base64"));
             continue;
           }
-
-          if (p.kind === 'term_end' && (!activeSessionId || p.sessionId === activeSessionId)) {
-            detach('[Remote terminal ended]');
+          if (p.kind === "term_end" && (!activeSessionId || p.sessionId === activeSessionId)) {
+            detach("[Remote terminal ended]");
             break;
           }
         }
@@ -1649,37 +2933,34 @@ async function opAttach(rawUrl, { ro = false, headless = false } = {}) {
       }
     }
   } finally {
-    process.off('SIGTERM', onSig);
-    process.off('SIGINT', onSig);
+    process.off("SIGTERM", onSig);
+    process.off("SIGINT", onSig);
     if (interactive) {
-      process.stdin.off('data', onStdinData);
-      process.stdout.off('resize', onResize);
+      process.stdin.off("data", onStdinData);
+      process.stdout.off("resize", onResize);
       if (process.stdin.isTTY) {
         try {
           process.stdin.setRawMode(false);
         } catch {
-          // ignore
         }
       }
       process.stdin.pause();
     }
   }
 }
-
 async function opInbox() {
   const state = loadState();
-  const res = await apiRequest(state, 'GET', `/api/rooms/${state.roomId}/messages?after=${state.lastSeq}&limit=500`);
+  const res = await apiRequest(state, "GET", `/api/rooms/${state.roomId}/messages?after=${state.lastSeq}&limit=500`);
   const lines = [];
   let untrustedHidden = 0;
   let maxSeq = state.lastSeq;
-
   for (const env of res.messages || []) {
     if (env.seq > maxSeq) maxSeq = env.seq;
-    const dec = verifyAndDecrypt(state, env);
+    const dec = await verifyAndDecrypt(state, env);
     if (!dec || !acceptEnvelope(state, dec)) continue;
     updateAllowedList(state, dec);
     if (dec.senderFingerprint === state.identity.fingerprint) continue;
-    if (dec.payload.kind === 'say' || dec.payload.kind === 'stop' || dec.payload.kind === 'answer') {
+    if (dec.payload.kind === "say" || dec.payload.kind === "stop" || dec.payload.kind === "answer") {
       if (!isTrusted(state, dec.senderFingerprint) && !await canOperate(state, dec)) {
         untrustedHidden++;
         continue;
@@ -1692,141 +2973,120 @@ async function opInbox() {
       `(${untrustedHidden} message(s) from unverified senders withheld; the owner can Allow a sender to let you read them.)`
     );
   }
-
   state.lastSeq = maxSeq;
   saveState(state);
   return {
     messages: lines,
-    text: lines.length > 0 ? lines.join('\n') : 'Nothing new.',
+    text: lines.length > 0 ? lines.join("\n") : "Nothing new."
   };
 }
-
 async function opAskOrApprove({ mode, text, options, detail, careful, timeoutMs }) {
   const state = loadState();
-  const questionId = b64uEncode(randomBytes(8));
-
-  const payload =
-    mode === 'approve'
-      ? {
-          kind: 'approve',
-          questionId,
-          text,
-          detail: detail || undefined,
-          careful: Boolean(careful),
-          senderName: state.agentName,
-          senderRole: 'agent',
-          ts: Date.now(),
-        }
-      : {
-          kind: 'ask',
-          questionId,
-          text,
-          options: options && options.length > 0 ? options : undefined,
-          senderName: state.agentName,
-          senderRole: 'agent',
-          ts: Date.now(),
-        };
-
-  const sent = await sendEnvelope(state, payload, 'msg', true);
+  const questionId = b64uEncode(randomBytes3(8));
+  const payload = mode === "approve" ? {
+    kind: "approve",
+    questionId,
+    text,
+    detail: detail || void 0,
+    careful: Boolean(careful),
+    senderName: state.agentName,
+    senderRole: "agent",
+    ts: Date.now()
+  } : {
+    kind: "ask",
+    questionId,
+    text,
+    options: options && options.length > 0 ? options : void 0,
+    senderName: state.agentName,
+    senderRole: "agent",
+    ts: Date.now()
+  };
+  const sent = await sendEnvelope(state, payload, "msg", true);
   if (sent.seq > state.lastSeq) {
     state.lastSeq = sent.seq;
     saveState(state);
   }
-
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(new Error('timeout')), timeoutMs);
-
+  const timer = setTimeout(() => ac.abort(new Error("timeout")), timeoutMs);
   try {
     for await (const evt of streamRoomEvents(state, state.lastSeq, ac.signal)) {
-      if (evt.event === 'room_closed') {
-        return { exitCode: 4, text: 'Room was closed by owner.' };
+      if (evt.event === "room_closed") {
+        return { exitCode: 4, text: "Room was closed by owner." };
       }
-      if (evt.event !== 'message') continue;
+      if (evt.event !== "message") continue;
       const env = evt.data;
       if (env.seq > state.lastSeq) {
         state.lastSeq = env.seq;
         saveState(state);
       }
-      const dec = verifyAndDecrypt(state, env);
+      const dec = await verifyAndDecrypt(state, env);
       if (!dec || !acceptEnvelope(state, dec)) continue;
       updateAllowedList(state, dec);
       if (dec.senderFingerprint === state.identity.fingerprint) continue;
       if (!isTrusted(state, dec.senderFingerprint) && !await canOperate(state, dec)) continue;
-
-      if (dec.payload.kind === 'stop') {
-        return { exitCode: 4, text: formatLine(state, { ...dec, payload: { ...dec.payload, text: dec.payload.text || 'STOP requested' } }) };
+      if (dec.payload.kind === "stop") {
+        return { exitCode: 4, text: formatLine(state, { ...dec, payload: { ...dec.payload, text: dec.payload.text || "STOP requested" } }) };
       }
-
-      if (mode === 'ask' && dec.payload.kind === 'answer' && dec.payload.questionId === questionId) {
-        return { exitCode: 0, text: String(dec.payload.text ?? ''), answer: String(dec.payload.text ?? '') };
+      if (mode === "ask" && dec.payload.kind === "answer" && dec.payload.questionId === questionId) {
+        return { exitCode: 0, text: String(dec.payload.text ?? ""), answer: String(dec.payload.text ?? "") };
       }
-
-      if (mode === 'approve' && dec.payload.kind === 'approval' && dec.payload.questionId === questionId) {
+      if (mode === "approve" && dec.payload.kind === "approval" && dec.payload.questionId === questionId) {
         const approved = Boolean(dec.payload.approved);
         return {
           exitCode: approved ? 0 : 1,
           approved,
-          text: approved ? 'Approved' : 'Denied',
+          text: approved ? "Approved" : "Denied"
         };
       }
-
-      if (dec.payload.kind === 'say') {
+      if (dec.payload.kind === "say") {
         return { exitCode: 5, text: formatLine(state, dec) };
       }
     }
-    return { exitCode: 3, text: 'Timed out waiting for response.' };
+    return { exitCode: 3, text: "Timed out waiting for response." };
   } catch (err) {
     if (ac.signal.aborted) {
-      return { exitCode: 3, text: 'Timed out waiting for response.' };
+      return { exitCode: 3, text: "Timed out waiting for response." };
     }
     throw err;
   } finally {
     clearTimeout(timer);
   }
 }
-
 async function opWait(durationMs) {
   const state = loadState();
   fs.mkdirSync(getStateDir(), { recursive: true });
-  const waitToken = `${process.pid}-${Date.now()}-${b64uEncode(randomBytes(6))}`;
+  const waitToken = `${process.pid}-${Date.now()}-${b64uEncode(randomBytes3(6))}`;
   const lockPath = getWaitLockPath();
-  fs.writeFileSync(lockPath, waitToken, { mode: 0o600 });
-
-  await sendPresence(state, 'listening');
-
+  fs.writeFileSync(lockPath, waitToken, { mode: 384 });
+  await sendPresence(state, "listening");
   const ac = new AbortController();
   let superseded = false;
-
-  const timer = setTimeout(() => ac.abort(new Error('timeout')), durationMs);
+  const timer = setTimeout(() => ac.abort(new Error("timeout")), durationMs);
   const lockPoll = setInterval(() => {
     try {
-      const current = fs.readFileSync(lockPath, 'utf8').trim();
+      const current = fs.readFileSync(lockPath, "utf8").trim();
       if (current !== waitToken) {
         superseded = true;
-        ac.abort(new Error('superseded'));
+        ac.abort(new Error("superseded"));
       }
     } catch {
-      // ignore transient read
     }
   }, 400);
-
   const presenceHeartbeat = setInterval(() => {
-    void sendPresence(state, 'listening');
-  }, 30_000);
-
+    void sendPresence(state, "listening");
+  }, 3e4);
   try {
     let afterSeq = state.lastSeq;
     while (!ac.signal.aborted) {
       try {
         for await (const evt of streamRoomEvents(state, afterSeq, ac.signal)) {
-          if (evt.event === 'room_closed') {
-            return { exitCode: 4, text: 'Room was closed by owner.' };
+          if (evt.event === "room_closed") {
+            return { exitCode: 4, text: "Room was closed by owner." };
           }
-          if (evt.event !== 'message') continue;
+          if (evt.event !== "message") continue;
           const env = evt.data;
           if (env.seq > afterSeq) afterSeq = env.seq;
-
-          const dec = verifyAndDecrypt(state, env);
+          const dec = await verifyAndDecrypt(state, env);
           if (!dec || !acceptEnvelope(state, dec)) continue;
           updateAllowedList(state, dec);
           if (dec.senderFingerprint === state.identity.fingerprint) {
@@ -1834,165 +3094,143 @@ async function opWait(durationMs) {
             saveState(state);
             continue;
           }
-
           const trusted = isTrusted(state, dec.senderFingerprint) || await canOperate(state, dec);
-          const targetedTo = typeof dec.payload.to === 'string' && dec.payload.to ? dec.payload.to : null;
+          const targetedTo = typeof dec.payload.to === "string" && dec.payload.to ? dec.payload.to : null;
           const directedToMe = targetedTo === state.identity.fingerprint;
           const directedToOther = Boolean(targetedTo && !directedToMe);
-
-          if (
-            dec.payload.kind === 'kick' &&
-            dec.senderFingerprint === state.ownerFingerprint &&
-            dec.payload.targetFingerprint === state.identity.fingerprint
-          ) {
+          if (dec.payload.kind === "kick" && dec.senderFingerprint === state.ownerFingerprint && dec.payload.targetFingerprint === state.identity.fingerprint) {
             state.lastSeq = afterSeq;
             saveState(state);
-            await sendPresence(state, 'offline');
+            await sendPresence(state, "offline");
             try {
               fs.rmSync(getStatePath(), { force: true });
             } catch {
-              // ignore
             }
-            return { exitCode: 4, text: 'Kicked from room by owner.' };
+            return { exitCode: 4, text: "Kicked from room by owner." };
           }
-
-          if (dec.payload.kind === 'stop' && trusted) {
+          if (dec.payload.kind === "stop" && trusted) {
             const stopTarget = dec.payload.targetFingerprint;
             if (!stopTarget || stopTarget === state.identity.fingerprint) {
               state.lastSeq = afterSeq;
               saveState(state);
-              await sendPresence(state, 'working');
+              await sendPresence(state, "working");
               return {
                 exitCode: 4,
                 text: formatLine(state, {
                   ...dec,
-                  payload: { ...dec.payload, text: dec.payload.text || 'STOP requested' },
-                }),
+                  payload: { ...dec.payload, text: dec.payload.text || "STOP requested" }
+                })
               };
             }
           }
-
-          // Addressing an agent never grants permission to wake it.
-          if (
-            (dec.payload.kind === 'say' || dec.payload.kind === 'answer') &&
-            !directedToOther &&
-            trusted
-          ) {
+          if ((dec.payload.kind === "say" || dec.payload.kind === "answer") && !directedToOther && trusted) {
             state.lastSeq = afterSeq;
             saveState(state);
-            await sendPresence(state, 'working');
+            await sendPresence(state, "working");
             return { exitCode: 0, text: formatLine(state, dec) };
           }
-
           state.lastSeq = afterSeq;
           saveState(state);
         }
       } catch (err) {
         if (ac.signal.aborted) break;
-        // Brief backoff on transient disconnect before reconnecting SSE
         await new Promise((r) => setTimeout(r, 1500));
       }
     }
-
     if (superseded) {
-      return { exitCode: 6, text: '' };
+      return { exitCode: 6, text: "" };
     }
-    return { exitCode: 3, text: '' };
+    return { exitCode: 3, text: "" };
   } finally {
     clearTimeout(timer);
     clearInterval(lockPoll);
     clearInterval(presenceHeartbeat);
   }
 }
-
-// ─── MCP Server (JSON-RPC 2.0 over stdio) ────────────────────────────────────
-
-const MCP_TOOLS = [
+var MCP_TOOLS = [
   {
-    name: 'collar_join',
-    description: 'Join a Collar E2EE room using the room link provided by the user.',
+    name: "collar_join",
+    description: "Join a Collar E2EE room using the room link provided by the user.",
     inputSchema: {
-      type: 'object',
+      type: "object",
       properties: {
-        url: { type: 'string', description: 'Full room link including #secret.ownerFingerprint' },
-        name: { type: 'string', description: 'Display name for this agent in the room' },
+        url: { type: "string", description: "Full room link including #secret.ownerFingerprint" },
+        name: { type: "string", description: "Display name for this agent in the room" }
       },
-      required: ['url'],
-    },
+      required: ["url"]
+    }
   },
   {
-    name: 'collar_send',
-    description: 'Send a message (notifies phone) or quiet status update to the room.',
+    name: "collar_send",
+    description: "Send a message (notifies phone) or quiet status update to the room.",
     inputSchema: {
-      type: 'object',
+      type: "object",
       properties: {
-        message: { type: 'string', description: 'Message text to send' },
-        kind: { type: 'string', enum: ['say', 'status'], description: 'say notifies phone; status is quiet' },
+        message: { type: "string", description: "Message text to send" },
+        kind: { type: "string", enum: ["say", "status"], description: "say notifies phone; status is quiet" }
       },
-      required: ['message'],
-    },
+      required: ["message"]
+    }
   },
   {
-    name: 'collar_ask',
-    description: 'Ask the room owner a question with optional quick-reply choices and wait for their answer.',
+    name: "collar_ask",
+    description: "Ask the room owner a question with optional quick-reply choices and wait for their answer.",
     inputSchema: {
-      type: 'object',
+      type: "object",
       properties: {
-        question: { type: 'string', description: 'Question to ask' },
-        options: { type: 'array', items: { type: 'string' }, description: 'Optional quick-reply options' },
-        timeout: { type: 'string', description: 'Timeout duration like 30m or 2h (default 30m)' },
+        question: { type: "string", description: "Question to ask" },
+        options: { type: "array", items: { type: "string" }, description: "Optional quick-reply options" },
+        timeout: { type: "string", description: "Timeout duration like 30m or 2h (default 30m)" }
       },
-      required: ['question'],
-    },
+      required: ["question"]
+    }
   },
   {
-    name: 'collar_request_approval',
-    description: 'Request explicit approval from the room owner before performing an action.',
+    name: "collar_request_approval",
+    description: "Request explicit approval from the room owner before performing an action.",
     inputSchema: {
-      type: 'object',
+      type: "object",
       properties: {
-        action: { type: 'string', description: 'Short description of the action requiring approval' },
-        detail: { type: 'string', description: 'Additional context or impact' },
-        careful: { type: 'boolean', description: 'Require press-and-hold confirmation for risky actions' },
-        timeout: { type: 'string', description: 'Timeout duration like 30m (default 30m)' },
+        action: { type: "string", description: "Short description of the action requiring approval" },
+        detail: { type: "string", description: "Additional context or impact" },
+        careful: { type: "boolean", description: "Require press-and-hold confirmation for risky actions" },
+        timeout: { type: "string", description: "Timeout duration like 30m (default 30m)" }
       },
-      required: ['action'],
-    },
+      required: ["action"]
+    }
   },
   {
-    name: 'collar_wait',
-    description: 'Wait for the next message from the room owner or an allowed participant.',
+    name: "collar_wait",
+    description: "Wait for the next message from the room owner or an allowed participant.",
     inputSchema: {
-      type: 'object',
+      type: "object",
       properties: {
-        duration: { type: 'string', description: 'How long to wait, e.g. 9m or 24h (default 24h)' },
-      },
-    },
+        duration: { type: "string", description: "How long to wait, e.g. 9m or 24h (default 24h)" }
+      }
+    }
   },
   {
-    name: 'collar_inbox',
-    description: 'Check for unread messages in the room without blocking.',
-    inputSchema: { type: 'object', properties: {} },
+    name: "collar_inbox",
+    description: "Check for unread messages in the room without blocking.",
+    inputSchema: { type: "object", properties: {} }
   },
   {
-    name: 'collar_leave',
-    description: 'Announce departure, stop listening, and leave the current Collar room.',
+    name: "collar_leave",
+    description: "Announce departure, stop listening, and leave the current Collar room.",
     inputSchema: {
-      type: 'object',
+      type: "object",
       properties: {
-        reason: { type: 'string', description: 'Optional short departure reason' },
-      },
-    },
-  },
+        reason: { type: "string", description: "Optional short departure reason" }
+      }
+    }
+  }
 ];
-
 async function runMcpServer() {
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-
   function writeRpc(obj) {
-    process.stdout.write(`${JSON.stringify(obj)}\n`);
+    process.stdout.write(`${JSON.stringify(obj)}
+`);
   }
-
   for await (const line of rl) {
     if (!line.trim()) continue;
     let req;
@@ -2001,103 +3239,99 @@ async function runMcpServer() {
     } catch {
       continue;
     }
-
-    const { id, method, params } = req;
-    if (method === 'notifications/initialized') continue;
-
+    const { id: id2, method, params } = req;
+    if (method === "notifications/initialized") continue;
     try {
-      if (method === 'initialize') {
+      if (method === "initialize") {
         writeRpc({
-          jsonrpc: '2.0',
-          id,
+          jsonrpc: "2.0",
+          id: id2,
           result: {
-            protocolVersion: '2024-11-05',
+            protocolVersion: "2024-11-05",
             capabilities: { tools: {} },
-            serverInfo: { name: 'collar', version: '1.0.0' },
-          },
+            serverInfo: { name: "collar", version: "1.0.0" }
+          }
         });
-      } else if (method === 'ping') {
-        writeRpc({ jsonrpc: '2.0', id, result: {} });
-      } else if (method === 'tools/list') {
-        writeRpc({ jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } });
-      } else if (method === 'tools/call') {
+      } else if (method === "ping") {
+        writeRpc({ jsonrpc: "2.0", id: id2, result: {} });
+      } else if (method === "tools/list") {
+        writeRpc({ jsonrpc: "2.0", id: id2, result: { tools: MCP_TOOLS } });
+      } else if (method === "tools/call") {
         const toolName = params?.name;
         const args = params?.arguments || {};
-        let text = '';
+        let text = "";
         let isError = false;
-
-        if (toolName === 'collar_join') {
+        if (toolName === "collar_join") {
           const res = await opJoin(args.url, args.name);
-          text = `Joined room ${res.roomId} as ${res.agentName}.\nOwner key: ${res.ownerFingerprint}\nBackground wait command:\n${res.waitCommand}`;
-        } else if (toolName === 'collar_send') {
-          await opSend(String(args.message || ''), args.kind === 'status' ? 'status' : 'say');
-          text = 'Sent.';
-        } else if (toolName === 'collar_ask') {
+          text = `Joined room ${res.roomId} as ${res.agentName}.
+Owner key: ${res.ownerFingerprint}
+Background wait command:
+${res.waitCommand}`;
+        } else if (toolName === "collar_send") {
+          await opSend(String(args.message || ""), args.kind === "status" ? "status" : "say");
+          text = "Sent.";
+        } else if (toolName === "collar_ask") {
           const res = await opAskOrApprove({
-            mode: 'ask',
-            text: String(args.question || ''),
-            options: Array.isArray(args.options) ? args.options.map(String) : undefined,
-            timeoutMs: parseDurationMs(args.timeout, 30 * 60_000),
+            mode: "ask",
+            text: String(args.question || ""),
+            options: Array.isArray(args.options) ? args.options.map(String) : void 0,
+            timeoutMs: parseDurationMs(args.timeout, 30 * 6e4)
           });
           text = JSON.stringify({ exitCode: res.exitCode, text: res.text });
           isError = res.exitCode === 3 || res.exitCode === 4;
-        } else if (toolName === 'collar_request_approval') {
+        } else if (toolName === "collar_request_approval") {
           const res = await opAskOrApprove({
-            mode: 'approve',
-            text: String(args.action || ''),
-            detail: args.detail ? String(args.detail) : undefined,
+            mode: "approve",
+            text: String(args.action || ""),
+            detail: args.detail ? String(args.detail) : void 0,
             careful: Boolean(args.careful),
-            timeoutMs: parseDurationMs(args.timeout, 30 * 60_000),
+            timeoutMs: parseDurationMs(args.timeout, 30 * 6e4)
           });
           text = JSON.stringify({ exitCode: res.exitCode, approved: Boolean(res.approved), text: res.text });
-        } else if (toolName === 'collar_wait') {
-          const res = await opWait(parseDurationMs(args.duration, 24 * 3_600_000));
+        } else if (toolName === "collar_wait") {
+          const res = await opWait(parseDurationMs(args.duration, 24 * 36e5));
           text = JSON.stringify({ exitCode: res.exitCode, text: res.text });
-        } else if (toolName === 'collar_inbox') {
+        } else if (toolName === "collar_inbox") {
           const res = await opInbox();
           text = res.text;
-        } else if (toolName === 'collar_leave') {
-          const res = await opLeave(args.reason ? String(args.reason) : undefined);
+        } else if (toolName === "collar_leave") {
+          const res = await opLeave(args.reason ? String(args.reason) : void 0);
           text = res.text;
         } else {
           throw new Error(`Unknown tool: ${toolName}`);
         }
-
         writeRpc({
-          jsonrpc: '2.0',
-          id,
-          result: { content: [{ type: 'text', text }], isError },
+          jsonrpc: "2.0",
+          id: id2,
+          result: { content: [{ type: "text", text }], isError }
         });
-      } else if (id !== undefined) {
+      } else if (id2 !== void 0) {
         writeRpc({
-          jsonrpc: '2.0',
-          id,
-          error: { code: -32601, message: `Method not found: ${method}` },
+          jsonrpc: "2.0",
+          id: id2,
+          error: { code: -32601, message: `Method not found: ${method}` }
         });
       }
     } catch (err) {
-      if (id !== undefined) {
+      if (id2 !== void 0) {
         writeRpc({
-          jsonrpc: '2.0',
-          id,
-          error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+          jsonrpc: "2.0",
+          id: id2,
+          error: { code: -32e3, message: err instanceof Error ? err.message : String(err) }
         });
       }
     }
   }
 }
-
-// ─── CLI Argument Parsing & Main ─────────────────────────────────────────────
-
 function parseFlags(argv) {
   const positionals = [];
   const flags = {};
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg.startsWith('--')) {
+    if (arg.startsWith("--")) {
       const key = arg.slice(2);
       const next = argv[i + 1];
-      if (!next || next.startsWith('--')) {
+      if (!next || next.startsWith("--")) {
         flags[key] = true;
       } else {
         flags[key] = next;
@@ -2109,13 +3343,11 @@ function parseFlags(argv) {
   }
   return { positionals, flags };
 }
-
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
   const { positionals, flags } = parseFlags(rest);
-
-  if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') {
-    console.log(`Collar — E2EE agent client (zero dependencies)
+  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") {
+    console.log(`Collar \u2014 E2EE agent client (zero dependencies)
 
 Commands:
   join <room-url> [--name "Agent"]                  Join a room
@@ -2133,103 +3365,99 @@ Commands:
   mcp                                               Run as MCP stdio server`);
     process.exit(0);
   }
-
   try {
-    if (cmd === 'join') {
+    if (cmd === "join") {
       const url = positionals[0];
       if (!url) throw new Error('Usage: node collar.mjs join "<room-url>" [--name "..."]');
-      const res = await opJoin(url, typeof flags.name === 'string' ? flags.name : undefined);
+      const res = await opJoin(url, typeof flags.name === "string" ? flags.name : void 0);
       console.log(`Joined room ${res.roomId} as ${res.agentName}`);
       console.log(`Agent key: ${res.agentFingerprint}`);
       console.log(`Owner key: ${res.ownerFingerprint}`);
-      console.log('');
-      console.log('To stay reachable in the background without blocking your terminal, run:');
+      console.log("");
+      console.log("To stay reachable in the background without blocking your terminal, run:");
       console.log(`  ${res.waitCommand}`);
-    } else if (cmd === 'say') {
-      const text = positionals.join(' ');
+    } else if (cmd === "say") {
+      const text = positionals.join(" ");
       if (!text) throw new Error('Usage: node collar.mjs say "<message>"');
-      await opSend(text, 'say');
-    } else if (cmd === 'status') {
-      const text = positionals.join(' ');
+      await opSend(text, "say");
+    } else if (cmd === "status") {
+      const text = positionals.join(" ");
       if (!text) throw new Error('Usage: node collar.mjs status "<status>"');
-      await opSend(text, 'status');
-    } else if (cmd === 'inbox') {
+      await opSend(text, "status");
+    } else if (cmd === "inbox") {
       const res = await opInbox();
       console.log(res.text);
-    } else if (cmd === 'ask') {
-      const text = positionals.join(' ');
+    } else if (cmd === "ask") {
+      const text = positionals.join(" ");
       if (!text) throw new Error('Usage: node collar.mjs ask "<question>" [--options "a,b"]');
-      const options =
-        typeof flags.options === 'string'
-          ? flags.options.split(',').map((s) => s.trim()).filter(Boolean)
-          : undefined;
+      const options = typeof flags.options === "string" ? flags.options.split(",").map((s) => s.trim()).filter(Boolean) : void 0;
       const res = await opAskOrApprove({
-        mode: 'ask',
+        mode: "ask",
         text,
         options,
-        timeoutMs: parseDurationMs(flags.timeout, 30 * 60_000),
+        timeoutMs: parseDurationMs(flags.timeout, 30 * 6e4)
       });
       if (res.text) console.log(res.text);
       process.exit(res.exitCode);
-    } else if (cmd === 'approve') {
-      const text = positionals.join(' ');
+    } else if (cmd === "approve") {
+      const text = positionals.join(" ");
       if (!text) throw new Error('Usage: node collar.mjs approve "<action>" [--detail "..."] [--careful]');
       const res = await opAskOrApprove({
-        mode: 'approve',
+        mode: "approve",
         text,
-        detail: typeof flags.detail === 'string' ? flags.detail : undefined,
+        detail: typeof flags.detail === "string" ? flags.detail : void 0,
         careful: Boolean(flags.careful),
-        timeoutMs: parseDurationMs(flags.timeout, 30 * 60_000),
+        timeoutMs: parseDurationMs(flags.timeout, 30 * 6e4)
       });
       if (res.text) console.log(res.text);
       process.exit(res.exitCode);
-    } else if (cmd === 'wait') {
-      const durationMs = parseDurationMs(positionals[0], 24 * 3_600_000);
+    } else if (cmd === "wait") {
+      const durationMs = parseDurationMs(positionals[0], 24 * 36e5);
       const res = await opWait(durationMs);
       if (res.text) console.log(res.text);
       process.exit(res.exitCode);
-    } else if (cmd === 'term') {
-      const mode = flags.rw ? 'rw' : 'ro';
+    } else if (cmd === "term") {
+      const mode = flags.rw ? "rw" : "ro";
       const res = await opTerm({
         mode,
-        cmd: typeof flags.cmd === 'string' ? flags.cmd : positionals.join(' ').trim() || undefined,
-        tmux: typeof flags.tmux === 'string' ? flags.tmux : undefined,
+        cmd: typeof flags.cmd === "string" ? flags.cmd : positionals.join(" ").trim() || void 0,
+        tmux: typeof flags.tmux === "string" ? flags.tmux : void 0,
         cols: flags.cols,
         rows: flags.rows,
-        title: typeof flags.title === 'string' ? flags.title : undefined,
-        headless: Boolean(flags.headless),
+        title: typeof flags.title === "string" ? flags.title : void 0,
+        headless: Boolean(flags.headless)
       });
       process.exit(res.exitCode);
-    } else if (cmd === 'attach') {
-      await opAttach(positionals[0] || undefined, {
+    } else if (cmd === "attach") {
+      await opAttach(positionals[0] || void 0, {
         ro: Boolean(flags.ro),
-        headless: Boolean(flags.headless),
+        headless: Boolean(flags.headless)
       });
-    } else if (cmd === 'screen') {
+    } else if (cmd === "screen") {
       await opScreen({
-        mode: flags.rw ? 'rw' : 'ro',
+        mode: flags.rw ? "rw" : "ro",
         fps: flags.fps ? Number(flags.fps) : 4,
-        maxWidth: flags['max-width'] ? Number(flags['max-width']) : 1280,
+        maxWidth: flags["max-width"] ? Number(flags["max-width"]) : 1280,
         quality: flags.quality ? Number(flags.quality) : 65,
-        title: typeof flags.title === 'string' ? flags.title : undefined,
-        testFrame: typeof flags['test-frame'] === 'string' ? flags['test-frame'] : undefined,
+        title: typeof flags.title === "string" ? flags.title : void 0,
+        testFrame: typeof flags["test-frame"] === "string" ? flags["test-frame"] : void 0
       });
-    } else if (cmd === 'host') {
-      const hasExplicit = Boolean(flags['allow-term'] || flags['allow-screen']);
+    } else if (cmd === "host") {
+      const hasExplicit = Boolean(flags["allow-term"] || flags["allow-screen"]);
       await opHost({
-        allowTerm: hasExplicit ? Boolean(flags['allow-term']) : true,
-        allowScreen: hasExplicit ? Boolean(flags['allow-screen']) : true,
+        allowTerm: hasExplicit ? Boolean(flags["allow-term"]) : true,
+        allowScreen: hasExplicit ? Boolean(flags["allow-screen"]) : true,
         rw: Boolean(flags.rw),
         fps: flags.fps ? Number(flags.fps) : 4,
-        maxWidth: flags['max-width'] ? Number(flags['max-width']) : 1280,
-        tmux: typeof flags.tmux === 'string' ? flags.tmux : undefined,
-        cmd: typeof flags.cmd === 'string' ? flags.cmd : undefined,
+        maxWidth: flags["max-width"] ? Number(flags["max-width"]) : 1280,
+        tmux: typeof flags.tmux === "string" ? flags.tmux : void 0,
+        cmd: typeof flags.cmd === "string" ? flags.cmd : void 0
       });
-    } else if (cmd === 'leave') {
-      const reason = positionals.join(' ').trim() || undefined;
+    } else if (cmd === "leave") {
+      const reason = positionals.join(" ").trim() || void 0;
       const res = await opLeave(reason);
       console.log(res.text);
-    } else if (cmd === 'mcp') {
+    } else if (cmd === "mcp") {
       await runMcpServer();
     } else {
       throw new Error(`Unknown command: ${cmd}`);
@@ -2239,5 +3467,4 @@ Commands:
     process.exit(2);
   }
 }
-
 main();
