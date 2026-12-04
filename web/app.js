@@ -75,6 +75,92 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
+// ─── Dialogs ─────────────────────────────────────────────────────────────────
+// In-page replacements for window.confirm/prompt, built on the shared modal styles.
+function buildDialog(title, bodyHtml) {
+  document.getElementById('active-modal')?.remove();
+  const backdrop = document.createElement('div');
+  backdrop.className = 'modal-backdrop';
+  backdrop.id = 'active-modal';
+  backdrop.innerHTML = `
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+      <div class="modal-header">
+        <h3 id="dialog-title">${escapeHtml(title)}</h3>
+        <button class="icon-btn" id="close-modal-btn" aria-label="Close">✕</button>
+      </div>
+      <div id="modal-body">${bodyHtml}</div>
+    </div>`;
+  document.body.appendChild(backdrop);
+  return backdrop;
+}
+
+/** Ask a yes/no question. Resolves true only when the confirm button is pressed. */
+function confirmDialog({ title, body, confirmLabel = 'Continue', cancelLabel = 'Cancel', danger = false }) {
+  return new Promise((resolve) => {
+    const backdrop = buildDialog(title, `
+      <p class="dialog-text">${body}</p>
+      <div class="dialog-actions">
+        <button class="btn btn-secondary" data-dialog-cancel>${escapeHtml(cancelLabel)}</button>
+        <button class="btn ${danger ? 'btn-danger' : 'btn-primary'}" data-dialog-confirm>${escapeHtml(confirmLabel)}</button>
+      </div>`);
+    const previousFocus = document.activeElement;
+    const finish = (value) => {
+      document.removeEventListener('keydown', onKey, true);
+      backdrop.remove();
+      previousFocus?.focus?.();
+      resolve(value);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(false); }
+    };
+    document.addEventListener('keydown', onKey, true);
+    backdrop.addEventListener('click', (e) => { if (e.target === backdrop) finish(false); });
+    backdrop.querySelector('#close-modal-btn').addEventListener('click', () => finish(false));
+    backdrop.querySelector('[data-dialog-cancel]').addEventListener('click', () => finish(false));
+    backdrop.querySelector('[data-dialog-confirm]').addEventListener('click', () => finish(true));
+    // Destructive questions default to Cancel so a stray Enter does nothing harmful.
+    backdrop.querySelector(danger ? '[data-dialog-cancel]' : '[data-dialog-confirm]').focus();
+  });
+}
+
+/** Show a link as a QR code with a Copy button (and optional extra actions). */
+function showLinkDialog({ title, intro, url, copyLabel, copiedToast, extraHtml = '' }) {
+  const backdrop = buildDialog(title, `
+    <p class="dialog-text">${intro}</p>
+    <div class="qr-wrap">${generateQrSvg(url)}</div>
+    ${extraHtml}
+    <button class="btn btn-secondary btn-full" data-copy-link>${escapeHtml(copyLabel)}</button>
+    <input class="input dialog-link" readonly value="${escapeHtml(url)}" aria-label="Link" />`);
+  const close = () => backdrop.remove();
+  backdrop.addEventListener('click', (e) => { if (e.target === backdrop) close(); });
+  backdrop.querySelector('#close-modal-btn').addEventListener('click', close);
+  const field = backdrop.querySelector('.dialog-link');
+  field.addEventListener('focus', () => field.select());
+  backdrop.querySelector('[data-copy-link]').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(url);
+      showToast(copiedToast);
+    } catch {
+      field.focus();
+      showToast('Select the link below and copy it');
+    }
+  });
+  return backdrop;
+}
+
+const GUEST_LINK_INTRO =
+  'Anyone with this link can chat and watch shared Terminal and Screen sessions. They cannot start or control them until you approve their device in <strong>Devices &amp; access</strong>.';
+
+function showGuestLinkDialog(url) {
+  showLinkDialog({
+    title: 'Share guest link',
+    intro: GUEST_LINK_INTRO,
+    url,
+    copyLabel: 'Copy guest link',
+    copiedToast: 'Guest link copied (chat and watch only)',
+  });
+}
+
 function getDeviceInfo() {
   let info = JSON.parse(localStorage.getItem(DEVICE_KEY) || 'null');
   if (!info) {
@@ -397,7 +483,7 @@ async function renderLanding() {
                              : `<div style="flex:1;min-width:0;">
                                   <strong style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(r.roomName)}</strong>
                                   <div style="font-size: 12px; color: var(--muted);">${escapeHtml(sub)}</div>
-                                  <div style="font-size: 12px; color: var(--muted); margin-top: 4px;">Open the guest link on this browser, then choose <strong>Your devices → Request owner access</strong>. Approve this browser from the device that created the room.</div>
+                                  <div style="font-size: 12px; color: var(--muted); margin-top: 4px;">Open the guest link on this browser, then choose <strong>Request control</strong> in the room menu. Approve this browser from the device that created the room.</div>
                                 </div>`
                          }
                          ${
@@ -429,12 +515,7 @@ async function renderLanding() {
         return;
       }
       const fullUrl = `${window.location.origin}${BASE}/r/${encodeURIComponent(targetId)}#${encodeURIComponent(loc.roomSecret)}.${encodeURIComponent(loc.ownerFingerprint)}`;
-      try {
-        await navigator.clipboard.writeText(fullUrl);
-        showToast('Guest link copied (chat and watch only)');
-      } catch {
-        window.prompt('Copy guest link:', fullUrl);
-      }
+      showGuestLinkDialog(fullUrl);
     });
   });
 
@@ -442,7 +523,12 @@ async function renderLanding() {
     btn.addEventListener('click', async () => {
       const targetId = btn.dataset.closeRoom;
       const fromServer = btn.dataset.fromServer === '1';
-      if (!confirm('Close this room for everyone and erase all encrypted messages from the relay?')) {
+      if (!(await confirmDialog({
+        title: 'Close room for everyone?',
+        body: 'Everyone is disconnected, and every encrypted message is erased from the relay. This cannot be undone.',
+        confirmLabel: 'Close room',
+        danger: true,
+      }))) {
         return;
       }
       try {
@@ -682,6 +768,11 @@ async function initRoomView(roomId) {
     return room.isOwner || Boolean(activeGrant(room.identity.pubKey));
   }
 
+  function devicesMenuLabel() {
+    if (room.isOwner) return 'Devices & access';
+    return canOperate() ? 'Control access' : 'Request control';
+  }
+
   function showAccessStatus() {
     const record = grants.get(room.identity.pubKey);
     const badge = document.getElementById('access-role');
@@ -696,6 +787,8 @@ async function initRoomView(roomId) {
     }
     displayedRole = label;
     badge.textContent = label;
+    const devicesItem = document.querySelector('[data-menu=devices]');
+    if (devicesItem) devicesItem.textContent = devicesMenuLabel();
     badge.classList.toggle('badge-ok', label !== 'Guest');
     if (label === 'Operator' && document.querySelector('#access-request-code')) closeModal();
     renderStream();
@@ -1510,7 +1603,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     if (payload.kind === 'access_request') {
       if (room.isOwner && rememberAccessRequest(dec)) {
         if (document.querySelector('#device-controls')) void showDevicesModal();
-        else showToast('Device requests control. Open Your devices to review.');
+        else showToast('Device requests control. Open Devices & access to review.');
       }
       return;
     }
@@ -1941,9 +2034,9 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
           <p style="font-size:13px;color:var(--muted);margin:0;line-height:1.5;">
             ${
               room.isOwner
-                ? 'This device holds the room owner key. Open <strong>Your devices</strong> to approve another browser or revoke its control.'
+                ? 'This device holds the room owner key. Open <strong>Devices &amp; access</strong> to approve another browser or revoke its control.'
                 : canOperate() ? 'This browser can instruct agents and control enabled Terminal and Screen sessions. Manage the grant on the owner device.'
-                : 'This browser can chat and watch shared sessions. Choose <strong>Your devices → Request owner access</strong> to ask for control.'
+                : 'This browser can chat and watch shared sessions. Choose <strong>Request control</strong> in the room menu to ask for control.'
             }
           </p>
         </div>
@@ -1977,7 +2070,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       'Pair a device as owner',
       `
         <p style="font-size:13px;color:var(--muted);margin:0;">
-          This QR code and link copy the room owner private key. A device with a copy can grant access and close the room. Copies cannot be revoked individually. For revocable access, open a guest link on the other device and approve its request in <strong>Your devices</strong>.
+          This QR code and link copy the room owner private key. A device with a copy can grant access and close the room. Copies cannot be revoked individually. For revocable access, open a guest link on the other device and approve its request in <strong>Devices &amp; access</strong>.
         </p>
         <div class="qr-wrap">${svg}</div>
         <button class="btn btn-secondary btn-full" id="copy-pair-link-btn">Copy owner pairing link</button>
@@ -1989,12 +2082,37 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     });
   }
 
+  function showConnectLeashDialog() {
+    // Leash only needs the room secret and owner fingerprint (the guest link).
+    // It must never receive the owner private key.
+    const leashUrl = `leash://join?room=${encodeURIComponent(canonicalUrl)}&name=${encodeURIComponent(room.roomName || '')}`;
+    const dialog = showLinkDialog({
+      title: 'Connect Leash',
+      intro:
+        'Make a Mac’s Terminal and Screen available in this room. On the Mac, click <strong>Open in Leash</strong>. Leash shows the room and asks before joining. Terminal, Screen and control stay off until you turn them on there.',
+      url: canonicalUrl,
+      copyLabel: 'Copy room link for Leash',
+      copiedToast: 'Room link copied: paste it in Leash → Join Room',
+      extraHtml: `
+        <a class="btn btn-primary btn-full" id="open-in-leash" href="${escapeHtml(leashUrl)}">Open in Leash</a>
+        <p class="dialog-hint">Needs Leash 1.2.3 or later. <a href="https://github.com/binoio/leash/releases/latest" target="_blank" rel="noopener noreferrer">Get Leash</a>. Scan the code or copy the link to connect a different Mac.</p>`,
+    });
+    dialog.querySelector('#open-in-leash').addEventListener('click', () => {
+      setTimeout(() => dialog.remove(), 300);
+    });
+  }
+
   function showAgentsModal() {
     const entries = Array.from(state.agents.entries());
+    const onboarding = `
+      <div class="agents-section">
+        <h4 class="agents-heading">${entries.length === 0 ? 'Bring in an agent' : 'Add another agent'}</h4>
+        ${renderOnboardingCard(false)}
+      </div>`;
     openModal(
-      `Connected agents (${entries.length})`,
+      entries.length === 0 ? 'Agents' : `Agents (${entries.length} connected)`,
       entries.length === 0
-        ? `<p style="font-size:13px;color:var(--muted);margin:0;">No agents are currently connected to this room.</p>`
+        ? `<p style="font-size:13px;color:var(--muted);margin:0 0 12px;">No agents are connected to this room yet.</p>${onboarding}`
         : `<div style="display:flex;flex-direction:column;gap:8px;">
              ${entries
                .map(([fp, a]) => {
@@ -2017,13 +2135,19 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
                    </div>`;
                })
                .join('')}
-           </div>`
+           </div>${onboarding}`
     );
     document.getElementById('active-modal')?.querySelectorAll('[data-kick-fp]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const fp = btn.dataset.kickFp;
         const name = btn.dataset.kickName || 'Agent';
-        if (!confirm(`Kick ${name} from this room?`)) return;
+        const kick = await confirmDialog({
+          title: `Kick ${name}?`,
+          body: `${escapeHtml(name)} is removed from this room and stops receiving messages.`,
+          confirmLabel: 'Kick',
+          danger: true,
+        });
+        if (!kick) return;
         await sendPayload(
           {
             kind: 'kick',
@@ -2099,7 +2223,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     const me = getDeviceInfo();
     const list = Object.values(state.devices);
     openModal(
-      'Your devices',
+      devicesMenuLabel(),
       `
         <div id="device-controls">${controls.join('')}</div>
         <div style="display:flex;flex-direction:column;gap:10px;">
@@ -2122,7 +2246,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         const request = randomB64u(16);
         const code = await pairingCode(roomId, room.identity.pubKey, request);
         await sendPayload({ kind: 'access_request', request }, 'control', false);
-        openModal('Request sent', `Enter <strong id="access-request-code">${code}</strong> in Your devices on the owner browser. This request lasts 10 minutes.`);
+        openModal('Request sent', `Enter <strong id="access-request-code">${code}</strong> in <strong>Devices &amp; access</strong> on the owner browser. This request lasts 10 minutes.`);
       } catch { showToast('Could not send request'); }
     });
     document.querySelectorAll('[data-grant]').forEach(btn => {
@@ -2139,6 +2263,61 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         await showDevicesModal();
       } catch (error) { showToast(error.message); btn.disabled = false; }
     });
+  }
+
+  // Per-room push state: the browser has one push subscription shared by all
+  // rooms, so whether this room is subscribed is remembered locally.
+  const pushFlagKey = `collar.push.${roomId}`;
+  const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+
+  async function currentPushSubscription() {
+    if (!pushSupported()) return null;
+    const reg = await navigator.serviceWorker.getRegistration(`${BASE}/`).catch(() => null);
+    return reg ? reg.pushManager.getSubscription().catch(() => null) : null;
+  }
+
+  async function isPushOn() {
+    const endpoint = localStorage.getItem(pushFlagKey);
+    if (!endpoint || !pushSupported() || Notification.permission !== 'granted') return false;
+    const sub = await currentPushSubscription();
+    return Boolean(sub && sub.endpoint === endpoint);
+  }
+
+  async function renderNotifyButton() {
+    const btn = document.getElementById('notify-btn');
+    if (!btn) return;
+    const on = await isPushOn();
+    btn.classList.toggle('bell-on', on);
+    btn.setAttribute('aria-pressed', String(on));
+    const label = on ? 'Notifications on for this room (click to turn off)' : 'Turn on notifications for this room';
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+  }
+
+  async function togglePushNotifications() {
+    const btn = document.getElementById('notify-btn');
+    if (btn) btn.disabled = true;
+    try {
+      if (await isPushOn()) {
+        const endpoint = localStorage.getItem(pushFlagKey);
+        const res = await fetch(`${BASE}/api/rooms/${roomId}/push/unsubscribe`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ endpoint }),
+        }).catch(() => null);
+        if (!res?.ok) {
+          showToast('Could not turn off notifications. Try again.');
+          return;
+        }
+        localStorage.removeItem(pushFlagKey);
+        showToast('Notifications off for this room');
+      } else {
+        await enablePushNotifications();
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+      await renderNotifyButton();
+    }
   }
 
   async function enablePushNotifications() {
@@ -2171,8 +2350,10 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ deviceId: getDeviceInfo().deviceId, subscription: sub.toJSON() }),
     });
-    if (res.ok) showToast('Notifications enabled for this room');
-    else showToast('Failed to register push subscription');
+    if (res.ok) {
+      localStorage.setItem(pushFlagKey, sub.endpoint);
+      showToast('Notifications on for this room');
+    } else showToast('Failed to register push subscription');
   }
 
   async function closeRoomForEveryone() {
@@ -2180,7 +2361,12 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       showToast('Only the room owner can close this room');
       return;
     }
-    if (!confirm('Close this room for everyone and erase all encrypted messages from the relay?')) {
+    if (!(await confirmDialog({
+        title: 'Close room for everyone?',
+        body: 'Everyone is disconnected, and every encrypted message is erased from the relay. This cannot be undone.',
+        confirmLabel: 'Close room',
+        danger: true,
+      }))) {
       return;
     }
     const signature = await signRoomClose(roomId, room.identity);
@@ -2237,15 +2423,20 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
               <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
             </svg>
           </button>
+          <button class="icon-btn" id="notify-btn" aria-pressed="false" title="Turn on notifications for this room" aria-label="Turn on notifications for this room">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"></path>
+              <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
+            </svg>
+          </button>
           <button class="icon-btn" id="menu-toggle-btn" aria-label="Room menu" style="font-size:20px;">⋮</button>
         </div>
         <div class="menu-dropdown hidden" id="room-menu">
-          <button class="menu-item" data-menu="agents">Connected agents</button>
-          <button class="menu-item" data-menu="invite" title="Anyone with this link can chat and watch shared sessions, but cannot start or control Terminal or Screen">Copy guest link</button>
+          <button class="menu-item" data-menu="agents">Agents</button>
+          <button class="menu-item" data-menu="invite" title="Anyone with this link can chat and watch shared sessions, but cannot start or control Terminal or Screen">Share guest link</button>
           ${room.isOwner ? '<button class="menu-item" data-menu="phone" title="Make your phone or another computer an owner of this room">Pair a device as owner</button>' : ''}
-          <button class="menu-item" data-menu="devices">Your devices</button>
-          <button class="menu-item" data-menu="agent">Bring in an agent</button>
-          <button class="menu-item" data-menu="notify">Turn on notifications</button>
+          ${room.isOwner ? '<button class="menu-item" data-menu="leash" title="Make a Mac’s Terminal and Screen available in this room">Connect Leash</button>' : ''}
+          <button class="menu-item" data-menu="devices">${devicesMenuLabel()}</button>
           <div class="menu-sep"></div>
           <button class="menu-item" data-menu="forget">Forget on this device</button>
           ${room.isOwner ? '<button class="menu-item danger" data-menu="close">Close room for everyone</button>' : ''}
@@ -2278,6 +2469,9 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
   });
   document.addEventListener('click', () => toggleMenu(false));
 
+  document.getElementById('notify-btn').addEventListener('click', () => void togglePushNotifications());
+  void renderNotifyButton();
+
   menuEl.querySelectorAll('[data-menu]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const action = btn.dataset.menu;
@@ -2285,18 +2479,23 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       if (action === 'agents') {
         showAgentsModal();
       } else if (action === 'invite') {
-        await navigator.clipboard.writeText(canonicalUrl);
-        showToast('Guest link copied (chat and watch only)');
+        showGuestLinkDialog(canonicalUrl);
+      } else if (action === 'leash') {
+        showConnectLeashDialog();
       } else if (action === 'phone') {
         showPhoneQrModal();
       } else if (action === 'devices') {
         showDevicesModal();
-      } else if (action === 'agent') {
-        openModal('Bring in an agent', renderOnboardingCard(false));
-      } else if (action === 'notify') {
-        await enablePushNotifications();
       } else if (action === 'forget') {
-        if (confirm('Remove this room and its keys from this device?')) {
+        const forget = await confirmDialog({
+          title: 'Forget this room on this device?',
+          body: room.isOwner
+            ? 'The room and its keys are removed from this browser. <strong>This browser holds the owner key</strong>: unless another device was paired as owner, you will not be able to manage or close this room again.'
+            : 'The room and its keys are removed from this browser. You can rejoin with the guest link.',
+          confirmLabel: 'Forget room',
+          danger: true,
+        });
+        if (forget) {
           deleteRoomRecord(roomId);
           window.location.href = HOME_HREF;
         }
@@ -2585,9 +2784,11 @@ async function importRoomsFromHash() {
       return;
     }
     const owned = fresh.filter((r) => r.isOwner).length;
-    const ok = confirm(
-      `Import ${fresh.length} saved room(s) (${owned} you own) from your previous Collar address?\n\nOnly continue if you just came from your own Collar migration page.`
-    );
+    const ok = await confirmDialog({
+      title: 'Import saved rooms?',
+      body: `Import ${fresh.length} saved room(s) (${owned} you own) from your previous Collar address?<br><br>Only continue if you just came from your own Collar migration page.`,
+      confirmLabel: 'Import',
+    });
     if (!ok) return;
     for (const rec of fresh) saveRoomRecord(rec);
     if (typeof data.profileName === 'string' && data.profileName && !localStorage.getItem(PROFILE_NAME_KEY)) {

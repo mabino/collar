@@ -336,6 +336,20 @@ button {
   background: rgba(239, 68, 68, 0.16);
 }
 
+/* Notification bell: outlined when off, filled accent when on. */
+.icon-btn.bell-on {
+  color: var(--accent);
+}
+
+.icon-btn.bell-on svg {
+  fill: currentColor;
+}
+
+.icon-btn:disabled {
+  opacity: 0.5;
+  cursor: progress;
+}
+
 /* Dropdown Menu */
 .menu-dropdown {
   position: absolute;
@@ -888,4 +902,57 @@ details.mcp-details summary {
   flex: 1 1 180px;
   padding: 7px 10px;
   font-size: 13px;
+}
+
+/* In-page dialogs (confirm, link + QR) */
+.dialog-text {
+  font-size: 13px;
+  color: var(--muted);
+  margin: 0 0 14px;
+  line-height: 1.5;
+}
+
+.dialog-text strong {
+  color: var(--text);
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.dialog-link {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.dialog-hint {
+  font-size: 12px;
+  color: var(--muted);
+  margin: 8px 0 10px;
+  text-align: center;
+}
+
+.dialog-hint a {
+  color: var(--accent);
+}
+
+a.btn {
+  display: block;
+  text-align: center;
+  text-decoration: none;
+  margin-bottom: 8px;
+}
+
+.agents-section {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border, rgba(148, 163, 184, 0.2));
+}
+
+.agents-heading {
+  margin: 0 0 8px;
+  font-size: 14px;
 }

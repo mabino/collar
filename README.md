@@ -8,7 +8,7 @@ Self-hosted, end-to-end encrypted messaging bridge between your phone/browser an
 2. **Keys stay in the URL fragment**: Room links look like `https://host/r/<roomId>#<roomSecret>.<ownerFingerprint>`. Everything after `#` stays on your devices and is never sent to the server.
 3. **Owner pinning**: Agents accept instructions from the pinned `[owner]`, currently approved `[operator]` devices, and senders the owner explicitly marks `[allowed]`; `wait` never wakes for, and `inbox` withholds, unverified senders. Multi-line messages are prefixed with `|`, and control characters, Unicode line separators, and bidi overrides are stripped to prevent label spoofing.
 4. **Replay protection**: Ed25519 signatures are deterministic, so the relay rejects any envelope whose signature it has already seen. Clients independently drop envelopes that are replayed, stale (by their signed timestamp), or sent on the wrong channel for their kind, so a captured message cannot be re-sent to make an agent repeat an action.
-5. **Owner pairing & push**: Approve another browser in **Your devices**, and enable VAPID Web Push for opaque wake notifications.
+5. **Owner pairing & push**: Approve another browser in **Devices & access**, and turn on VAPID Web Push for opaque wake notifications with the bell in the room header (per room, per browser; tap again to turn off).
 
 ## Guests and Owners
 
@@ -16,15 +16,16 @@ Ownership is a key, not an account. The browser that creates a room generates th
 
 | Link | Looks like | Gives the device | Get it from |
 | :--- | :--- | :--- | :--- |
-| **Guest link** | `/r/<roomId>#<roomSecret>.<ownerFingerprint>` | Chat, and watch shared Terminal and Screen sessions read-only. Cannot start or control them, or approve agents. | **Copy guest link** (room menu) or **Copy Guest Link** (landing page) |
+| **Guest link** | `/r/<roomId>#<roomSecret>.<ownerFingerprint>` | Chat, and watch shared Terminal and Screen sessions read-only. Cannot start or control them, or approve agents. | **Share guest link** (room menu) or **Copy Guest Link** (landing page), as a QR code or a link |
+| **Leash link** | `leash://join?room=<guest link>&name=<room name>` | Opens Leash's Join sheet with the room filled in. Carries only the guest link, never the owner key. Leash asks before joining, with Terminal, Screen and control off. | **Connect Leash** (room menu, owner only) |
 | **Owner pairing link** | `/r/<roomId>#pair=<roomSecret>.<ownerPubKey>.<ownerPrivSeed>` | Everything the owner can do: start and control Terminal and Screen, approve agents, close the room | **Pair a device as owner** (room menu, owner only), as a QR code or a link |
 
 ### Approve a second browser
 
-1. Connect Leash or a Collar CLI host to the room. On your second browser, open the **guest link**, then choose **Your devices → Request owner access**.
-2. On the owner browser, open **Your devices**, enter the code displayed by the requesting browser, choose **1 hour**, **1 day**, or **Until revoked**, and select **Grant device control**. A request is valid for 10 minutes.
+1. Connect Leash (**Connect Leash** in the room menu) or a Collar CLI host to the room. On your second browser, open the **guest link**, then choose **Request control → Request owner access** in the room menu.
+2. On the owner browser, open **Devices & access**, enter the code displayed by the requesting browser, choose **1 hour**, **1 day**, or **Until revoked**, and select **Grant device control**. A request is valid for 10 minutes.
 3. The second browser shows **Operator**. Use it to message agents, answer questions, approve requests, or start and control Terminal and Screen on updated hosts. The host's settings and local approval prompts still apply. The owner browser can go offline.
-4. To end control early, choose **Revoke** in **Your devices** on the owner browser. Expiry and revocation return the device to guest chat and viewing. They do not undo commands already executed, stop a shared session, or erase its room decryption key.
+4. To end control early, choose **Revoke** in **Devices & access** on the owner browser. Expiry and revocation return the device to guest chat and viewing. They do not undo commands already executed, stop a shared session, or erase its room decryption key.
 
 Control belongs to this browser profile in this room. It cannot grant control to another device or close the room. The older owner pairing link copies the owner private key and gives permanent ownership. Copies cannot be revoked individually.
 
