@@ -17,7 +17,7 @@ Ownership is a key, not an account. The browser that creates a room generates th
 | Link | Looks like | Gives the device | Get it from |
 | :--- | :--- | :--- | :--- |
 | **Guest link** | `/r/<roomId>#<roomSecret>.<ownerFingerprint>` | Chat, and watch shared Terminal and Screen sessions read-only. Cannot start or control them, or approve agents. | **Share guest link** (room menu) or **Copy Guest Link** (landing page), as a QR code or a link |
-| **Leash link** | `leash://join?room=<guest link>` | Opens Leash's Join sheet with the room filled in. Carries only the guest link, never the owner key. Leash asks before joining, with Terminal, Screen and control off. | **Connect Leash** (room menu, owner only) |
+| **Leash link** | `leash://join?room=<guest link>&name=<room name>` | Opens Leash's Join sheet with the room filled in. Carries only the guest link, never the owner key. Leash asks before joining, with Terminal, Screen and control off. | **Connect Leash** (room menu, owner only) |
 | **Owner pairing link** | `/r/<roomId>#pair=<roomSecret>.<ownerPubKey>.<ownerPrivSeed>` | Everything the owner can do: start and control Terminal and Screen, approve agents, close the room | **Pair a device as owner** (room menu, owner only), as a QR code or a link |
 
 ### Approve a second browser

@@ -2085,7 +2085,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
   function showConnectLeashDialog() {
     // Leash only needs the room secret and owner fingerprint (the guest link).
     // It must never receive the owner private key.
-    const leashUrl = `leash://join?room=${encodeURIComponent(canonicalUrl)}`;
+    const leashUrl = `leash://join?room=${encodeURIComponent(canonicalUrl)}&name=${encodeURIComponent(room.roomName || '')}`;
     const dialog = showLinkDialog({
       title: 'Connect Leash',
       intro:
