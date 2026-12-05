@@ -52,3 +52,21 @@ and then sign its own live frames with that key alone (`senderPubKey` = live key
 
 Trade-off: a live frame's authenticity rests on Ed25519 under a key that lives at most 24 h,
 while the binding of that key to the member stays post-quantum.
+
+## Screen video (H.264)
+
+Viewers list what they can show in every `screen_sync`: `formats: ["h264","jpeg"]` when
+WebCodecs `VideoDecoder` supports `avc1`, otherwise `["jpeg"]`. A host streams H.264 only while
+every viewer's sync listed it; one viewer without it pins the share to JPEG.
+
+An H.264 `screen_frame` header carries `mime: "video/h264"`, `codec` (`avc1.PPCCLL`), `key`,
+`seq` (consecutive per share), `pts`, and on keyframes `desc` (the avcC record, base64url); the
+bin1 body is one AVCC access unit. Viewers decode with WebCodecs onto a canvas. A `seq` gap
+(the relay drops live frames for a viewer that falls behind) or a decoder error makes the viewer
+drop deltas and send `screen_sync { key: true }` (at most once a second); the host re-encodes
+its last captured frame as a keyframe, so recovery works on a still screen too. Hosts also
+force a keyframe after any frame they did not send and at least every 10 s.
+
+Leash captures with one `SCStream` (frames arrive only when the screen changed; the stream is
+stopped while nobody watches) and encodes with VideoToolbox (low-latency rate control, no
+B-frames, ~1 Mbit/s average, peaks capped at 1.5x per second, halved on a relay 413).

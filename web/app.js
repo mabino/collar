@@ -32,6 +32,15 @@ const STORED_MAX_SKEW_MS = 10 * 60_000;
 // answer host_sync at once, so a connecting tab never waits for a beat.
 const HOST_STALE_MS = 150_000;
 
+// Screen formats this browser can show, sent with every screen_sync. Hosts stream H.264 only when
+// every viewer lists it, and fall back to JPEG frames otherwise.
+let screenFormats = ['jpeg'];
+if (typeof VideoDecoder !== 'undefined') {
+  VideoDecoder.isConfigSupported({ codec: 'avc1.4D401F', optimizeForLatency: true })
+    .then((r) => { if (r.supported) screenFormats = ['h264', 'jpeg']; })
+    .catch(() => {});
+}
+
 function isEphemeralKind(kind) {
   return kind === 'presence' || kind === 'presence_sync' || /^(term|screen|host)_/.test(String(kind || ''));
 }
@@ -944,7 +953,7 @@ async function initRoomView(roomId) {
     // Back in view: frames were skipped while hidden, so ask the hosts for a fresh picture.
     if (document.visibilityState === 'visible' && liveWatchSent && liveWatchSent !== wasWatching) {
       if (state.openTermId) { const t = state.terminals.get(state.openTermId); if (t) void sendTermFrame({ kind: 'term_sync', sessionId: t.sessionId }); }
-      if (state.openScreenId) void sendScreenFrame({ kind: 'screen_sync', sessionId: state.openScreenId });
+      if (state.openScreenId) void sendScreenFrame({ kind: 'screen_sync', sessionId: state.openScreenId, formats: screenFormats });
     }
     if (document.visibilityState === 'visible') void refreshAccess();
   });
@@ -1417,6 +1426,91 @@ async function initRoomView(roomId) {
     }
   }
 
+  // ─── H.264 screen frames (WebCodecs) ─────────────────────────────────────────
+  // Hosts send H.264 only when every viewer's screen_sync lists it. Frames carry `seq`; a gap
+  // (the relay drops live frames for a viewer that falls behind) or a decoder error means the
+  // picture is broken until the next keyframe, so drop deltas and ask the host for one.
+  function closeScreenVideo(s) {
+    const v = s.video;
+    s.video = null;
+    if (v?.decoder && v.decoder.state !== 'closed') {
+      try { v.decoder.close(); } catch { /* already closed */ }
+    }
+  }
+
+  function requestScreenKeyframe(s) {
+    const v = s.video;
+    if (!v || Date.now() - v.lastKeyRequest < 1000) return;
+    v.lastKeyRequest = Date.now();
+    void sendScreenFrame({ kind: 'screen_sync', sessionId: s.sessionId, formats: screenFormats, key: true });
+  }
+
+  function handleScreenVideo(s, payload) {
+    if (typeof VideoDecoder === 'undefined') return;
+    const v = (s.video ||= { decoder: null, codec: '', desc: '', lastSeq: null, needKey: true, lastKeyRequest: 0 });
+    const seq = Number.isSafeInteger(payload.seq) ? payload.seq : null;
+    const gap = seq === null || v.lastSeq === null || seq !== v.lastSeq + 1;
+    v.lastSeq = seq;
+    if (!payload.key && (v.needKey || gap)) {
+      v.needKey = true;
+      requestScreenKeyframe(s);
+      return;
+    }
+    if (payload.key) {
+      const desc = typeof payload.desc === 'string' ? payload.desc : '';
+      if (!v.decoder || v.decoder.state === 'closed' || v.codec !== payload.codec || v.desc !== desc) {
+        if (v.decoder && v.decoder.state !== 'closed') {
+          try { v.decoder.close(); } catch { /* ignore */ }
+        }
+        v.decoder = new VideoDecoder({
+          output: (frame) => {
+            const canvas = s.open ? document.getElementById('screen-canvas') : null;
+            if (canvas) {
+              if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+                canvas.width = frame.displayWidth;
+                canvas.height = frame.displayHeight;
+              }
+              canvas.getContext('2d').drawImage(frame, 0, 0);
+              if (canvas.classList.contains('hidden')) {
+                canvas.classList.remove('hidden');
+                document.getElementById('screen-img')?.classList.add('hidden');
+                document.getElementById('screen-placeholder')?.classList.add('hidden');
+              }
+            }
+            frame.close();
+          },
+          error: () => {
+            v.needKey = true;
+            requestScreenKeyframe(s);
+          },
+        });
+        try {
+          v.decoder.configure({
+            codec: payload.codec,
+            ...(desc ? { description: b64uDecode(desc) } : {}),
+            optimizeForLatency: true,
+          });
+        } catch {
+          v.decoder = null;
+          return;
+        }
+        v.codec = payload.codec;
+        v.desc = desc;
+      }
+      v.needKey = false;
+    }
+    try {
+      v.decoder.decode(new EncodedVideoChunk({
+        type: payload.key ? 'key' : 'delta',
+        timestamp: Math.round((Number(payload.ts) || Date.now()) * 1000),
+        data: payload.bin,
+      }));
+    } catch {
+      v.needKey = true;
+      requestScreenKeyframe(s);
+    }
+  }
+
   function closeScreenDrawer() {
     const overlay = document.getElementById('screen-overlay');
     if (overlay) {
@@ -1424,7 +1518,10 @@ async function initRoomView(roomId) {
       overlay.remove();
     }
     const s = state.openScreenId ? state.screens.get(state.openScreenId) : null;
-    if (s) s.open = false;
+    if (s) {
+      s.open = false;
+      closeScreenVideo(s);
+    }
     state.openScreenId = null;
     updateLiveWatch();
   }
@@ -1461,6 +1558,7 @@ async function initRoomView(roomId) {
             ${escapeHtml(s.error || 'Waiting for first screen frame...')}
           </div>
           <img id="screen-img" class="screen-img ${canControl ? 'interactive' : ''} ${s.lastFrameUrl ? '' : 'hidden'}" src="${s.lastFrameUrl || ''}" alt="Remote screen" />
+          <canvas id="screen-canvas" class="screen-img ${canControl ? 'interactive' : ''} hidden" aria-label="Remote screen"></canvas>
         </div>
         ${
           canControl
@@ -1496,9 +1594,11 @@ async function initRoomView(roomId) {
     });
 
     if (canControl) {
-      const img = document.getElementById('screen-img');
+      // JPEG frames show in the <img>, H.264 frames in the <canvas>; input works on either.
+      const surfaces = [document.getElementById('screen-img'), document.getElementById('screen-canvas')].filter(Boolean);
+      const img = { addEventListener: (type, fn, opts) => surfaces.forEach((el) => el.addEventListener(type, fn, opts)) };
       const coords = (e) => {
-        const rect = img.getBoundingClientRect();
+        const rect = e.currentTarget.getBoundingClientRect();
         if (!rect.width || !rect.height) return null;
         return {
           nx: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
@@ -1543,8 +1643,8 @@ async function initRoomView(roomId) {
       });
     }
 
-    // Frames stop while the drawer is closed, so always ask for the current one.
-    void sendScreenFrame({ kind: 'screen_sync', sessionId: s.sessionId });
+    // Frames stop while the drawer is closed, so always ask for the current one (a keyframe).
+    void sendScreenFrame({ kind: 'screen_sync', sessionId: s.sessionId, formats: screenFormats, key: true });
   }
 
   function handleScreenFrame(dec) {
@@ -1613,6 +1713,12 @@ async function initRoomView(roomId) {
       return;
     }
 
+    if (payload.kind === 'screen_frame' && typeof payload.codec === 'string' && payload.bin instanceof Uint8Array) {
+      const s = state.screens.get(sid);
+      if (s && s.open) handleScreenVideo(s, payload);
+      return;
+    }
+
     if (payload.kind === 'screen_frame' && (typeof payload.data === 'string' || payload.bin instanceof Uint8Array)) {
       let s = state.screens.get(sid);
       if (!s) {
@@ -1643,6 +1749,7 @@ async function initRoomView(roomId) {
           img.src = url;
           img.classList.remove('hidden');
         }
+        document.getElementById('screen-canvas')?.classList.add('hidden');
         if (ph) ph.classList.add('hidden');
       }
       return;
@@ -1651,6 +1758,7 @@ async function initRoomView(roomId) {
     if (payload.kind === 'screen_end') {
       const s = state.screens.get(sid);
       if (s) {
+        closeScreenVideo(s);
         s.active = false;
         updateTerminalButton();
         if (s.open) showToast('Screen sharing stopped');
