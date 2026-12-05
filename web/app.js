@@ -994,6 +994,7 @@ async function initRoomView(roomId) {
     const devicesItem = document.querySelector('[data-menu=devices]');
     if (devicesItem) devicesItem.textContent = devicesMenuLabel();
     badge.classList.toggle('badge-ok', label !== 'Guest');
+    badge.classList.toggle('badge-guest', label === 'Guest');
     if (label === 'Operator' && document.querySelector('#access-request-code')) closeModal();
     renderStream();
     updateTerminalButton();
@@ -2102,20 +2103,31 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       const canAllow =
         room.isOwner && !isOwnerMsg && !activeGrant(idOf(item)) && !isAllowedMsg && payload.senderRole !== 'agent';
 
+      const unverified = roleTag === 'Unverified';
+      const roleClass = roleTag === 'Owner' ? 'badge-ok' : unverified ? 'badge-unverified' : '';
+      const roleTitle = unverified
+        ? 'Not verified by the room owner. Agents ignore this sender until the owner allows them.'
+        : '';
+      // Spell out what "unverified" means where it matters: to the owner, who can fix it, and to
+      // the sender, who otherwise just sees agents not answering.
+      const trustHint = !unverified ? ''
+        : canAllow
+          ? `<div class="msg-trust-hint"><span>Agents won't act on this until you allow the sender.</span>
+               <button class="allow-btn" data-allow-fp="${escapeHtml(senderFingerprint)}" title="Let agents read and act on this person's messages">Allow sender</button></div>`
+          : isMine && !room.isOwner
+            ? `<div class="msg-trust-hint">Waiting for the owner to allow you. Agents won't act on your messages yet.</div>`
+            : '';
+
       parts.push(`
-        <div class="msg ${isMine ? 'mine' : ''}">
+        <div class="msg ${isMine ? 'mine' : ''} ${unverified ? 'msg-unverified' : ''}">
           <div class="msg-meta">
             <strong>${escapeHtml(payload.senderName || roleTag)}</strong>
-            <span class="badge ${roleTag === 'Owner' ? 'badge-ok' : ''}">${roleTag}</span>
+            <span class="badge ${roleClass}"${roleTitle ? ` title="${roleTitle}"` : ''}>${roleTag}</span>
             ${payload.toName ? `<span class="badge">→ ${escapeHtml(payload.toName)}</span>` : ''}
             <span>${formatTime(envelope.createdAt)}</span>
-            ${
-              canAllow
-                ? `<button class="option-btn" style="padding:2px 8px;font-size:11px;" data-allow-fp="${escapeHtml(senderFingerprint)}">Allow</button>`
-                : ''
-            }
           </div>
           <div class="msg-bubble">${escapeHtml(payload.text)}</div>
+          ${trustHint}
         </div>
       `);
     }
@@ -2268,7 +2280,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       `${room.roomName} (you)`,
       `
         <div style="display:flex;flex-direction:column;gap:12px;">
-          <div><span class="badge ${canOperate() ? 'badge-ok' : ''}">${room.isOwner ? 'Owner' : canOperate() ? 'Operator' : 'Guest'}</span></div>
+          <div><span class="badge ${canOperate() ? 'badge-ok' : 'badge-guest'}">${room.isOwner ? 'Owner' : canOperate() ? 'Operator' : 'Guest'}</span></div>
           <form id="rename-self-form" style="display:flex;gap:8px;align-items:center;">
             <input id="rename-self-input" class="input" style="padding:8px 10px;" type="text" value="${escapeHtml(room.displayName || '')}" placeholder="Your display name" maxlength="40" required />
             <button class="btn btn-secondary" type="submit" style="padding:8px 12px;">Save</button>
@@ -2400,7 +2412,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       return `<a class="access-row room-link" href="${escapeHtml(href)}">
         <span class="access-row-main"><strong>${escapeHtml(r.roomName || r.roomId)}</strong>
           <span class="access-meta">${r.updatedAt ? 'Opened ' + escapeHtml(new Date(r.updatedAt).toLocaleDateString()) : ''}${m.accessMode === 'invite' ? ' · invite only' : ''}</span></span>
-        <span class="pill ${r.isOwner ? 'pill-ok' : ''}">${r.isOwner ? 'Owner' : 'Guest'}</span>
+        <span class="pill ${r.isOwner ? 'pill-ok' : 'pill-guest'}">${r.isOwner ? 'Owner' : 'Guest'}</span>
       </a>`;
     }).filter(Boolean);
     openModal('Your rooms', `
@@ -3158,7 +3170,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         <div class="room-title-wrap" id="room-details-trigger" title="Room details">
           <div class="room-title-row">
             <h1 class="room-title">${escapeHtml(room.roomName)} <span style="font-weight:400;color:var(--muted);">(you)</span></h1>
-            <span id="access-role" class="badge ${room.isOwner ? 'badge-ok' : ''}" title="${room.isOwner ? 'This device holds the owner key' : 'Joined with a guest link: chat and watch only'}">${room.isOwner ? 'Owner' : 'Guest'}</span>
+            <span id="access-role" class="badge ${room.isOwner ? 'badge-ok' : 'badge-guest'}" title="${room.isOwner ? 'This device holds the owner key' : 'Joined with a guest link: chat and watch only'}">${room.isOwner ? 'Owner' : 'Guest'}</span>
           </div>
           <div class="room-sub">
             <span class="dot" id="status-dot"></span>
