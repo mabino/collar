@@ -319,7 +319,11 @@ test('Room creation gating (token + trusted email header) and BASE_PATH support'
   const html = await fetch(`${origin}/`).then((r) => r.text());
   assert.ok(html.includes('<meta name="collar-base-path" content="/collar" />'));
   assert.ok(!html.includes('<script>'), 'No inline scripts (CSP script-src self)');
-  assert.ok(html.includes('src="/collar/app.js?v='));
+  // Assets come from the content-versioned path under the base path (the proxy strips the prefix).
+  const assetV = /src="\/collar\/v\/([0-9a-f]{10})\/app\.js"/.exec(html)?.[1];
+  assert.ok(assetV, 'app.js loads from /collar/v/<hash>/');
+  assert.ok(html.includes(`href="/collar/v/${assetV}/styles.css"`));
+  assert.equal((await fetch(`${origin}/v/${assetV}/crypto.js`)).status, 200);
 
   const manifest = await fetch(`${origin}/manifest.webmanifest`).then((r) => r.json());
   assert.equal(manifest.start_url, '/collar/');
