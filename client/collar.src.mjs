@@ -117,23 +117,26 @@ function hybridSign(identity, bytes) {
 }
 
 /** Public keys for a kid: the owner's from room metadata, others from the relay; always hash-checked. */
+// Process-lifetime cache, keyed per room. It must never live on `state`: saveState would
+// write the Map to disk as {} and every later process would then fail to verify anyone else.
+const keyCache = new Map();
 async function resolveKeys(state, kid) {
-  state._keys = state._keys || new Map();
   if (state.identity?.version === 2 && kid === state.identity.kid) return { ed: state.identity.pubKey, pq: state.identity.pqPub };
-  if (!state._keys.has(kid)) {
-    state._keys.set(kid, (async () => {
+  const cacheKey = `${state.origin}|${state.roomId}|${kid}`;
+  if (!keyCache.has(cacheKey)) {
+    keyCache.set(cacheKey, (async () => {
       try {
         const res = await fetch(`${state.origin}/api/rooms/${state.roomId}/keys?kid=${encodeURIComponent(kid)}`, { signal: AbortSignal.timeout(5000) });
         const { keys } = await res.json();
         const k = (keys || []).find((x) => x.kid === kid);
         return k && kidFor(k.ed, k.pq) === kid ? { ed: k.ed, pq: k.pq } : null;
       } catch {
-        state._keys.delete(kid);
+        keyCache.delete(cacheKey);
         return null;
       }
     })());
   }
-  return state._keys.get(kid);
+  return keyCache.get(cacheKey);
 }
 
 function generateIdentity(options = {}) {
@@ -336,10 +339,18 @@ function getWaitLockPath() {
   return path.join(getStateDir(), 'wait.lock');
 }
 
+// Runtime-only fields that must not survive a save/load round trip. `_keys` is listed so state
+// files written before the key cache moved off `state` (where it was saved as {}) load cleanly.
+const RUNTIME_STATE_FIELDS = ['_keys'];
+function parseState(text) {
+  const state = JSON.parse(text);
+  for (const f of RUNTIME_STATE_FIELDS) delete state[f];
+  return state;
+}
 function loadState() {
   const p = getStatePath();
   if (fs.existsSync(p)) {
-    return JSON.parse(fs.readFileSync(p, 'utf8'));
+    return parseState(fs.readFileSync(p, 'utf8'));
   }
   // If no explicit COLLAR_STATE_DIR was set, fall back to the most recently modified agent in .collar/agents/*
   if (!process.env.COLLAR_STATE_DIR && !activeStateDirOverride) {
@@ -353,7 +364,7 @@ function loadState() {
         .sort((a, b) => b.mtime - a.mtime);
       if (candidates.length > 0) {
         activeStateDirOverride = candidates[0].dir;
-        return JSON.parse(fs.readFileSync(candidates[0].f, 'utf8'));
+        return parseState(fs.readFileSync(candidates[0].f, 'utf8'));
       }
     }
   }
@@ -364,7 +375,9 @@ function saveState(state) {
   const dir = getStateDir();
   fs.mkdirSync(dir, { recursive: true });
   const tmp = `${getStatePath()}.tmp.${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
+  const persisted = { ...state };
+  for (const f of RUNTIME_STATE_FIELDS) delete persisted[f];
+  fs.writeFileSync(tmp, JSON.stringify(persisted, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, getStatePath());
 }
 
@@ -790,10 +803,8 @@ async function opSend(text, kind = 'say') {
     isStatus ? 'status' : 'msg',
     !isStatus
   );
-  if (env.seq > state.lastSeq) {
-    state.lastSeq = env.seq;
-    saveState(state);
-  }
+  // Sending never advances the read cursor: messages that arrived since the last read are still
+  // unread, and the agent's own envelopes are skipped by every reader anyway.
   return { ok: true, seq: env.seq, id: env.id };
 }
 
@@ -1876,11 +1887,9 @@ async function opAskOrApprove({ mode, text, options, detail, careful, timeoutMs 
           ts: Date.now(),
         };
 
-  const sent = await sendEnvelope(state, payload, 'msg', true);
-  if (sent.seq > state.lastSeq) {
-    state.lastSeq = sent.seq;
-    saveState(state);
-  }
+  // As with say: don't jump the cursor past messages that arrived before the question; an
+  // unread one from a trusted sender is surfaced below (exit 5) rather than silently lost.
+  await sendEnvelope(state, payload, 'msg', true);
 
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(new Error('timeout')), timeoutMs);

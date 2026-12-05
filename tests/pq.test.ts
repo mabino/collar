@@ -191,3 +191,73 @@ test('CLI in a v2 room: joins with an invite, signs with both keys, honors hybri
   const access = await fetch(api(origin, roomId, '/access'), { headers: { 'X-Collar-Auth': await wc.authToken(owner, roomId) } }).then((r) => r.json());
   assert.ok(!access.members.some((m: { subject: string }) => m.subject === state.identity.kid), 'the agent is no longer a member');
 });
+
+test('CLI never loses other senders: key cache is not persisted, sending does not skip unread', async (t) => {
+  const { spawn } = await import('node:child_process');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const run = (args: string[], stateDir: string) => new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+    const child = spawn(process.execPath, [path.resolve('client/collar.mjs'), ...args], { env: { ...process.env, COLLAR_STATE_DIR: stateDir } });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => (stdout += d));
+    child.stderr.on('data', (d) => (stderr += d));
+    child.on('close', (code) => resolve({ code: code ?? -1, stdout, stderr }));
+  });
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'collar-keys-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const statePath = path.join(stateDir, 'state.json');
+
+  const { origin } = await startApp(t);
+  const { owner, roomId, roomSecret } = await createV2Room(origin);
+  const inv = await wc.createInviteRequest(owner, roomId, 3600_000);
+  await postJson(api(origin, roomId, '/invites'), inv.body);
+  assert.equal((await run(['join', `${origin}/r/${roomId}#${roomSecret}.${owner.kid}.${inv.token}`, '--name', 'Agent'], stateDir)).code, 0);
+
+  const post = async (identity: Identity, payload: Record<string, unknown>, type = 'msg') => {
+    const env = await wc.encryptAndSign({ roomId, roomSecret, identity, type, payload: { ts: Date.now(), ...payload } });
+    assert.equal((await postJson(api(origin, roomId, '/messages'), env)).status, 201);
+  };
+
+  // A guest speaks, then the owner allows it: resolving the guest's keys used to put a Map on
+  // `state`, which saveState wrote as {} -- every later process then rejected all other senders.
+  const guest = await join(origin, owner, roomId);
+  await post(guest, { kind: 'say', text: 'guest before allow', senderName: 'iPhone', senderRole: 'human' });
+  let inbox = await run(['inbox'], stateDir);
+  assert.equal(inbox.code, 0, inbox.stderr);
+  assert.match(inbox.stdout, /1 message\(s\) from unverified senders withheld/);
+  assert.ok(!('_keys' in JSON.parse(fs.readFileSync(statePath, 'utf8'))), 'the key cache must not be persisted');
+
+  await post(owner, { kind: 'allow', targetFingerprint: guest.kid, allowed: true }, 'control');
+  await post(guest, { kind: 'say', text: 'guest after allow', senderName: 'iPhone', senderRole: 'human' });
+  await post(owner, { kind: 'say', text: 'owner one' });
+  inbox = await run(['inbox'], stateDir);
+  assert.equal(inbox.code, 0, inbox.stderr);
+  assert.match(inbox.stdout, /\[allowed\] iPhone: guest after allow/);
+  assert.match(inbox.stdout, /\[owner\].*owner one/);
+
+  // A fresh process still verifies everyone.
+  await post(guest, { kind: 'say', text: 'guest again', senderName: 'iPhone', senderRole: 'human' });
+  await post(owner, { kind: 'say', text: 'owner two' });
+  inbox = await run(['inbox'], stateDir);
+  assert.match(inbox.stdout, /\[allowed\] iPhone: guest again/);
+  assert.match(inbox.stdout, /\[owner\].*owner two/);
+
+  // A message that lands just before the agent speaks must not be skipped by the send.
+  await post(guest, { kind: 'say', text: 'raced the reply', senderName: 'iPhone', senderRole: 'human' });
+  assert.equal((await run(['say', 'agent reply'], stateDir)).code, 0);
+  assert.equal((await run(['status', 'agent status'], stateDir)).code, 0);
+  inbox = await run(['inbox'], stateDir);
+  assert.match(inbox.stdout, /\[allowed\] iPhone: raced the reply/);
+  assert.doesNotMatch(inbox.stdout, /agent reply|agent status/);
+
+  // State files written by older clients carry `_keys: {}`; they must load cleanly.
+  const legacy = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  fs.writeFileSync(statePath, JSON.stringify({ ...legacy, _keys: {} }));
+  await post(owner, { kind: 'say', text: 'owner three' });
+  inbox = await run(['inbox'], stateDir);
+  assert.equal(inbox.code, 0, inbox.stderr);
+  assert.match(inbox.stdout, /\[owner\].*owner three/);
+  assert.ok(!('_keys' in JSON.parse(fs.readFileSync(statePath, 'utf8'))));
+});
