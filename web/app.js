@@ -1181,6 +1181,24 @@ async function initRoomView(roomId) {
       getActiveScreens(), canOperate() ? getLiveHosts('screen') : []);
   }
 
+  function deactivateHostSessions(kind, hostId) {
+    const map = kind === 'term' ? state.terminals : state.screens;
+    let changed = false;
+    for (const sess of map.values()) {
+      if (sess.active && (!hostId || sess.hostId === hostId)) {
+        if (kind === 'screen') closeScreenVideo(sess);
+        sess.active = false;
+        changed = true;
+      }
+    }
+    const host = hostId ? state.hosts.get(hostId) : null;
+    if (host) {
+      if (kind === 'term' && host.termActive) { host.termActive = false; changed = true; }
+      if (kind === 'screen' && host.screenActive) { host.screenActive = false; changed = true; }
+    }
+    if (changed) updateTerminalButton();
+  }
+
   function closeTerminalDrawer() {
     const overlay = document.getElementById('term-overlay');
     if (overlay) {
@@ -1257,6 +1275,7 @@ async function initRoomView(roomId) {
     document.getElementById('close-term-btn')?.addEventListener('click', closeTerminalDrawer);
     document.getElementById('stop-host-term-btn')?.addEventListener('click', async () => {
       await sendScreenFrame({ kind: 'host_stop_term', hostId: t.hostId });
+      deactivateHostSessions('term', t.hostId);
       closeTerminalDrawer();
     });
     overlay.addEventListener('click', (e) => {
@@ -1614,6 +1633,7 @@ async function initRoomView(roomId) {
     });
     document.getElementById('stop-host-screen-btn')?.addEventListener('click', async () => {
       await sendScreenFrame({ kind: 'host_stop_screen', hostId: s.hostId });
+      deactivateHostSessions('screen', s.hostId);
       closeScreenDrawer();
     });
 
@@ -1677,14 +1697,18 @@ async function initRoomView(roomId) {
     if (payload.kind === 'host_state') {
       if (payload.hostId && payload.hostId !== senderFingerprint) return;
       const hid = senderFingerprint;
+      const termActive = Boolean(payload.termActive);
+      const screenActive = Boolean(payload.screenActive);
       state.hosts.set(hid, {
         hostId: hid,
         hostName: payload.hostName || payload.senderName || hid.slice(0, 8),
         capabilities: payload.capabilities || {},
-        termActive: Boolean(payload.termActive),
-        screenActive: Boolean(payload.screenActive),
+        termActive,
+        screenActive,
         lastSeen: Date.now(),
       });
+      if (!termActive) deactivateHostSessions('term', hid);
+      if (!screenActive) deactivateHostSessions('screen', hid);
       updateTerminalButton();
       return;
     }
@@ -1859,6 +1883,7 @@ async function initRoomView(roomId) {
       b.addEventListener('click', async () => {
         const hid = b.dataset.pickStop;
         await sendScreenFrame({ kind: isTerm ? 'host_stop_term' : 'host_stop_screen', hostId: hid });
+        deactivateHostSessions(isTerm ? 'term' : 'screen', hid);
         closeModal();
       });
     });
@@ -2771,12 +2796,14 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       const role = activeGrant(m.subject)?.role;
       const badge = role === 'coowner' ? 'Co-owner' : role === 'operator' ? 'Operator' : '';
       const canPromote = room.isOwner && role !== 'coowner' && m.subject !== myId();
+      const canDemote = room.isOwner && role === 'coowner' && m.subject !== myId();
       const canRemove = inviteOnly && (room.isOwner || role !== 'coowner') && m.subject !== myId();
       return `<div class="access-row">
         <div class="access-row-main"><strong>${escapeHtml(label || 'Unnamed device')}${badge ? ` <span class="pill pill-accent">${badge}</span>` : ''}</strong>
           <span class="access-meta">${escapeHtml(fp)} · ${inviteOnly ? 'joined' : 'seen'} ${escapeHtml(relTime(m.admittedAt ?? m.lastSeen))}</span></div>
         <div class="access-row-actions">
           ${canPromote ? `<button class="btn btn-secondary btn-sm" data-promote="${escapeHtml(m.subject)}">Make co-owner</button>` : ''}
+          ${canDemote ? `<button class="btn btn-danger-outline btn-sm" data-demote="${escapeHtml(m.subject)}">Remove co-owner</button>` : ''}
           ${canRemove ? `<button class="btn btn-danger-outline btn-sm" data-remove-member="${escapeHtml(m.subject)}" data-member-label="${escapeHtml(label || fp)}">Remove</button>` : ''}
         </div></div>`;
     }));
@@ -2862,11 +2889,26 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       const { fp, label } = await keyLabel(subject, member?.inviteId);
       const ok = await confirmDialog({
         title: `Make ${label || 'this device'} a co-owner?`,
-        body: `Compare <strong>${escapeHtml(fp)}</strong> with the device fingerprint in the guest’s room details. This device can control hosts, manage members, grant control, and close the room for everyone. You can revoke its role in Devices &amp; Access.`,
+        body: `Compare <strong>${escapeHtml(fp)}</strong> with the device fingerprint in the guest’s room details. This device can control hosts, manage members, grant control, and close the room for everyone. You can remove its co-owner role anytime here or in Devices &amp; Access.`,
         confirmLabel: 'Make co-owner', danger: true,
       });
       if (ok) {
         try { await setAccess(subject, 0, 'coowner'); showToast('Co-owner access granted'); }
+        catch (error) { showToast(error.message); }
+      }
+      await showInvitePeopleDialog();
+    });
+    modal.querySelectorAll('[data-demote]').forEach((button) => button.onclick = async () => {
+      const subject = button.dataset.demote;
+      const member = people.find((m) => m.subject === subject);
+      const { fp, label } = await keyLabel(subject, member?.inviteId);
+      const ok = await confirmDialog({
+        title: `Remove co-owner from ${label || 'this device'}?`,
+        body: `<strong>${escapeHtml(label || fp)}</strong> will return to Guest (chat and watch only) and lose host control and room management.`,
+        confirmLabel: 'Remove co-owner', danger: true,
+      });
+      if (ok) {
+        try { await setAccess(subject, -1); showToast('Co-owner access removed'); }
         catch (error) { showToast(error.message); }
       }
       await showInvitePeopleDialog();
