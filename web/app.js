@@ -5,9 +5,9 @@ import {
   formatFingerprint,
   generateEd25519Identity,
   randomB64u,
-  signRoomClose, signDeviceAccess, verifyDeviceAccess, pairingCode,
+  signAccessGrant, verifyDeviceAccess, pairingCode,
   verifyAndDecrypt,
-  authToken, createInviteRequest, redeemInviteRequest, ownerStatement, signStatement,
+  adminAction, authToken, createInviteRequest, redeemInviteRequest, ownerStatement, signStatement,
   generateIdentity, upgradeIdentity, identityId, isV2Fingerprint, kidFor, keyRegistrationBody, roomCloseBody,
   sealOwnerBundle, openOwnerBundle,
 } from './crypto.js';
@@ -973,7 +973,7 @@ async function initRoomView(roomId) {
   function activeGrant(key) {
     const record = grants.get(key);
     const now = Date.now();
-    return now - accessReadAt < ACCESS_FRESH_MS && record?.role === 'operator' &&
+    return now - accessReadAt < ACCESS_FRESH_MS && record && ['operator', 'coowner'].includes(record.role) &&
       record.issued <= now && (!record.expires || now < record.expires) ? record : null;
   }
 
@@ -981,27 +981,45 @@ async function initRoomView(roomId) {
     return room.isOwner || Boolean(activeGrant(myId()));
   }
 
+  function canManageRoom() {
+    return room.isOwner || activeGrant(myId())?.role === 'coowner';
+  }
+
+  function myRole() {
+    if (room.isOwner) return 'Owner';
+    if (canManageRoom()) return 'Co-owner';
+    return canOperate() ? 'Operator' : 'Guest';
+  }
+
+  function signAdmin(fields) {
+    if (room.isOwner) return ownerStatement(room.identity, fields);
+    const grant = activeGrant(myId());
+    if (grant?.role !== 'coowner') throw Error('Co-owner access has ended');
+    return adminAction(room.identity, roomId, grant.id, fields.join('|'));
+  }
+
   function devicesMenuLabel() {
-    if (room.isOwner) return 'Devices & Access';
+    if (canManageRoom()) return 'Devices & Access';
     return canOperate() ? 'Control access' : 'Request control';
   }
 
   function showAccessStatus() {
     const record = grants.get(myId());
     const badge = document.getElementById('access-role');
-    const label = room.isOwner ? 'Owner' : activeGrant(myId()) ? 'Operator' : 'Guest';
+    const label = myRole();
     if (!badge) return;
     badge.title = label === 'Operator' ? (record.expires ? 'Access until ' + new Date(record.expires).toLocaleString() : 'Access until revoked') : label;
     if (displayedRole === label) return;
     if (displayedRole && !room.isOwner) {
-      closeTerminalDrawer();
-      closeScreenDrawer();
-      showToast(label === 'Operator' ? 'Device access granted' : 'Device control ended');
+      if (state.openTermId) openTerminalDrawer(state.openTermId);
+      if (state.openScreenId) openScreenDrawer(state.openScreenId);
+      showToast(`Your role is now ${label}`);
+      closeModal();
+      if (!canManageRoom()) { shownInvite = null; invitePrefs.owner = false; }
     }
     displayedRole = label;
     badge.textContent = label;
-    const devicesItem = document.querySelector('[data-menu=devices]');
-    if (devicesItem) devicesItem.textContent = devicesMenuLabel();
+    renderMenuIfChanged();
     badge.classList.toggle('badge-ok', label !== 'Guest');
     badge.classList.toggle('badge-guest', label === 'Guest');
     if (label === 'Operator' && document.querySelector('#access-request-code')) closeModal();
@@ -1031,13 +1049,19 @@ async function initRoomView(roomId) {
     showAccessStatus();
   }
 
-  async function setAccess(subject, duration) {
+  async function setAccess(subject, duration, role = 'operator') {
     const issued = Date.now();
     const revision = (grants.get(subject)?.revision || 0) + 1;
-    const statement = ['collar-access-v1', roomId, subject, revision, issued,
-      duration > 0 ? issued + duration : 0, duration === -1 ? 'revoked' : 'operator', randomB64u(16)].join('|');
+    const fields = ['collar-access-v1', roomId, subject, revision, issued,
+      duration > 0 ? issued + duration : 0, duration === -1 ? 'revoked' : role, randomB64u(16)];
+    if (!room.isOwner) {
+      const parent = activeGrant(myId());
+      if (parent?.role !== 'coowner') throw Error('Co-owner access has ended');
+      if (parent.expires && duration !== -1) fields[5] = Math.min(Number(fields[5]) || parent.expires, parent.expires);
+      fields.push(myId(), parent.id);
+    }
     const res = await fetch(accessUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(await ownerStatement(room.identity, statement.split('|'))) });
+      body: JSON.stringify(await signAccessGrant(room.identity, fields)) });
     await refreshAccess();
     if (!res.ok) throw Error('Access update failed. Reopen Devices and try again.');
   }
@@ -1849,7 +1873,7 @@ Then do what it prints to stay reachable without tying up this session, and act 
   }
 
   function renderOnboardingCard(inline = true) {
-    if (roomMode === 'invite' && !room.isOwner) {
+    if (roomMode === 'invite' && !canManageRoom()) {
       return `<div class="${inline ? 'onboarding' : ''}" id="${inline ? 'inline-onboarding' : 'modal-onboarding'}">
         ${inline ? '<h2>Bring in an agent</h2>' : ''}
         <p style="font-size:13px;color:var(--muted);margin:0;">This room is invite-only. Ask the owner to invite your agent: they copy the agent message from <strong>Agents</strong>.</p></div>`;
@@ -1939,8 +1963,11 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     if (state.seenIds.has(envelope.id)) return;
     state.seenIds.add(envelope.id);
 
+    const grant = activeGrant(idOf(dec));
+    dec.isOperator = Boolean(grant && grant.id === payload.grantId && payload.ts >= grant.issued);
+    dec.isCoowner = dec.isOperator && grant.role === 'coowner';
     if (payload.kind === 'access_request') {
-      if (room.isOwner && rememberAccessRequest(dec)) {
+      if (canManageRoom() && rememberAccessRequest(dec)) {
         if (document.querySelector('#device-controls')) void showDevicesModal();
         else showToast('Device requests control. Open Devices & Access to review.');
       }
@@ -1972,7 +1999,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       return;
     }
 
-    if (payload.kind === 'kick' && senderFingerprint === ownerFingerprint && payload.targetFingerprint) {
+    if (payload.kind === 'kick' && (senderFingerprint === ownerFingerprint || dec.isCoowner) && payload.targetFingerprint) {
       state.agents.delete(payload.targetFingerprint);
       state.hosts.delete(payload.targetFingerprint);
       for (const [sid, t] of state.terminals.entries()) {
@@ -2000,8 +2027,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       }
     }
 
-    const grant = activeGrant(idOf(dec));
-    dec.isOperator = Boolean(grant && grant.id === payload.grantId && payload.ts >= grant.issued);
+
     if (payload.kind === 'answer' || payload.kind === 'approval') {
       if (senderFingerprint !== ownerFingerprint && !dec.isOperator && !state.allowed.has(senderFingerprint)) return;
       if (payload.questionId) state.answeredIds.add(payload.questionId);
@@ -2124,7 +2150,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       const isAllowedMsg = state.allowed.has(senderFingerprint);
       const roleTag = isOwnerMsg
         ? 'Owner'
-        : item.isOperator ? 'Operator'
+        : item.isCoowner ? 'Co-owner' : item.isOperator ? 'Operator'
         : isAllowedMsg
           ? 'Allowed'
           : payload.senderRole === 'agent'
@@ -2388,12 +2414,14 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       `${room.roomName} (you)`,
       `
         <div style="display:flex;flex-direction:column;gap:12px;">
-          <div><span class="badge ${canOperate() ? 'badge-ok' : 'badge-guest'}">${room.isOwner ? 'Owner' : canOperate() ? 'Operator' : 'Guest'}</span></div>
+          <div><span class="badge ${canOperate() ? 'badge-ok' : 'badge-guest'}">${myRole()}</span></div>
           <form id="rename-self-form" style="display:flex;gap:8px;align-items:center;">
             <input id="rename-self-input" class="input" style="padding:8px 10px;" type="text" value="${escapeHtml(room.displayName || '')}" placeholder="Your display name" maxlength="40" required />
             <button class="btn btn-secondary" type="submit" style="padding:8px 12px;">Save</button>
           </form>
           <div>
+            <div class="field-label">Your device fingerprint</div>
+            <div class="fingerprint">${escapeHtml(formatFingerprint(room.identity.fingerprint))}</div>
             <div class="field-label">Owner key fingerprint</div>
             <div class="fingerprint">${escapeHtml(formatFingerprint(ownerFingerprint))}</div>
           </div>
@@ -2401,6 +2429,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
             ${
               room.isOwner
                 ? 'This device holds the room owner key. Open <strong>Devices &amp; Access</strong> to approve another browser or revoke its control.'
+                : canManageRoom() ? 'This device can manage members, grant control, and close the room. The owner can revoke its role.'
                 : canOperate() ? 'This browser can instruct agents and control enabled Terminal and Screen sessions. Manage the grant on the owner device.'
                 : 'This browser can chat and watch shared sessions. Choose <strong>Request control</strong> in the room menu to ask for control.'
             }
@@ -2438,7 +2467,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
   let leashFingerprints = new Set();
 
   async function refreshLeashMembers() {
-    if (!room.isOwner || roomMode !== 'invite') { leashFingerprints = new Set(); return; }
+    if (!canManageRoom() || roomMode !== 'invite') { leashFingerprints = new Set(); return; }
     const ids = new Set(loadLeashInvites());
     if (!ids.size) { leashFingerprints = new Set(); return; }
     try {
@@ -2485,7 +2514,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
           const access = await fetchAccess();
           for (const m of access.members) {
             if ((await idFingerprint(m.subject)) !== h.hostId) continue;
-            const res = await jsonPost('/members/remove', await ownerStatement(room.identity, ['collar-member-remove-v1', roomId, m.subject, Date.now()]));
+            const res = await jsonPost('/members/remove', await signAdmin(['collar-member-remove-v1', roomId, m.subject, Date.now()]));
             if (!res.ok) failed++;
           }
         }
@@ -2535,7 +2564,9 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
   }
 
   async function createInvite(label, ttlMs, kind = 'person') {
+    if (!canManageRoom() || (kind === 'owner' && !room.isOwner)) throw Error('Owner access required');
     const req = await createInviteRequest(room.identity, roomId, ttlMs);
+    if (!room.isOwner) req.body = await signAdmin(req.body.statement.split('|'));
     let ownerKey = null;
     if (kind === 'owner') {
       // The owner keys, sealed under a key that only the link carries.
@@ -2614,7 +2645,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
   const TTL_OPTIONS = [[3600000, '1 hour'], [86400000, '1 day'], [604800000, '7 days']];
 
   async function revokeQuietly(id) {
-    await jsonPost('/invites/revoke', await ownerStatement(room.identity, ['collar-invite-revoke-v1', roomId, id, Date.now()])).catch(() => null);
+    await jsonPost('/invites/revoke', await signAdmin(['collar-invite-revoke-v1', roomId, id, Date.now()])).catch(() => null);
   }
 
   async function drawInvite() {
@@ -2667,7 +2698,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
   }
 
   async function showInvitePeopleDialog() {
-    if (!room.isOwner) return;
+    if (!canManageRoom()) return;
     let access;
     try { access = await fetchAccess(); } catch { showToast('Could not load invites. Try again.'); return; }
     roomMode = access.accessMode === 'invite' ? 'invite' : 'open';
@@ -2691,11 +2722,11 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
           ${TTL_OPTIONS.map(([v, t]) => `<option value="${v}"${v === invitePrefs.ttl ? ' selected' : ''}>Expires in ${t}</option>`).join('')}
         </select>
       </div>
-      <label class="owner-toggle${invitePrefs.owner ? ' on' : ''}">
+      ${room.isOwner ? `<label class="owner-toggle${invitePrefs.owner ? ' on' : ''}">
         <input type="checkbox" id="invite-owner"${invitePrefs.owner ? ' checked' : ''} />
         <span><strong>Owner device</strong>
           <span class="access-meta">For your own phone or computer. It gets the owner key: it can invite, grant control and close the room, and it cannot be revoked.</span></span>
-      </label>
+      </label>` : ''}
       <div id="new-invite-slot">${slot || `<button class="btn btn-primary btn-full btn-qr" id="quick-qr">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"></rect><rect x="14" y="3" width="7" height="7" rx="1"></rect><rect x="3" y="14" width="7" height="7" rx="1"></rect><path d="M14 14h3v3h-3zM20 14v.01M14 20h.01M17 20h3v-3"></path></svg>
         ${invitePrefs.owner ? 'Show owner invite QR' : 'Show invite QR'}</button>`}</div>
@@ -2733,20 +2764,27 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       ${pendingRows.join('') || '<p class="access-empty">No unused invites.</p>'}
     </section>`);
 
-    if (roomMode === 'invite') {
-      const memberRows = await Promise.all(access.members.map(async (m) => {
-        const { fp, label } = await keyLabel(m.subject, m.inviteId);
-        const operator = access.operators.includes(m.subject);
-        return `<div class="access-row">
-          <div class="access-row-main"><strong>${escapeHtml(label || 'Unnamed device')}${operator ? ' <span class="pill pill-accent">Operator</span>' : ''}</strong>
-            <span class="access-meta">${escapeHtml(fp)} · joined ${escapeHtml(relTime(m.admittedAt))}</span></div>
-          <div class="access-row-actions"><button class="btn btn-danger-outline btn-sm" data-remove-member="${escapeHtml(m.subject)}" data-member-label="${escapeHtml(label || fp)}">Remove</button></div>
-        </div>`;
-      }));
-      sections.push(`<section class="access-section">
-        <div class="access-head"><h4>Members</h4><span class="pill">${access.members.length}</span></div>
-        ${memberRows.join('') || '<p class="access-empty">Only you so far.</p>'}
-      </section>`);
+    const inviteOnly = roomMode === 'invite';
+    const people = inviteOnly ? access.members : access.seen;
+    const memberRows = await Promise.all(people.map(async (m) => {
+      const { fp, label } = await keyLabel(m.subject, m.inviteId);
+      const role = activeGrant(m.subject)?.role;
+      const badge = role === 'coowner' ? 'Co-owner' : role === 'operator' ? 'Operator' : '';
+      const canPromote = room.isOwner && role !== 'coowner' && m.subject !== myId();
+      const canRemove = inviteOnly && (room.isOwner || role !== 'coowner') && m.subject !== myId();
+      return `<div class="access-row">
+        <div class="access-row-main"><strong>${escapeHtml(label || 'Unnamed device')}${badge ? ` <span class="pill pill-accent">${badge}</span>` : ''}</strong>
+          <span class="access-meta">${escapeHtml(fp)} · ${inviteOnly ? 'joined' : 'seen'} ${escapeHtml(relTime(m.admittedAt ?? m.lastSeen))}</span></div>
+        <div class="access-row-actions">
+          ${canPromote ? `<button class="btn btn-secondary btn-sm" data-promote="${escapeHtml(m.subject)}">Make co-owner</button>` : ''}
+          ${canRemove ? `<button class="btn btn-danger-outline btn-sm" data-remove-member="${escapeHtml(m.subject)}" data-member-label="${escapeHtml(label || fp)}">Remove</button>` : ''}
+        </div></div>`;
+    }));
+    sections.push(`<section class="access-section">
+      <div class="access-head"><h4>${inviteOnly ? 'Members' : 'Recently seen devices'}</h4><span class="pill">${people.length}</span></div>
+      ${memberRows.join('') || '<p class="access-empty">Only you so far.</p>'}
+    </section>`);
+    if (inviteOnly) {
       sections.push(`<section class="access-section access-footer">
         <button class="btn-link" data-reopen-guest>Turn the guest link back on…</button>
       </section>`);
@@ -2812,12 +2850,27 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     }));
     modal.querySelectorAll('[data-revoke-invite]').forEach((b) => b.addEventListener('click', async () => {
       b.disabled = true;
-      const res = await jsonPost('/invites/revoke', await ownerStatement(room.identity, ['collar-invite-revoke-v1', roomId, b.dataset.revokeInvite, Date.now()])).catch(() => null);
+      const res = await jsonPost('/invites/revoke', await signAdmin(['collar-invite-revoke-v1', roomId, b.dataset.revokeInvite, Date.now()])).catch(() => null);
       if (!res?.ok) { showToast('Could not revoke the invite'); b.disabled = false; return; }
       if (shownInvite?.id === b.dataset.revokeInvite) shownInvite = null;
       showToast('Invite revoked');
       await showInvitePeopleDialog();
     }));
+    modal.querySelectorAll('[data-promote]').forEach((button) => button.onclick = async () => {
+      const subject = button.dataset.promote;
+      const member = people.find((m) => m.subject === subject);
+      const { fp, label } = await keyLabel(subject, member?.inviteId);
+      const ok = await confirmDialog({
+        title: `Make ${label || 'this device'} a co-owner?`,
+        body: `Compare <strong>${escapeHtml(fp)}</strong> with the device fingerprint in the guest’s room details. This device can control hosts, manage members, grant control, and close the room for everyone. You can revoke its role in Devices &amp; Access.`,
+        confirmLabel: 'Make co-owner', danger: true,
+      });
+      if (ok) {
+        try { await setAccess(subject, 0, 'coowner'); showToast('Co-owner access granted'); }
+        catch (error) { showToast(error.message); }
+      }
+      await showInvitePeopleDialog();
+    });
     modal.querySelectorAll('[data-remove-member]').forEach((b) => b.addEventListener('click', async () => {
       const ok = await confirmDialog({
         title: `Remove ${b.dataset.memberLabel}?`,
@@ -2826,7 +2879,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         danger: true,
       });
       if (!ok) { await showInvitePeopleDialog(); return; }
-      const res = await jsonPost('/members/remove', await ownerStatement(room.identity, ['collar-member-remove-v1', roomId, b.dataset.removeMember, Date.now()])).catch(() => null);
+      const res = await jsonPost('/members/remove', await signAdmin(['collar-member-remove-v1', roomId, b.dataset.removeMember, Date.now()])).catch(() => null);
       showToast(res?.ok ? 'Member removed' : 'Could not remove the member');
       await showInvitePeopleDialog();
     }));
@@ -2844,8 +2897,8 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     const rows = await Promise.all(candidates.map(async (subject) => {
       const { fp, label } = await keyLabel(subject);
       const seen = access.seen.find((x) => x.subject === subject);
-      return `<label class="keep-row"><input type="checkbox" value="${escapeHtml(subject)}" checked />
-        <span class="access-row-main"><strong>${escapeHtml(label || 'Unnamed device')}${access.operators.includes(subject) ? ' <span class="pill pill-accent">Operator</span>' : ''}</strong>
+      return `<label class="keep-row"><input type="checkbox" value="${escapeHtml(subject)}" checked${!room.isOwner && activeGrant(subject)?.role === 'coowner' ? ' disabled' : ''} />
+        <span class="access-row-main"><strong>${escapeHtml(label || 'Unnamed device')}${activeGrant(subject) ? ` <span class="pill pill-accent">${activeGrant(subject).role === 'coowner' ? 'Co-owner' : 'Operator'}</span>` : ''}</strong>
         <span class="access-meta">${escapeHtml(fp)}${seen ? ' · seen ' + escapeHtml(relTime(seen.lastSeen)) : ''}</span></span></label>`;
     }));
     const dlg = buildDialog('Expire guest link?', `
@@ -2865,7 +2918,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     dlg.querySelector('[data-dialog-confirm]').addEventListener('click', async (e) => {
       e.currentTarget.disabled = true;
       const keep = [...dlg.querySelectorAll('.keep-list input:checked')].map((c) => c.value);
-      const res = await jsonPost('/access-mode', await ownerStatement(room.identity, ['collar-mode-v1', roomId, 'invite', Date.now(), keep.join(',')])).catch(() => null);
+      const res = await jsonPost('/access-mode', await signAdmin(['collar-mode-v1', roomId, 'invite', Date.now(), keep.join(',')])).catch(() => null);
       close();
       if (!res?.ok) { showToast('Could not expire the guest link. Try again.'); return; }
       roomMode = 'invite';
@@ -2883,7 +2936,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       danger: true,
     });
     if (!ok) { await showInvitePeopleDialog(); return; }
-    const res = await jsonPost('/access-mode', await ownerStatement(room.identity, ['collar-mode-v1', roomId, 'open', Date.now(), ''])).catch(() => null);
+    const res = await jsonPost('/access-mode', await signAdmin(['collar-mode-v1', roomId, 'open', Date.now(), ''])).catch(() => null);
     showToast(res?.ok ? 'Guest link is on again' : 'Could not change the room');
     await showInvitePeopleDialog();
   }
@@ -2940,7 +2993,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
                        <div style="font-size:12px;color:var(--muted);margin-top:2px;">${statusLabel} · ${escapeHtml(formatFingerprint(fp))}</div>
                      </div>
                      ${
-                       room.isOwner
+                       canManageRoom()
                          ? `<button class="btn btn-danger" style="padding:6px 10px;font-size:12px;" data-kick-fp="${escapeHtml(fp)}" data-kick-name="${escapeHtml(a.name)}">Kick</button>`
                          : ''
                      }
@@ -3018,24 +3071,24 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       return `<div class="access-row">
         <div class="access-row-main"><strong>${escapeHtml(h.hostName || 'Host')} <span class="pill ${online ? 'pill-ok' : ''}">${online ? 'Online' : 'Offline'}</span>${leashHere.has(h.hostId) ? ' <span class="pill pill-accent">Connected from here</span>' : ''}</strong>
           <span class="access-meta">${isLeash ? 'Leash' : 'Collar CLI'} · ${escapeHtml(caps.join(', ') || 'No sessions shared')} · ${online ? 'seen just now' : 'seen ' + escapeHtml(relTime(h.lastSeen))}</span></div>
-        ${room.isOwner && online ? `<div class="access-row-actions"><button class="btn btn-danger-outline btn-sm" data-disconnect-host="${escapeHtml(h.hostId)}">Disconnect</button></div>` : ''}
+        ${canManageRoom() && online ? `<div class="access-row-actions"><button class="btn btn-danger-outline btn-sm" data-disconnect-host="${escapeHtml(h.hostId)}">Disconnect</button></div>` : ''}
       </div>`;
     });
     return `<section class="access-section">
       <div class="access-head"><h4>Hosts</h4><span class="pill">${hosts.length}</span></div>
-      <p class="dialog-text" style="margin-bottom:4px">Macs and machines sharing Terminal or Screen in this room.${room.isOwner ? ' Add a Mac with <strong>Connect Leash</strong>.' : ''}</p>
+      <p class="dialog-text" style="margin-bottom:4px">Macs and machines sharing Terminal or Screen in this room.${canManageRoom() ? ' Add a Mac with <strong>Connect Leash</strong>.' : ''}</p>
       ${rows.join('') || '<p class="access-empty">No hosts connected.</p>'}
     </section>`;
   }
 
   async function showDevicesModal() {
-    await Promise.all([refreshAccess(), room.isOwner && loadRecentRequests().catch(() => {})]);
+    await Promise.all([refreshAccess(), canManageRoom() && loadRecentRequests().catch(() => {})]);
     const me = getDeviceInfo();
     const nameFor = (key) => liveRequests.get(key)?.name || state.names.get(key) || '';
     const untilText = (expires) => (expires ? 'Until ' + new Date(expires).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : 'Until revoked');
     const sections = [];
 
-    if (room.isOwner) {
+    if (canManageRoom()) {
       const requests = [];
       for (const [key, req] of liveRequests) {
         if (Date.now() - req.ts >= 600000) { liveRequests.delete(key); continue; }
@@ -3059,23 +3112,23 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
 
       const operators = [];
       for (const record of grants.values()) {
-        if (record.role !== 'operator' || (record.expires && record.expires <= Date.now())) continue;
+        if (!activeGrant(record.subject)) continue;
         const fp = formatFingerprint(await idFingerprint(record.subject));
         const name = nameFor(record.subject);
         operators.push(`<div class="access-row">
-          <div class="access-row-main"><strong>${escapeHtml(name || 'Unnamed device')}</strong>
+          <div class="access-row-main"><strong>${escapeHtml(name || 'Unnamed device')} · ${record.role === 'coowner' ? 'Co-owner' : 'Operator'}</strong>
             <span class="access-meta">${escapeHtml(fp)} · ${escapeHtml(untilText(record.expires))}</span></div>
-          <div class="access-row-actions"><button class="btn btn-danger-outline btn-sm" data-revoke="${escapeHtml(record.subject)}">Revoke</button></div>
+          ${room.isOwner || record.role !== 'coowner' ? `<div class="access-row-actions"><button class="btn btn-danger-outline btn-sm" data-revoke="${escapeHtml(record.subject)}">Revoke</button></div>` : ''}
         </div>`);
       }
       sections.push(`<section class="access-section">
-        <div class="access-head"><h4>Operators</h4><span class="pill">${operators.length}</span></div>
+        <div class="access-head"><h4>Device permissions</h4><span class="pill">${operators.length}</span></div>
         <p class="dialog-text" style="margin-bottom:4px">Devices that can start and control Terminal and Screen on hosts in this room.</p>
         ${operators.join('') || '<p class="access-empty">No devices have control right now.</p>'}
       </section>`);
 
       const owners = Object.values(state.devices || {}).sort((a, b) => (a.deviceId === me.deviceId ? -1 : b.deviceId === me.deviceId ? 1 : (b.lastSeen || 0) - (a.lastSeen || 0)));
-      sections.push(`<section class="access-section">
+      if (room.isOwner) sections.push(`<section class="access-section">
         <div class="access-head"><h4>Owner devices</h4><span class="pill">${owners.length}</span></div>
         <p class="dialog-text" style="margin-bottom:4px">Devices holding this room's owner key. Add one from <strong>Invite People</strong> with <strong>Owner device</strong> checked.</p>
         ${owners.map((d) => `<div class="access-row">
@@ -3239,7 +3292,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
   }
 
   async function closeRoomForEveryone() {
-    if (!room.isOwner) {
+    if (!canManageRoom()) {
       showToast('Only the room owner can close this room');
       return;
     }
@@ -3251,7 +3304,9 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       }))) {
       return;
     }
-    const closeBody = await roomCloseBody(roomId, room.identity);
+    const ts = Date.now();
+    const closeBody = room.isOwner ? await roomCloseBody(roomId, room.identity) :
+      { ...await signAdmin([`CLOSE:${roomId}:${ts}`]), ts };
     const res = await fetch(`${BASE}/api/rooms/${roomId}/close`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -3352,7 +3407,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
 
   function renderMenu() {
     const items = ['<button class="menu-item" data-menu="agents">Agents</button>'];
-    if (room.isOwner) {
+    if (canManageRoom()) {
       items.push('<button class="menu-item" data-menu="invite-people">Invite People</button>');
       items.push(leashHostsFromHere().length
         ? '<button class="menu-item" data-menu="leash-disconnect" title="Stop sharing the Mac connected from this browser">Disconnect Leash</button>'
@@ -3362,12 +3417,13 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     }
     items.push(`<button class="menu-item" data-menu="devices">${devicesMenuLabel()}</button>`);
     items.push('<div class="menu-sep"></div>');
-    if (room.isOwner) {
+    if (canManageRoom()) {
       // Removing the owner key from the only browser that holds it would orphan the room,
       // so this is offered only when another owner device has been seen.
       if (otherOwnerDevices().length) items.push('<button class="menu-item" data-menu="forget">Remove from this browser</button>');
       items.push('<button class="menu-item danger" data-menu="close">Close room for everyone</button>');
-    } else {
+    }
+    if (!room.isOwner) {
       items.push('<button class="menu-item danger" data-menu="leave">Leave room</button>');
     }
     menuEl.innerHTML = items.join('');
@@ -3583,7 +3639,12 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     ws.addEventListener('message', async (evt) => {
       try {
         const frame = JSON.parse(evt.data);
-        if (frame.event === 'device_access') { await refreshAccess(); return; }
+        if (frame.event === 'device_access') {
+          await refreshAccess();
+          if (document.querySelector('#invite-people')) await showInvitePeopleDialog();
+          if (document.querySelector('#device-controls')) await showDevicesModal();
+          return;
+        }
         if (frame.event === 'live_viewers' || frame.event === 'live_idle') return;
         if (frame.event === 'access_changed') {
           roomMode = frame.data?.accessMode === 'invite' ? 'invite' : 'open';

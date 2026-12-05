@@ -251,3 +251,26 @@ test('CLI joins invite-only rooms only with an invite, then works normally', asy
   assert.equal(inbox.code, 0, inbox.stderr);
   assert.match(inbox.stdout, /hello agent/);
 });
+
+test('Open-room co-owners keep their own keys when the room switches to invites', async (t) => {
+  const { origin } = await startApp(t);
+  const { owner, roomId } = await createRoom(origin);
+  const [guest, peer] = await Promise.all([wc.generateEd25519Identity(), wc.generateEd25519Identity()]);
+  const ids = new Map<string, string>();
+  for (const device of [guest, peer]) {
+    const grantId = wc.randomB64u(16);
+    ids.set(device.pubKey, grantId);
+    const grant = await wc.signAccessGrant(owner, ['collar-access-v1', roomId, device.pubKey, 1,
+      Date.now(), 0, 'coowner', grantId]);
+    assert.equal((await postJson(api(origin, roomId, '/device-access'), grant)).status, 403);
+    assert.equal(await history(origin, roomId, device), 200);
+    assert.equal((await postJson(api(origin, roomId, '/device-access'), grant)).status, 201);
+  }
+  const mode = await wc.adminAction(guest, roomId, ids.get(guest.pubKey), ['collar-mode-v1', roomId, 'invite', Date.now(), ''].join('|'));
+  assert.equal((await postJson(api(origin, roomId, '/access-mode'), mode)).status, 200);
+  for (const device of [guest, peer]) {
+    assert.equal(await history(origin, roomId, device), 200);
+    const headers = { 'X-Collar-Auth': await wc.authToken(device, roomId) };
+    assert.equal((await fetch(api(origin, roomId, '/access'), { headers })).status, 200);
+  }
+});

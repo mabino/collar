@@ -1,4 +1,4 @@
-import { readDeviceAccess, updateDeviceAccess } from './device-access.js';
+import { coownerGrant, readDeviceAccess, updateDeviceAccess, verifyAdminAction } from './device-access.js';
 import { KID_RE, getKeys, isV2, kidFor, ownerId, registerKeys, validKeyPair, verifyHybrid, verifyMlDsa, verifyOwnerStatement, verifySubjectStatement } from './pq.js';
 import {
   accessMode,
@@ -832,7 +832,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         const accessRoute = ['/invites', '/invites/revoke', '/invites/redeem', '/invites/claim', '/access', '/access-mode',
           '/members/remove', '/relinquish'].includes(subPath);
         if (accessRoute) {
-          const room = db.getRoom(roomId);
+          let room = db.getRoom(roomId);
           if (!room || room.closed_at !== null) return sendJson(res, 404, { error: 'Room unavailable' });
           const dropNonMembers = () => {
             const fresh = db.getRoom(roomId);
@@ -843,13 +843,16 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
             hub.broadcast(roomId, { event: 'access_changed', data: { roomId, accessMode: fresh ? accessMode(fresh) : 'open' } });
           };
           if (method === 'GET' && subPath === '/access') {
-            if (authenticate(db, room, req, url) !== ownerId(room)) {
+            const actor = authenticate(db, room, req, url);
+            if (actor !== ownerId(room) && !coownerGrant(db, room, actor)) {
               return sendJson(res, 403, { error: 'Only the room owner can list invites' });
             }
             return sendJson(res, 200, readAccess(db, room));
           }
           if (method !== 'POST') return sendJson(res, 405, { error: 'Method not allowed' });
           const body = await readJsonBody(req);
+          room = db.getRoom(roomId);
+          if (!room || room.closed_at !== null) return sendJson(res, 404, { error: 'Room unavailable' });
           if (subPath === '/invites') {
             const status = createInvite(db, room, body);
             if (status === 201) announce();
@@ -874,6 +877,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
             const result = setAccessMode(db, room, body);
             if (result.status === 200) {
               dropNonMembers();
+              hub.broadcast(roomId, { event: 'device_access', data: { roomId } });
               announce();
             }
             return sendJson(res, result.status, { ok: result.status === 200, accessMode: result.mode });
@@ -906,8 +910,9 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
           if (!room || room.closed_at !== null) return sendJson(res, 404, { error: 'Room unavailable' });
           if (method === 'GET') return sendJson(res, 200, readDeviceAccess(db, room, url.searchParams.get('subject')));
           const body = await readJsonBody(req);
-          if (db.getRoom(roomId)?.closed_at !== null) return sendJson(res, 410, { error: 'Room closed' });
-          const status = updateDeviceAccess(db, room, body);
+          const fresh = db.getRoom(roomId);
+          if (!fresh || fresh.closed_at !== null) return sendJson(res, 410, { error: 'Room closed' });
+          const status = updateDeviceAccess(db, fresh, body);
           if (status === 201) hub.broadcast(roomId, { event: 'device_access', data: { roomId } });
           return sendJson(res, status, { ok: status === 200 || status === 201 });
         }
@@ -919,7 +924,10 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
 
           const body = await readJsonBody(req);
           const signature = body.signature;
-          const closeOk = isV2(room)
+          const closeOk = body.actor !== undefined
+            ? typeof body.ts === 'number' && Math.abs(Date.now() - body.ts) <= 120000 &&
+              verifyAdminAction(db, room, body, `CLOSE:${roomId}:${body.ts}`)
+            : isV2(room)
             ? verifyOwnerStatement(room, `CLOSE:${roomId}`, signature, body.pqSignature)
             : typeof signature === 'string' && verifyRoomCloseSignature(roomId, room.owner_pub_key, signature);
           if (!closeOk) {
