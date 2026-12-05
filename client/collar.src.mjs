@@ -19,6 +19,7 @@ import {
 import { execFile, spawn } from 'node:child_process';
 // ML-DSA-65 (FIPS 204) for post-quantum hybrid signatures; bundled into collar.mjs at build time.
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
+import { verifyGrant } from '../web/access-grants.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -611,17 +612,15 @@ async function currentDeviceGrant(state, subject) {
     const v2 = isV2Room(state);
     const ownerCheck = v2 ? (ownerPq ? kidFor(owner, ownerPq) : '') : computeFingerprint(owner);
     if (ownerCheck !== state.ownerFingerprint || records.length !== 1) return null;
-    const { statement, signature, pqSignature } = records[0];
-    const fields = statement.split('|');
-    const [version, room, key, revision, issued, expires, role, id] = fields;
+    const grant = await verifyGrant(v2 ? { ed: owner, pq: ownerPq } : owner, records[0], state.roomId,
+      (signer, row) => {
+        const bytes = Buffer.from(row.statement);
+        return typeof signer === 'string' ? verifyEd(signer, bytes, row.signature) :
+          verifyEd(signer.ed, bytes, row.signature) && verifyMlDsa(signer.pq, bytes, row.pqSignature);
+      }, kidFor);
     const now = Date.now();
-    if (fields.length !== 8 || version !== 'collar-access-v1' || room !== state.roomId || key !== subject ||
-        !/^[1-9]\d{0,8}$/.test(revision) || !/^\d{13}$/.test(issued) || Number(issued) > now ||
-        !/^(0|\d{13})$/.test(expires) || (Number(expires) && Number(expires) <= now) ||
-        role !== 'operator' || !/^[\w-]{22}$/.test(id)) return null;
-    const ok = verifyEd(owner, Buffer.from(statement), signature) &&
-      (!v2 || verifyMlDsa(ownerPq, Buffer.from(statement), pqSignature));
-    return ok ? { id, issued: Number(issued) } : null;
+    return grant && grant.subject === subject && grant.role !== 'revoked' && grant.issued <= now &&
+      (!grant.expires || grant.expires > now) ? grant : null;
   } catch { return null; }
 }
 
@@ -630,6 +629,7 @@ async function canOperate(state, dec) {
   if (!/^[\w-]{22}$/.test(dec.payload.grantId || '')) return false;
   const grant = await currentDeviceGrant(state, dec.senderId || dec.envelope.senderPubKey);
   dec.delegated = Boolean(grant && grant.id === dec.payload.grantId && dec.payload.ts >= grant.issued);
+  dec.coowner = dec.delegated && grant.role === 'coowner';
   return dec.delegated;
 }
 
@@ -643,7 +643,7 @@ function formatTime(ts) {
 function formatLine(state, decrypted) {
   const { payload, senderFingerprint, envelope } = decrypted;
   const time = formatTime(envelope.createdAt);
-  const label = decrypted.delegated ? '[operator]' : getTrustLabel(state, senderFingerprint, payload.senderRole);
+  const label = decrypted.coowner ? '[co-owner]' : decrypted.delegated ? '[operator]' : getTrustLabel(state, senderFingerprint, payload.senderRole);
   const name = sanitizeName(payload.senderName) || senderFingerprint.slice(0, 8);
   const directed =
     payload.to === state.identity.fingerprint && !decrypted.delegated && !isTrusted(state, senderFingerprint)
@@ -1710,7 +1710,7 @@ async function opHost({ allowTerm = true, allowScreen = false, rw = false, fps =
 
           if (
             p.kind === 'kick' &&
-            dec.senderFingerprint === state.ownerFingerprint &&
+            (dec.senderFingerprint === state.ownerFingerprint || (await canOperate(state, dec) && dec.coowner)) &&
             p.targetFingerprint === state.identity.fingerprint
           ) {
             shutdown();
@@ -2137,7 +2137,7 @@ async function opWait(durationMs) {
 
           if (
             dec.payload.kind === 'kick' &&
-            dec.senderFingerprint === state.ownerFingerprint &&
+            (dec.senderFingerprint === state.ownerFingerprint || (await canOperate(state, dec) && dec.coowner)) &&
             dec.payload.targetFingerprint === state.identity.fingerprint
           ) {
             state.lastSeq = afterSeq;

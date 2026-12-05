@@ -186,6 +186,24 @@ test('CLI in a v2 room: joins with an invite, signs with both keys, honors hybri
   assert.match(inbox.stdout, /\[owner\].*owner order/);
   assert.match(inbox.stdout, /\[operator\] Second browser: operator order/);
 
+  // An existing agent recognizes a promoted guest and checks revocation on its next read.
+  const managementId = wc.randomB64u(16);
+  const promotion = await wc.signAccessGrant(owner, ['collar-access-v1', roomId, browser.kid, 2,
+    Date.now() - 10, 0, 'coowner', managementId]);
+  assert.equal((await postJson(api(origin, roomId, '/device-access'), promotion)).status, 201);
+  const coownerMessage = async (text: string) => {
+    const message = await wc.encryptAndSign({ roomId, roomSecret, identity: browser,
+      payload: { kind: 'say', text, grantId: managementId, senderName: 'Second browser', ts: Date.now() } });
+    assert.equal((await postJson(api(origin, roomId, '/messages'), message)).status, 201);
+  };
+  await coownerMessage('after promotion');
+  assert.match((await run(['inbox'], stateDir)).stdout, /\[co-owner\] Second browser: after promotion/);
+  const demotion = await wc.signAccessGrant(owner, ['collar-access-v1', roomId, browser.kid, 3,
+    Date.now(), 0, 'revoked', wc.randomB64u(16)]);
+  assert.equal((await postJson(api(origin, roomId, '/device-access'), demotion)).status, 201);
+  await coownerMessage('after demotion');
+  assert.doesNotMatch((await run(['inbox'], stateDir)).stdout, /after demotion/);
+
   // Leaving gives up membership on the relay.
   assert.equal((await run(['leave'], stateDir)).code, 0);
   const access = await fetch(api(origin, roomId, '/access'), { headers: { 'X-Collar-Auth': await wc.authToken(owner, roomId) } }).then((r) => r.json());

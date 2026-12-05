@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import type { CollarDB, RoomRecord } from './db.js';
+import { coownerGrant, verifyAdminAction } from './device-access.js';
 import { verifyEd25519Signature } from './crypto.js';
-import { getKeys, isV2, kidFor, ownerId, registerKeys, validKeyPair, verifyHybrid, verifyOwnerStatement, verifySubjectStatement } from './pq.js';
+import { getKeys, isV2, kidFor, ownerId, registerKeys, validKeyPair, verifyHybrid, verifySubjectStatement } from './pq.js';
 
 // Single-use invites and room membership.
 //
@@ -44,10 +45,10 @@ function fresh(ts: string, now = Date.now()): boolean {
   return TS_RE.test(ts) && Math.abs(now - Number(ts)) <= FRESH_MS;
 }
 
-function ownerSigned(room: RoomRecord, body: Record<string, unknown>): boolean {
-  const { statement, signature, pqSignature } = body;
+function ownerSigned(db: CollarDB, room: RoomRecord, body: Record<string, unknown>): boolean {
+  const { statement } = body;
   return typeof statement === 'string' && statement.length <= 4096 &&
-    verifyOwnerStatement(room, statement, signature, pqSignature);
+    verifyAdminAction(db, room, body, statement);
 }
 
 export function accessMode(room: RoomRecord): AccessMode {
@@ -99,7 +100,7 @@ export function noteSeen(db: CollarDB, roomId: string, subject: string | null): 
 
 /** Owner creates an invite: collar-invite-v1|room|inviteId|tokenHash|issued|expires */
 export function createInvite(db: CollarDB, room: RoomRecord, body: Record<string, unknown>): number {
-  if (!ownerSigned(room, body)) return 403;
+  if (!ownerSigned(db, room, body)) return 403;
   const f = String(body.statement).split('|');
   const [version, roomId, id, tokenHash, issued, expires] = f;
   if (f.length !== 6 || version !== 'collar-invite-v1' || roomId !== room.id || !ID_RE.test(id) ||
@@ -110,6 +111,7 @@ export function createInvite(db: CollarDB, room: RoomRecord, body: Record<string
   if (pending.n >= 100) return 429;
   // Owner invites carry the owner keys as ciphertext (the key is only in the link fragment).
   const bundle = body.ownerBundle;
+  if (bundle !== undefined && body.actor !== undefined) return 403;
   if (bundle !== undefined && (typeof bundle !== 'string' || !/^[\w-]{40,16000}$/.test(bundle))) return 400;
   try {
     db.db.prepare(`INSERT INTO room_invites (room_id, id, token_hash, issued_at, expires_at, kind, owner_bundle) VALUES (?, ?, ?, ?, ?, ?, ?)`)
@@ -122,7 +124,7 @@ export function createInvite(db: CollarDB, room: RoomRecord, body: Record<string
 
 /** Owner revokes an unused invite: collar-invite-revoke-v1|room|inviteId|ts */
 export function revokeInvite(db: CollarDB, room: RoomRecord, body: Record<string, unknown>): number {
-  if (!ownerSigned(room, body)) return 403;
+  if (!ownerSigned(db, room, body)) return 403;
   const f = String(body.statement).split('|');
   const [version, roomId, id, ts] = f;
   if (f.length !== 4 || version !== 'collar-invite-revoke-v1' || roomId !== room.id || !ID_RE.test(id) || !fresh(ts)) return 400;
@@ -201,7 +203,7 @@ export function claimOwnerInvite(db: CollarDB, room: RoomRecord, body: Record<st
  * Switching to 'invite' admits the listed keys; everyone else loses access.
  */
 export function setAccessMode(db: CollarDB, room: RoomRecord, body: Record<string, unknown>): { status: number; mode?: AccessMode } {
-  if (!ownerSigned(room, body)) return { status: 403 };
+  if (!ownerSigned(db, room, body)) return { status: 403 };
   const f = String(body.statement).split('|');
   const [version, roomId, mode, ts, keepRaw] = f;
   const keep = keepRaw ? keepRaw.split(',') : [];
@@ -214,6 +216,13 @@ export function setAccessMode(db: CollarDB, room: RoomRecord, body: Record<strin
       const add = db.db.prepare(`INSERT INTO room_members (room_id, subject, invite_id, admitted_at) VALUES (?, ?, NULL, ?)
         ON CONFLICT(room_id, subject) DO NOTHING`);
       for (const subject of keep) if (subject !== ownerId(room)) add.run(room.id, subject, Date.now());
+      // Co-owners changing an open room to invite-only cannot evict the other co-owners.
+      if (body.actor !== undefined) {
+        const holders = db.db.prepare('SELECT subject FROM device_access WHERE room_id = ? AND issuer IS NULL').all(room.id) as { subject: string }[];
+        for (const { subject } of holders) if (coownerGrant(db, room, subject)) add.run(room.id, subject, Date.now());
+      }
+      db.db.prepare(`DELETE FROM device_access WHERE room_id = ? AND subject NOT IN
+        (SELECT subject FROM room_members WHERE room_id = ?)`).run(room.id, room.id);
     }
   })();
   return { status: 200, mode };
@@ -232,11 +241,12 @@ function dropSubject(db: CollarDB, roomId: string, subject: string, leave: boole
 
 /** Owner removes a member: collar-member-remove-v1|room|subject|ts */
 export function removeMember(db: CollarDB, room: RoomRecord, body: Record<string, unknown>): { status: number; subject?: string } {
-  if (!ownerSigned(room, body)) return { status: 403 };
+  if (!ownerSigned(db, room, body)) return { status: 403 };
   const f = String(body.statement).split('|');
   const [version, roomId, subject, ts] = f;
   if (f.length !== 4 || version !== 'collar-member-remove-v1' || roomId !== room.id || !isValidKey(subject) ||
       subject === ownerId(room) || !fresh(ts)) return { status: 400 };
+  if (body.actor !== undefined && coownerGrant(db, room, subject)) return { status: 403 };
   dropSubject(db, room.id, subject, true);
   return { status: 200, subject };
 }

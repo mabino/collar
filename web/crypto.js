@@ -1,4 +1,5 @@
 // Browser Web Crypto E2EE primitives matching server/crypto.ts and client/collar.mjs
+import { verifyGrant } from './access-grants.js';
 import { ml_dsa65 } from './vendor/mldsa.js';
 
 const enc = new TextEncoder();
@@ -348,16 +349,11 @@ export async function signDeviceAccess(identity, statement) {
 
 /** `owner` is the owner's Ed25519 key (v1 rooms) or { ed, pq } keys (v2 rooms). */
 export async function verifyDeviceAccess(owner, record, roomId) {
-  const [version, room, subject, revision, issued, expires, role, id, ...extra] = record.statement.split('|');
-  if (extra.length || version !== 'collar-access-v1' || room !== roomId ||
-      !/^[\w-]{43}$/.test(subject) || !/^[1-9]\d{0,8}$/.test(revision) ||
-      !/^\d{13}$/.test(issued) || !/^(0|\d{13})$/.test(expires) ||
-      !['operator', 'revoked'].includes(role) || !/^[\w-]{22}$/.test(id)) return null;
-  if (typeof owner === 'object' && owner) {
-    if (!await verifyHybrid(owner, enc.encode(record.statement), record.signature, record.pqSignature)) return null;
-  } else if (!await crypto.subtle.verify('Ed25519', await importPublicKey(owner), b64uDecode(record.signature),
-      enc.encode(record.statement))) return null;
-  return { subject, revision: Number(revision), issued: Number(issued), expires: Number(expires), role, id };
+  return verifyGrant(owner, record, roomId, async (signer, row) => {
+    const bytes = enc.encode(row.statement);
+    if (typeof signer === 'object') return verifyHybrid(signer, bytes, row.signature, row.pqSignature);
+    return crypto.subtle.verify('Ed25519', await importPublicKey(signer), b64uDecode(row.signature), bytes);
+  }, kidFor);
 }
 
 export async function pairingCode(roomId, subject, request) {
@@ -407,6 +403,21 @@ export async function redeemInviteRequest(identity, roomId, token) {
 export async function ownerStatement(owner, fields) {
   const statement = fields.join('|');
   return { statement, ...(await hybridSign(owner, enc.encode(statement))) };
+}
+
+export async function signAccessGrant(identity, fields) {
+  const body = await ownerStatement(identity, fields);
+  if (fields[6] !== 'coowner') return body;
+  const control = [...fields];
+  control[6] = 'operator';
+  const proof = await ownerStatement(identity, control);
+  return { ...body, controlSignature: proof.signature, controlPqSignature: proof.pqSignature };
+}
+
+// Bind a co-owner's admin action to this particular grant, including across revocation/re-promotion.
+export async function adminAction(identity, roomId, grantId, statement) {
+  const sig = await hybridSign(identity, enc.encode(`collar-admin-v1|${roomId}|${grantId}|${statement}`));
+  return { actor: identityId(identity), statement, ...sig };
 }
 
 // ─── Owner invites ───────────────────────────────────────────────────────────

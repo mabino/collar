@@ -1424,6 +1424,43 @@ var ml_dsa65 = /* @__PURE__ */ (() => getDilithium({
   securityLevel: 192
 }))();
 
+// web/access-grants.js
+async function verifyGrant(owner, record, roomId, verifySignature, kidFor2) {
+  function parse(row) {
+    if (typeof row?.statement !== "string") return null;
+    const fields = row.statement.split("|");
+    const [version, room, subject, revision, issued, expires, role, id2, issuer, parentId] = fields;
+    if (version !== "collar-access-v1" || room !== roomId || !/^[\w-]{43}$/.test(subject) || !/^[1-9]\d{0,8}$/.test(revision) || !/^\d{13}$/.test(issued) || !/^(0|\d{13})$/.test(expires) || Number(expires) && Number(expires) <= Number(issued) || !["operator", "coowner", "revoked"].includes(role) || !/^[\w-]{22}$/.test(id2)) return null;
+    if (fields.length !== 8 && !(fields.length === 10 && /^[\w-]{43}$/.test(issuer) && /^[\w-]{22}$/.test(parentId) && issuer !== subject && role !== "coowner")) return null;
+    return { subject, revision: Number(revision), issued: Number(issued), expires: Number(expires), role, id: id2, issuer, parentId };
+  }
+  try {
+    const grant = parse(record);
+    if (!grant) return null;
+    let signer = owner;
+    if (grant.issuer) {
+      const parent = parse(record.parent);
+      if (!parent || parent.issuer || parent.role !== "coowner" || parent.subject !== grant.issuer || parent.id !== grant.parentId || parent.expires && grant.role !== "revoked" && (!grant.expires || grant.expires > parent.expires) || !await verifySignature(owner, record.parent)) return null;
+      grant.issued = Math.max(grant.issued, parent.issued);
+      signer = grant.issuer;
+      if (typeof owner === "object") {
+        const keys = record.keys;
+        if (!keys || await kidFor2(keys.ed, keys.pq) !== grant.issuer) return null;
+        signer = keys;
+      }
+    }
+    if (!await verifySignature(signer, record)) return null;
+    if (record.management) {
+      const management = parse(record.management);
+      if (!management || management.issuer || management.role !== "coowner" || record.management.statement.replace("|coowner|", "|operator|") !== record.statement || !await verifySignature(owner, record.management)) return null;
+      return management;
+    }
+    return grant;
+  } catch {
+    return null;
+  }
+}
+
 // client/collar.src.mjs
 import fs from "node:fs";
 import os from "node:os";
@@ -1881,13 +1918,18 @@ async function currentDeviceGrant(state, subject) {
     const v2 = isV2Room(state);
     const ownerCheck = v2 ? ownerPq ? kidFor(owner, ownerPq) : "" : computeFingerprint(owner);
     if (ownerCheck !== state.ownerFingerprint || records.length !== 1) return null;
-    const { statement, signature, pqSignature } = records[0];
-    const fields = statement.split("|");
-    const [version, room, key, revision, issued, expires, role, id2] = fields;
+    const grant = await verifyGrant(
+      v2 ? { ed: owner, pq: ownerPq } : owner,
+      records[0],
+      state.roomId,
+      (signer, row) => {
+        const bytes = Buffer.from(row.statement);
+        return typeof signer === "string" ? verifyEd(signer, bytes, row.signature) : verifyEd(signer.ed, bytes, row.signature) && verifyMlDsa(signer.pq, bytes, row.pqSignature);
+      },
+      kidFor
+    );
     const now = Date.now();
-    if (fields.length !== 8 || version !== "collar-access-v1" || room !== state.roomId || key !== subject || !/^[1-9]\d{0,8}$/.test(revision) || !/^\d{13}$/.test(issued) || Number(issued) > now || !/^(0|\d{13})$/.test(expires) || Number(expires) && Number(expires) <= now || role !== "operator" || !/^[\w-]{22}$/.test(id2)) return null;
-    const ok = verifyEd(owner, Buffer.from(statement), signature) && (!v2 || verifyMlDsa(ownerPq, Buffer.from(statement), pqSignature));
-    return ok ? { id: id2, issued: Number(issued) } : null;
+    return grant && grant.subject === subject && grant.role !== "revoked" && grant.issued <= now && (!grant.expires || grant.expires > now) ? grant : null;
   } catch {
     return null;
   }
@@ -1897,6 +1939,7 @@ async function canOperate(state, dec) {
   if (!/^[\w-]{22}$/.test(dec.payload.grantId || "")) return false;
   const grant = await currentDeviceGrant(state, dec.senderId || dec.envelope.senderPubKey);
   dec.delegated = Boolean(grant && grant.id === dec.payload.grantId && dec.payload.ts >= grant.issued);
+  dec.coowner = dec.delegated && grant.role === "coowner";
   return dec.delegated;
 }
 function formatTime(ts) {
@@ -1908,7 +1951,7 @@ function formatTime(ts) {
 function formatLine(state, decrypted) {
   const { payload, senderFingerprint, envelope } = decrypted;
   const time = formatTime(envelope.createdAt);
-  const label = decrypted.delegated ? "[operator]" : getTrustLabel(state, senderFingerprint, payload.senderRole);
+  const label = decrypted.coowner ? "[co-owner]" : decrypted.delegated ? "[operator]" : getTrustLabel(state, senderFingerprint, payload.senderRole);
   const name = sanitizeName(payload.senderName) || senderFingerprint.slice(0, 8);
   const directed = payload.to === state.identity.fingerprint && !decrypted.delegated && !isTrusted(state, senderFingerprint) ? ", to you" : "";
   const lines = sanitizeTextLines(payload.text);
@@ -2851,7 +2894,7 @@ async function opHost({ allowTerm = true, allowScreen = false, rw = false, fps =
           if (!dec || !acceptEnvelope(state, dec)) continue;
           if (dec.senderFingerprint === state.identity.fingerprint) continue;
           const p = dec.payload;
-          if (p.kind === "kick" && dec.senderFingerprint === state.ownerFingerprint && p.targetFingerprint === state.identity.fingerprint) {
+          if (p.kind === "kick" && (dec.senderFingerprint === state.ownerFingerprint || await canOperate(state, dec) && dec.coowner) && p.targetFingerprint === state.identity.fingerprint) {
             shutdown();
             break;
           }
@@ -3227,7 +3270,7 @@ async function opWait(durationMs) {
           const targetedTo = typeof dec.payload.to === "string" && dec.payload.to ? dec.payload.to : null;
           const directedToMe = targetedTo === state.identity.fingerprint;
           const directedToOther = Boolean(targetedTo && !directedToMe);
-          if (dec.payload.kind === "kick" && dec.senderFingerprint === state.ownerFingerprint && dec.payload.targetFingerprint === state.identity.fingerprint) {
+          if (dec.payload.kind === "kick" && (dec.senderFingerprint === state.ownerFingerprint || await canOperate(state, dec) && dec.coowner) && dec.payload.targetFingerprint === state.identity.fingerprint) {
             state.lastSeq = afterSeq;
             saveState(state);
             await sendPresence(state, "offline");
