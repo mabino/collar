@@ -1,5 +1,5 @@
 import { readDeviceAccess, updateDeviceAccess } from './device-access.js';
-import { KID_RE, getKeys, isV2, kidFor, ownerId, registerKeys, validKeyPair, verifyHybrid, verifyMlDsa, verifyOwnerStatement } from './pq.js';
+import { KID_RE, getKeys, isV2, kidFor, ownerId, registerKeys, validKeyPair, verifyHybrid, verifyMlDsa, verifyOwnerStatement, verifySubjectStatement } from './pq.js';
 import {
   accessMode,
   authenticate,
@@ -21,7 +21,8 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { CollarDB, type MessageEnvelope } from './db.js';
-import { RoomHub } from './hub.js';
+import { RoomHub, type LiveType } from './hub.js';
+import { LiveKeyRegistry, liveKeyStatement, parseLiveKeyBody } from './live-keys.js';
 import { PushService } from './push.js';
 import {
   bufferToBase64Url,
@@ -239,14 +240,26 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
   const webDir = path.join(projectRoot, 'web');
   const clientFile = path.join(projectRoot, 'client', 'collar.mjs');
   const agentsMdFile = path.join(projectRoot, 'docs', 'agents.md');
+  // Content hash of everything under web/ (minus vendor-src, the bundler input). The page loads
+  // its scripts, styles and icons from /v/<assetVersion>/..., so relative module imports inherit
+  // the version too and every such file can be cached forever (by browsers and by Cloudflare).
   const assetVersion = (() => {
     const h = createHash('sha256');
-    for (const f of ['app.js', 'styles.css', 'crypto.js', 'qr.js', 'vendor/mldsa.js']) {
-      const p = path.join(webDir, f);
-      if (fs.existsSync(p)) h.update(fs.readFileSync(p));
-    }
+    const walk = (dir: string) => {
+      for (const name of fs.readdirSync(dir).sort()) {
+        const full = path.join(dir, name);
+        if (fs.statSync(full).isDirectory()) {
+          if (name !== 'vendor-src') walk(full);
+        } else {
+          h.update(path.relative(webDir, full)).update(fs.readFileSync(full));
+        }
+      }
+    };
+    if (fs.existsSync(webDir)) walk(webDir);
     return h.digest('hex').slice(0, 10);
   })();
+  // Never served from /v/: the page is a template, and a service worker's scope is its own path.
+  const UNVERSIONED_WEB_FILES = new Set(['index.html', 'sw.js']);
 
   const dbPath =
     options.dbPath ?? path.join(process.env.DATA_DIR || path.join(projectRoot, 'data'), 'collar.sqlite');
@@ -289,6 +302,11 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
   const storedLimiter = new RateLimiter(limits.storedRatePerSec, limits.storedBurst);
   const ephemeralLimiter = new RateLimiter(limits.ephemeralRatePerSec, limits.ephemeralBurst);
   const liveIngress = new RateLimiter(limits.liveIngressBytesPerSec, limits.liveIngressBurstBytes);
+  const liveKeys = new LiveKeyRegistry();
+  // Room for the event wrapper and signatures around a live frame's ciphertext. A frame whose
+  // ciphertext exceeds the per-connection buffer minus this could never be delivered to anyone.
+  const LIVE_FRAME_OVERHEAD = 8192;
+  const maxLiveCiphertext = Math.max(0, limits.liveMaxBufferedBytes - LIVE_FRAME_OVERHEAD);
 
   // Remove any push subscriptions registered before endpoint validation existed.
   const purgedSubs = db.deletePushSubscriptionsWhere((ep) => !isAllowedPushEndpoint(ep, pushHostPatterns));
@@ -364,6 +382,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
     for (const id of prunedIds) {
       hub.broadcast(id, { event: 'room_closed', data: { roomId: id, closedAt } });
       hub.closeRoomConnections(id);
+      liveKeys.forgetRoom(id);
     }
   }
 
@@ -417,7 +436,8 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
     roomId: string,
     body: Record<string, unknown>,
     origin?: object
-  ): { ok: true; envelope: MessageEnvelope } | { ok: false; status: number; error: string; retryAfterMs?: number } {
+  ): { ok: true; envelope: MessageEnvelope; viewers?: number }
+    | { ok: false; status: number; error: string; retryAfterMs?: number; maxBytes?: number } {
     const room = db.getRoom(roomId);
     if (!room) return { ok: false, status: 404, error: 'Room not found' };
     if (room.closed_at !== null) return { ok: false, status: 410, error: 'Room is closed' };
@@ -449,9 +469,16 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
     }
 
     const ephemeral = type === 'presence' || type === 'term' || type === 'screen';
+    const live = type === 'term' || type === 'screen';
     if (!ephemeral && ciphertext.length > limits.maxStoredCiphertext) {
       return { ok: false, status: 413, error: 'Message too large' };
     }
+    // Refuse up front a live frame no viewer could ever receive, and say how big one may be.
+    if (live && ciphertext.length > maxLiveCiphertext) {
+      return { ok: false, status: 413, error: 'Live frame too large', maxBytes: maxLiveCiphertext };
+    }
+    // `bulk` marks term_out / screen_frame: delivered only to viewers watching that type.
+    const bulk = live && body.bulk === true;
 
     const limiter = ephemeral ? ephemeralLimiter : storedLimiter;
     if (!limiter.take(roomId)) {
@@ -469,14 +496,21 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
     if (isV2(room)) {
       const kid = body.senderKid;
       const pq = body.pqSignature;
-      const keys = typeof kid === 'string' && KID_RE.test(kid) ? getKeys(db, room, kid) : null;
-      if (!keys || keys.ed !== senderPubKey || typeof pq !== 'string' || pq.length > 4500 ||
-          !verifyMlDsa(keys.pq, envelopeSigningDigest(roomId, iv, ciphertext), pq)) {
-        return { ok: false, status: 403, error: 'Invalid post-quantum signature' };
+      if (live && pq === undefined && typeof kid === 'string') {
+        // Live-key frame: Ed25519-signed (checked above) by a session key the member registered
+        // with a hybrid-signed statement.
+        const rec = liveKeys.get(roomId, senderPubKey);
+        if (!rec || rec.kid !== kid) return { ok: false, status: 403, error: 'Unknown live key' };
+      } else {
+        const keys = typeof kid === 'string' && KID_RE.test(kid) ? getKeys(db, room, kid) : null;
+        if (!keys || keys.ed !== senderPubKey || typeof pq !== 'string' || pq.length > 4500 ||
+            !verifyMlDsa(keys.pq, envelopeSigningDigest(roomId, iv, ciphertext), pq)) {
+          return { ok: false, status: 403, error: 'Invalid post-quantum signature' };
+        }
+        pqSignature = pq;
       }
       senderId = kid as string;
       senderKid = kid as string;
-      pqSignature = pq;
     }
 
     if (!isMember(db, room, senderId)) {
@@ -508,6 +542,13 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         notify: false,
         createdAt: Date.now(),
       };
+      if (bulk) {
+        // Nobody is watching: skip the fan-out and tell the host so it can stop capturing.
+        const viewers = hub.viewersFor(roomId, origin, senderId)[type as LiveType];
+        if (viewers === 0) return { ok: true, envelope, viewers };
+        hub.broadcast(roomId, { event: type as LiveType, data: envelope }, { exclude: origin, senderSubject: senderId, bulk });
+        return { ok: true, envelope, viewers };
+      }
       hub.broadcast(roomId, { event: type, data: envelope }, { exclude: origin, senderSubject: senderId });
       return { ok: true, envelope };
     }
@@ -654,6 +695,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         const closedAt = Date.now();
         hub.broadcast(roomId, { event: 'room_closed', data: { roomId, closedAt } });
         hub.closeRoomConnections(roomId);
+        liveKeys.forgetRoom(roomId);
         return sendJson(res, 200, { ok: true, closedAt });
       }
 
@@ -728,6 +770,33 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
             keyVersion: isV2(room) ? 2 : 1,
             ...(isV2(room) ? { ownerPqPub: room.owner_pq_pub } : {}),
           });
+        }
+
+        // ── Live (session) keys for term/screen frames: see server/live-keys.ts ──
+        if (subPath === '/live-keys') {
+          const room = db.getRoom(roomId);
+          if (!room || room.closed_at !== null) return sendJson(res, 404, { error: 'Room unavailable' });
+          if (!isV2(room)) return sendJson(res, 400, { error: 'This room uses version-1 keys' });
+          if (method === 'GET') {
+            const caller = authenticate(db, room, req, url);
+            if (!isMember(db, room, caller)) return sendJson(res, 403, { error: 'Invite required' });
+            const pubs = (url.searchParams.get('pub') || '').split(',').filter(Boolean).slice(0, 20);
+            const keys = pubs.map((p) => liveKeys.get(roomId, p)).filter(Boolean);
+            return sendJson(res, 200, { keys });
+          }
+          if (method === 'POST') {
+            const body = await readJsonBody(req);
+            const rec = parseLiveKeyBody(body);
+            if (!rec) return sendJson(res, 400, { error: 'Invalid live key registration' });
+            if (!isMember(db, room, rec.kid)) return sendJson(res, 403, { error: 'Invite required' });
+            const statement = liveKeyStatement(roomId, rec.kid, rec.livePub, rec.issued, rec.expires);
+            if (!verifySubjectStatement(db, room, rec.kid, statement, rec.signature, rec.pqSignature)) {
+              return sendJson(res, 403, { error: 'Invalid signature' });
+            }
+            if (!liveKeys.add(roomId, rec)) return sendJson(res, 409, { error: 'Live key unavailable' });
+            return sendJson(res, 201, { livePub: rec.livePub, expires: rec.expires });
+          }
+          return sendJson(res, 405, { error: 'Method not allowed' });
         }
 
         // ── Version-2 key registry ──
@@ -862,6 +931,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
           const closedAt = Date.now();
           hub.broadcast(roomId, { event: 'room_closed', data: { roomId, closedAt } });
           hub.closeRoomConnections(roomId);
+          liveKeys.forgetRoom(roomId);
           return sendJson(res, 200, { ok: true, closedAt });
         }
 
@@ -882,11 +952,13 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         if (method === 'POST' && subPath === '/messages') {
           const body = await readJsonBody(req);
           const result = validateAndAcceptMessage(roomId, body);
-          if (!result.ok) return sendJson(res, result.status, { error: result.error, retryAfterMs: result.retryAfterMs });
+          if (!result.ok) return sendJson(res, result.status, { error: result.error, retryAfterMs: result.retryAfterMs, maxBytes: result.maxBytes });
           // Ephemeral frames are acknowledged without their ciphertext: echoing a screen frame back
           // in the response would double the sender's traffic for every frame.
           const { envelope } = result;
-          if (envelope.seq === 0) return sendJson(res, 201, { message: { id: envelope.id, type: envelope.type, seq: 0 } });
+          if (envelope.seq === 0) {
+            return sendJson(res, 201, { message: { id: envelope.id, type: envelope.type, seq: 0 }, ...(result.viewers !== undefined ? { viewers: result.viewers } : {}) });
+          }
           return sendJson(res, 201, { message: envelope });
         }
 
@@ -1068,6 +1140,19 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         }
       }
 
+      // Content-versioned static assets. Only the current version is immutable: an old /v/<hash>/
+      // URL serves today's file, so it must not be cached (it is no longer that hash's content).
+      const versioned = method === 'GET' ? /^\/v\/([0-9a-f]{10})\/(.+)$/.exec(pathname) : null;
+      if (versioned) {
+        const rel = path.normalize(versioned[2]).replace(/^(\.\.[/\\])+/, '');
+        const candidate = path.join(webDir, rel);
+        if (candidate.startsWith(webDir + path.sep) && !rel.startsWith('vendor-src') && !UNVERSIONED_WEB_FILES.has(rel) &&
+            serveStaticFile(res, candidate, versioned[1] === assetVersion ? 'public, max-age=31536000, immutable' : 'no-cache')) {
+          return;
+        }
+        return sendJson(res, 404, { error: 'Not found' });
+      }
+
       if (method === 'GET') {
         const safeRel = path.normalize(pathname).replace(/^(\.\.[/\\])+/, '');
         const candidate = path.join(webDir, safeRel);
@@ -1131,16 +1216,30 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
       ws.send(JSON.stringify({ event: 'message', data: msg }));
     }
 
-    hub.addWebSocket(roomId, ws, caller);
+    hub.addWebSocket(roomId, ws, caller, url.searchParams.get('livesub') === '1');
 
     // A sender that keeps blowing through the live-frame budget is disconnected, so the
     // relay (and the VPS in front of it) stops paying ingress for frames it would drop.
     let strikes: number[] = [];
+    const lastIdle: Record<string, number> = {};
     ws.on('message', (raw) => {
       try {
         const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.action === 'live') {
+          hub.setWatching(roomId, ws, parsed.types);
+          return;
+        }
         if (parsed.action === 'send' && parsed.envelope && typeof parsed.envelope === 'object') {
           const result = validateAndAcceptMessage(roomId, parsed.envelope as Record<string, unknown>, ws);
+          if (result.ok && result.viewers === 0) {
+            // At most every 2 s per type: the host is uploading frames nobody receives.
+            const type = String(result.envelope.type);
+            const now = Date.now();
+            if (now - (lastIdle[type] || 0) >= 2000) {
+              lastIdle[type] = now;
+              ws.send(JSON.stringify({ event: 'live_idle', data: { type } }));
+            }
+          }
           if (!result.ok && result.status === 429) {
             const now = Date.now();
             strikes = strikes.filter((t) => now - t < 10_000);
@@ -1151,7 +1250,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
             }
           }
           if (!result.ok) {
-            ws.send(JSON.stringify({ event: 'error', data: { error: result.error, status: result.status, retryAfterMs: result.retryAfterMs } }));
+            ws.send(JSON.stringify({ event: 'error', data: { error: result.error, status: result.status, retryAfterMs: result.retryAfterMs, maxBytes: result.maxBytes } }));
           }
         }
       } catch {

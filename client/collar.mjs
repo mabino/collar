@@ -1547,27 +1547,53 @@ function envelopeDigest(roomId, iv, ciphertext) {
 ${iv}
 ${ciphertext}`, "utf8").digest();
 }
-function encryptAndSign(state, payloadObj, type = "msg", notify = false) {
+var LIVE_HOST_KINDS = /^(term_(start|state|out|end)|screen_(start|state|frame|error|end))$/;
+var LIVE_KEY_TTL_MS = 12 * 60 * 60 * 1e3;
+function encodePayload(payload) {
+  if (!payload || !Buffer.isBuffer(payload.bin)) return Buffer.from(JSON.stringify(payload), "utf8");
+  const { bin, ...header } = payload;
+  const h = Buffer.from(JSON.stringify(header), "utf8");
+  if (h.length > 65535) throw new Error("Payload header too large");
+  const len = Buffer.alloc(2);
+  len.writeUInt16BE(h.length);
+  return Buffer.concat([Buffer.from([1]), len, h, bin]);
+}
+function decodePayload(plain) {
+  if (plain[0] === 1) {
+    const n = plain.readUInt16BE(1);
+    const header = JSON.parse(plain.subarray(3, 3 + n).toString("utf8"));
+    if (!header || typeof header !== "object" || Array.isArray(header)) throw new Error("Bad bin1 header");
+    const bin = Buffer.from(plain.subarray(3 + n));
+    return { ...header, bin, data: bin.toString("base64") };
+  }
+  return JSON.parse(plain.toString("utf8"));
+}
+function liveKeyStatement(roomId, kid, livePub, issued, expires) {
+  return `collar-live-v1|${roomId}|${kid}|${livePub}|${issued}|${expires}`;
+}
+function encryptAndSign(state, payloadObj, type = "msg", notify = false, { liveKey: liveKey2 = null, bulk = false } = {}) {
+  const signer = liveKey2 || state.identity;
   const key = deriveRoomKey(state.roomSecret, state.roomId);
   const ivBuf = randomBytes3(12);
   const iv = b64uEncode(ivBuf);
-  const aad = Buffer.from(`${state.roomId}:${state.identity.pubKey}:${iv}`, "utf8");
+  const aad = Buffer.from(`${state.roomId}:${signer.pubKey}:${iv}`, "utf8");
   const cipher = createCipheriv("aes-256-gcm", key, ivBuf);
   cipher.setAAD(aad);
-  const plaintext = Buffer.from(JSON.stringify(payloadObj), "utf8");
+  const plaintext = encodePayload(payloadObj);
   const enc = Buffer.concat([cipher.update(plaintext), cipher.final()]);
   const tag = cipher.getAuthTag();
   const ciphertext = b64uEncode(Buffer.concat([enc, tag]));
   const digest = envelopeDigest(state.roomId, iv, ciphertext);
-  const { signature, pqSignature } = hybridSign(state.identity, digest);
+  const { signature, pqSignature } = liveKey2 ? { signature: signText(liveKey2, digest) } : hybridSign(state.identity, digest);
   return {
     id: b64uEncode(randomBytes3(12)),
     type,
     ciphertext,
     iv,
-    senderPubKey: state.identity.pubKey,
-    ...state.identity.version === 2 ? { senderKid: state.identity.kid, pqSignature } : {},
+    senderPubKey: signer.pubKey,
+    ...state.identity.version === 2 ? { senderKid: state.identity.kid, ...liveKey2 ? {} : { pqSignature } } : {},
     signature,
+    ...bulk ? { bulk: true } : {},
     notify
   };
 }
@@ -1581,10 +1607,22 @@ async function verifyAndDecrypt(state, envelope) {
     const digest = envelopeDigest(state.roomId, envelope.iv, envelope.ciphertext);
     if (!cryptoVerify(null, digest, pubKey, sig)) return null;
     let senderKid = null;
+    let viaLiveKey = false;
     if (isV2Room(state)) {
-      if (!isV2Fingerprint(envelope.senderKid) || typeof envelope.pqSignature !== "string") return null;
+      if (!isV2Fingerprint(envelope.senderKid)) return null;
       const keys = await resolveKeys(state, envelope.senderKid);
-      if (!keys || keys.ed !== envelope.senderPubKey || !verifyMlDsa(keys.pq, digest, envelope.pqSignature)) return null;
+      if (!keys) return null;
+      if (typeof envelope.pqSignature === "string") {
+        if (keys.ed !== envelope.senderPubKey || !verifyMlDsa(keys.pq, digest, envelope.pqSignature)) return null;
+      } else {
+        if (envelope.type !== "term" && envelope.type !== "screen") return null;
+        const rec = await resolveLiveKey(state, envelope.senderPubKey);
+        if (!rec || rec.kid !== envelope.senderKid || rec.livePub !== envelope.senderPubKey) return null;
+        if (!Number.isSafeInteger(rec.issued) || !Number.isSafeInteger(rec.expires) || rec.expires <= Date.now() || rec.expires <= rec.issued || rec.expires - rec.issued > 24 * 60 * 60 * 1e3) return null;
+        const statement = Buffer.from(liveKeyStatement(state.roomId, rec.kid, rec.livePub, rec.issued, rec.expires));
+        if (!verifyEd(keys.ed, statement, rec.signature) || !verifyMlDsa(keys.pq, statement, rec.pqSignature)) return null;
+        viaLiveKey = true;
+      }
       senderKid = envelope.senderKid;
     }
     const key = deriveRoomKey(state.roomSecret, state.roomId);
@@ -1598,7 +1636,8 @@ async function verifyAndDecrypt(state, envelope) {
     decipher.setAAD(aad);
     decipher.setAuthTag(tag);
     const plain = Buffer.concat([decipher.update(enc), decipher.final()]);
-    const payload = JSON.parse(plain.toString("utf8"));
+    const payload = decodePayload(plain);
+    if (viaLiveKey && !LIVE_HOST_KINDS.test(String(payload?.kind || ""))) return null;
     const senderFingerprint = senderKid || computeFingerprint(envelope.senderPubKey);
     return { payload, senderFingerprint, senderId: senderKid || envelope.senderPubKey, envelope };
   } catch {
@@ -1610,7 +1649,7 @@ var STORED_MAX_SKEW_MS = 10 * 6e4;
 var SEEN_SIG_LIMIT = 2e3;
 var liveSeenSigs = /* @__PURE__ */ new Set();
 function isEphemeralKind(kind) {
-  return kind === "presence" || /^(term|screen|host)_/.test(String(kind || ""));
+  return kind === "presence" || kind === "presence_sync" || /^(term|screen|host)_/.test(String(kind || ""));
 }
 function acceptEnvelope(state, dec, { history = false } = {}) {
   const { payload, envelope } = dec;
@@ -1670,6 +1709,24 @@ function parseState(text) {
   const state = JSON.parse(text);
   for (const f of RUNTIME_STATE_FIELDS) delete state[f];
   return state;
+}
+var liveKeyCache = /* @__PURE__ */ new Map();
+async function resolveLiveKey(state, livePub) {
+  const cacheKey = `${state.origin}|${state.roomId}|${livePub}`;
+  if (!liveKeyCache.has(cacheKey)) {
+    liveKeyCache.set(cacheKey, (async () => {
+      try {
+        const { keys } = await apiRequest(state, "GET", `/api/rooms/${state.roomId}/live-keys?pub=${encodeURIComponent(livePub)}`);
+        const rec = (keys || []).find((k) => k.livePub === livePub) || null;
+        if (!rec) liveKeyCache.delete(cacheKey);
+        return rec;
+      } catch {
+        liveKeyCache.delete(cacheKey);
+        return null;
+      }
+    })());
+  }
+  return liveKeyCache.get(cacheKey);
 }
 function loadState() {
   const p = getStatePath();
@@ -1882,6 +1939,35 @@ async function apiRequest(state, method, apiPath, body) {
   return json;
 }
 var liveBackoffUntil = 0;
+var liveViewers = { term: null, screen: null };
+var liveKey = null;
+var liveKeyPending = null;
+async function ensureLiveKey(state) {
+  if (!isV2Room(state) || state.identity?.version !== 2 || liveKey === false) return null;
+  if (liveKey && liveKey.expires - Date.now() > 10 * 6e4) return liveKey;
+  liveKeyPending ||= (async () => {
+    const fresh = generateIdentity();
+    const issued = Date.now();
+    const expires = issued + LIVE_KEY_TTL_MS;
+    const statement = Buffer.from(liveKeyStatement(state.roomId, state.identity.kid, fresh.pubKey, issued, expires));
+    const { signature, pqSignature } = hybridSign(state.identity, statement);
+    try {
+      await apiRequest(
+        state,
+        "POST",
+        `/api/rooms/${state.roomId}/live-keys`,
+        { kid: state.identity.kid, livePub: fresh.pubKey, issued, expires, signature, pqSignature }
+      );
+      liveKey = { pubKey: fresh.pubKey, privSeed: fresh.privSeed, expires };
+    } catch (err) {
+      if (err.status === 404 || err.status === 400 || err.status === 405) liveKey = false;
+    } finally {
+      liveKeyPending = null;
+    }
+    return liveKey || null;
+  })();
+  return liveKeyPending;
+}
 async function sendEnvelope(state, payloadObj, type = "msg", notify = false) {
   const live = type === "term" || type === "screen";
   if (live && Date.now() < liveBackoffUntil) {
@@ -1889,12 +1975,23 @@ async function sendEnvelope(state, payloadObj, type = "msg", notify = false) {
     err.status = 429;
     throw err;
   }
-  const env = encryptAndSign(state, payloadObj, type, notify);
+  const kind = String(payloadObj?.kind || "");
+  const bulk = live && (kind === "term_out" || kind === "screen_frame");
+  if (bulk && liveViewers[type] === 0) return { id: null, type, seq: 0, skipped: true };
+  let payload = payloadObj;
+  if (bulk && typeof payload.data === "string") {
+    const { data, ...rest } = payload;
+    payload = { ...rest, bin: Buffer.from(data, "base64") };
+  }
+  const key = live && LIVE_HOST_KINDS.test(kind) ? await ensureLiveKey(state) : null;
+  const env = encryptAndSign(state, payload, type, notify, { liveKey: key, bulk });
   try {
     const res = await apiRequest(state, "POST", `/api/rooms/${state.roomId}/messages`, env);
+    if (bulk && typeof res.viewers === "number") liveViewers[type] = res.viewers;
     return res.message;
   } catch (err) {
     if (live && err.status === 429) liveBackoffUntil = Date.now() + (err.retryAfterMs || 1e3);
+    if (key && err.status === 403) liveKey = null;
     throw err;
   }
 }
@@ -1947,7 +2044,12 @@ async function* streamRoomEvents(state, afterSeq, signal, { live = false } = {})
           if (dataLines.length > 0) {
             const raw = dataLines.join("\n");
             try {
-              yield { event: eventName, data: JSON.parse(raw) };
+              const data = JSON.parse(raw);
+              if (eventName === "live_viewers") {
+                for (const t of ["term", "screen"]) if (Number.isInteger(data?.[t])) liveViewers[t] = data[t];
+              } else {
+                yield { event: eventName, data };
+              }
             } catch {
             }
             eventName = "message";
@@ -2602,6 +2704,10 @@ async function opScreen({ mode = "ro", fps = 4, maxWidth = 1280, quality = 65, t
   try {
     while (running) {
       const t0 = Date.now();
+      if (liveViewers.screen === 0) {
+        await new Promise((r) => setTimeout(r, 500));
+        continue;
+      }
       try {
         const buf = await captureScreenFrame(tmpFile, maxWidth, quality, testFrame);
         if (buf && buf.length > 0) {
@@ -2731,7 +2837,7 @@ async function opHost({ allowTerm = true, allowScreen = false, rw = false, fps =
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
   await sendHostState();
-  const heartbeat = setInterval(() => void sendHostState(), 15e3);
+  const heartbeat = setInterval(() => void sendHostState(), 45e3);
   try {
     while (running && !ac.signal.aborted) {
       try {
@@ -3088,7 +3194,8 @@ async function opWait(durationMs) {
   }, 400);
   const presenceHeartbeat = setInterval(() => {
     void sendPresence(state, "listening");
-  }, 3e4);
+  }, 5 * 6e4);
+  let lastPresenceReply = 0;
   try {
     let afterSeq = state.lastSeq;
     while (!ac.signal.aborted) {
@@ -3096,6 +3203,14 @@ async function opWait(durationMs) {
         for await (const evt of streamRoomEvents(state, afterSeq, ac.signal)) {
           if (evt.event === "room_closed") {
             return { exitCode: 4, text: "Room was closed by owner." };
+          }
+          if (evt.event === "presence") {
+            const p = await verifyAndDecrypt(state, evt.data);
+            if (p && p.payload.kind === "presence_sync" && acceptEnvelope(state, p) && Date.now() - lastPresenceReply > 1e4) {
+              lastPresenceReply = Date.now();
+              void sendPresence(state, "listening");
+            }
+            continue;
           }
           if (evt.event !== "message") continue;
           const env = evt.data;
