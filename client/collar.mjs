@@ -1496,23 +1496,24 @@ function hybridSign(identity, bytes) {
   const signature = signText(identity, bytes);
   return identity.version === 2 ? { signature, pqSignature: pqSign(identity, bytes) } : { signature };
 }
+var keyCache = /* @__PURE__ */ new Map();
 async function resolveKeys(state, kid) {
-  state._keys = state._keys || /* @__PURE__ */ new Map();
   if (state.identity?.version === 2 && kid === state.identity.kid) return { ed: state.identity.pubKey, pq: state.identity.pqPub };
-  if (!state._keys.has(kid)) {
-    state._keys.set(kid, (async () => {
+  const cacheKey = `${state.origin}|${state.roomId}|${kid}`;
+  if (!keyCache.has(cacheKey)) {
+    keyCache.set(cacheKey, (async () => {
       try {
         const res = await fetch(`${state.origin}/api/rooms/${state.roomId}/keys?kid=${encodeURIComponent(kid)}`, { signal: AbortSignal.timeout(5e3) });
         const { keys } = await res.json();
         const k = (keys || []).find((x) => x.kid === kid);
         return k && kidFor(k.ed, k.pq) === kid ? { ed: k.ed, pq: k.pq } : null;
       } catch {
-        state._keys.delete(kid);
+        keyCache.delete(cacheKey);
         return null;
       }
     })());
   }
-  return state._keys.get(kid);
+  return keyCache.get(cacheKey);
 }
 function generateIdentity(options = {}) {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
@@ -1664,10 +1665,16 @@ function getStatePath() {
 function getWaitLockPath() {
   return path.join(getStateDir(), "wait.lock");
 }
+var RUNTIME_STATE_FIELDS = ["_keys"];
+function parseState(text) {
+  const state = JSON.parse(text);
+  for (const f of RUNTIME_STATE_FIELDS) delete state[f];
+  return state;
+}
 function loadState() {
   const p = getStatePath();
   if (fs.existsSync(p)) {
-    return JSON.parse(fs.readFileSync(p, "utf8"));
+    return parseState(fs.readFileSync(p, "utf8"));
   }
   if (!process.env.COLLAR_STATE_DIR && !activeStateDirOverride) {
     const agentsRoot = path.resolve(process.cwd(), ".collar", "agents");
@@ -1675,7 +1682,7 @@ function loadState() {
       const candidates = fs.readdirSync(agentsRoot).map((d) => path.join(agentsRoot, d, "state.json")).filter((f) => fs.existsSync(f)).map((f) => ({ f, dir: path.dirname(f), mtime: fs.statSync(f).mtimeMs })).sort((a, b) => b.mtime - a.mtime);
       if (candidates.length > 0) {
         activeStateDirOverride = candidates[0].dir;
-        return JSON.parse(fs.readFileSync(candidates[0].f, "utf8"));
+        return parseState(fs.readFileSync(candidates[0].f, "utf8"));
       }
     }
   }
@@ -1685,7 +1692,9 @@ function saveState(state) {
   const dir = getStateDir();
   fs.mkdirSync(dir, { recursive: true });
   const tmp = `${getStatePath()}.tmp.${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 384 });
+  const persisted = { ...state };
+  for (const f of RUNTIME_STATE_FIELDS) delete persisted[f];
+  fs.writeFileSync(tmp, JSON.stringify(persisted, null, 2), { mode: 384 });
   fs.renameSync(tmp, getStatePath());
 }
 function signText(identity, text) {
@@ -2033,10 +2042,6 @@ async function opSend(text, kind = "say") {
     isStatus ? "status" : "msg",
     !isStatus
   );
-  if (env.seq > state.lastSeq) {
-    state.lastSeq = env.seq;
-    saveState(state);
-  }
   return { ok: true, seq: env.seq, id: env.id };
 }
 async function opLeave(reason) {
@@ -3014,11 +3019,7 @@ async function opAskOrApprove({ mode, text, options, detail, careful, timeoutMs 
     senderRole: "agent",
     ts: Date.now()
   };
-  const sent = await sendEnvelope(state, payload, "msg", true);
-  if (sent.seq > state.lastSeq) {
-    state.lastSeq = sent.seq;
-    saveState(state);
-  }
+  await sendEnvelope(state, payload, "msg", true);
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(new Error("timeout")), timeoutMs);
   try {
