@@ -467,7 +467,8 @@ test('E2EE terminal screen share & owner-only remote control', async (t) => {
       sessionId = dec.payload.sessionId;
       resolveStarted();
     } else if (dec.payload.kind === 'term_out') {
-      capturedOutput += Buffer.from(dec.payload.data, 'base64').toString('utf8');
+      // New hosts send raw bytes (bin1); older ones base64 `data`.
+      capturedOutput += (dec.payload.bin ? Buffer.from(dec.payload.bin) : Buffer.from(dec.payload.data, 'base64')).toString('utf8');
     } else if (dec.payload.kind === 'term_end') {
       gotEnd = true;
       resolveEnded();
@@ -576,7 +577,7 @@ test('Authenticated my-rooms list/close and E2EE screen share frames', async (t)
     if (frame.event !== 'screen') return;
     const dec = await webCrypto.verifyAndDecrypt({ roomId, roomSecret, envelope: frame.data });
     if (dec?.payload.kind === 'screen_frame') {
-      gotFrameData = dec.payload.data;
+      gotFrameData = dec.payload.bin ? Buffer.from(dec.payload.bin).toString('base64') : dec.payload.data;
       resolveFrame();
     }
   });

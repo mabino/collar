@@ -28,8 +28,12 @@ function clientDownloadCommand() {
 const EPHEMERAL_MAX_AGE_MS = 2 * 60_000;
 const STORED_MAX_SKEW_MS = 10 * 60_000;
 
+// A host that has not announced itself for this long is shown offline. Hosts beat every 45 s and
+// answer host_sync at once, so a connecting tab never waits for a beat.
+const HOST_STALE_MS = 150_000;
+
 function isEphemeralKind(kind) {
-  return kind === 'presence' || /^(term|screen|host)_/.test(String(kind || ''));
+  return kind === 'presence' || kind === 'presence_sync' || /^(term|screen|host)_/.test(String(kind || ''));
 }
 
 // Accept a decrypted envelope only if its payload kind matches the channel it arrived on,
@@ -871,6 +875,10 @@ async function initRoomView(roomId) {
   const grants = new Map();
   let refreshSequence = 0;
   let accessReadAt = 0;
+  // Access changes are pushed (device_access); the poll is only a fallback, so a grant read
+  // within this window still counts. Hosts re-verify every grant themselves.
+  const ACCESS_POLL_MS = 60000;
+  const ACCESS_FRESH_MS = 75000;
   let displayedRole = '';
   const accessUrl = `${BASE}/api/rooms/${roomId}/device-access`;
   const liveRequests = new Map();
@@ -901,7 +909,45 @@ async function initRoomView(roomId) {
     }
     return keyCache.get(kid);
   }
-  const openEnvelope = (envelope) => verifyAndDecrypt({ roomId, roomSecret, envelope, v2Room: roomV2, resolveKeys });
+  // Live (session) keys hosts sign term/screen frames with; crypto.js re-verifies each binding.
+  const liveKeyCache = new Map();
+  function resolveLiveKey(pub) {
+    if (!liveKeyCache.has(pub)) {
+      liveKeyCache.set(pub, roomFetch(`/live-keys?pub=${encodeURIComponent(pub)}`)
+        .then((r) => (r.ok ? r.json() : { keys: [] }))
+        .then(({ keys }) => keys?.find((k) => k.livePub === pub) || null)
+        .catch(() => null)
+        .then((rec) => { if (!rec) liveKeyCache.delete(pub); return rec; }));
+    }
+    return liveKeyCache.get(pub);
+  }
+  const openEnvelope = (envelope) => verifyAndDecrypt({ roomId, roomSecret, envelope, v2Room: roomV2, resolveKeys, resolveLiveKey });
+
+  // Live frames are opt-in: the relay only sends this tab terminal output / screen frames while
+  // that drawer is open and the tab is visible, and hosts pause capture while nobody watches.
+  let liveWatchSent = null;
+  function updateLiveWatch(force = false) {
+    const visible = document.visibilityState !== 'hidden';
+    const types = [];
+    if (visible && state.openTermId) types.push('term');
+    if (visible && state.openScreenId) types.push('screen');
+    const key = types.join(',');
+    if (!force && key === liveWatchSent) return;
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      state.ws.send(JSON.stringify({ action: 'live', types }));
+      liveWatchSent = key;
+    }
+  }
+  document.addEventListener('visibilitychange', () => {
+    const wasWatching = liveWatchSent;
+    updateLiveWatch();
+    // Back in view: frames were skipped while hidden, so ask the hosts for a fresh picture.
+    if (document.visibilityState === 'visible' && liveWatchSent && liveWatchSent !== wasWatching) {
+      if (state.openTermId) { const t = state.terminals.get(state.openTermId); if (t) void sendTermFrame({ kind: 'term_sync', sessionId: t.sessionId }); }
+      if (state.openScreenId) void sendScreenFrame({ kind: 'screen_sync', sessionId: state.openScreenId });
+    }
+    if (document.visibilityState === 'visible') void refreshAccess();
+  });
 
   /** fetch() to this room's relay API, proving this device's key (needed in invite-only rooms). */
   async function roomFetch(path, init = {}) {
@@ -918,7 +964,7 @@ async function initRoomView(roomId) {
   function activeGrant(key) {
     const record = grants.get(key);
     const now = Date.now();
-    return now - accessReadAt < 15000 && record?.role === 'operator' &&
+    return now - accessReadAt < ACCESS_FRESH_MS && record?.role === 'operator' &&
       record.issued <= now && (!record.expires || now < record.expires) ? record : null;
   }
 
@@ -1050,7 +1096,7 @@ async function initRoomView(roomId) {
     const now = Date.now();
     const out = [];
     for (const [id, h] of state.hosts.entries()) {
-      if (now - (h.lastSeen || 0) > 60_000) {
+      if (now - (h.lastSeen || 0) > HOST_STALE_MS) {
         state.hosts.delete(id);
         continue;
       }
@@ -1121,6 +1167,7 @@ async function initRoomView(roomId) {
       }
     }
     state.openTermId = null;
+    updateLiveWatch();
   }
 
   function openTerminalDrawer(sessionId) {
@@ -1128,6 +1175,9 @@ async function initRoomView(roomId) {
     if (!t) return;
     closeTerminalDrawer();
     state.openTermId = t.sessionId;
+    // Output stops while the drawer is closed, so start clean and let term_sync repaint it.
+    t.chunks = [];
+    updateLiveWatch();
     const hostEntry = t.hostId ? state.hosts.get(t.hostId) : null;
     const canControl = Boolean(canControlSession(t) && t.mode === 'rw' && t.active);
     const hostManaged = Boolean((room.isOwner || (canOperate() && hostEntry?.capabilities?.deviceAccess)) && hostEntry?.capabilities?.term);
@@ -1287,9 +1337,7 @@ async function initRoomView(roomId) {
       viewport.innerHTML = '<pre style="color:#e2e8f0;margin:0;white-space:pre-wrap;font-size:12px;">Terminal renderer loading...</pre>';
     }
 
-    if (t.chunks.length === 0) {
-      void sendTermFrame({ kind: 'term_sync', sessionId: t.sessionId });
-    }
+    void sendTermFrame({ kind: 'term_sync', sessionId: t.sessionId });
   }
 
   function handleTermFrame(dec) {
@@ -1329,7 +1377,7 @@ async function initRoomView(roomId) {
       return;
     }
 
-    if (payload.kind === 'term_out' && typeof payload.data === 'string') {
+    if (payload.kind === 'term_out' && (typeof payload.data === 'string' || payload.bin instanceof Uint8Array)) {
       let t = state.terminals.get(sid);
       if (!t) {
         t = {
@@ -1349,7 +1397,7 @@ async function initRoomView(roomId) {
         state.terminals.set(sid, t);
         updateTerminalButton();
       }
-      const bytes = b64ToBytes(payload.data);
+      const bytes = payload.bin instanceof Uint8Array ? payload.bin : b64ToBytes(payload.data);
       t.chunks.push(bytes);
       if (t.chunks.length > 200) t.chunks.splice(0, t.chunks.length - 200);
       if (t.open && t.xterm) t.xterm.write(bytes);
@@ -1377,6 +1425,7 @@ async function initRoomView(roomId) {
     const s = state.openScreenId ? state.screens.get(state.openScreenId) : null;
     if (s) s.open = false;
     state.openScreenId = null;
+    updateLiveWatch();
   }
 
   function openScreenDrawer(sessionId) {
@@ -1384,6 +1433,7 @@ async function initRoomView(roomId) {
     if (!s) return;
     closeScreenDrawer();
     state.openScreenId = s.sessionId;
+    updateLiveWatch();
     const hostEntry = s.hostId ? state.hosts.get(s.hostId) : null;
     const canControl = Boolean(canControlSession(s) && s.mode === 'rw' && s.active);
     const hostManaged = Boolean((room.isOwner || (canOperate() && hostEntry?.capabilities?.deviceAccess)) && hostEntry?.capabilities?.screen);
@@ -1492,9 +1542,8 @@ async function initRoomView(roomId) {
       });
     }
 
-    if (!s.lastFrameUrl) {
-      void sendScreenFrame({ kind: 'screen_sync', sessionId: s.sessionId });
-    }
+    // Frames stop while the drawer is closed, so always ask for the current one.
+    void sendScreenFrame({ kind: 'screen_sync', sessionId: s.sessionId });
   }
 
   function handleScreenFrame(dec) {
@@ -1563,7 +1612,7 @@ async function initRoomView(roomId) {
       return;
     }
 
-    if (payload.kind === 'screen_frame' && typeof payload.data === 'string') {
+    if (payload.kind === 'screen_frame' && (typeof payload.data === 'string' || payload.bin instanceof Uint8Array)) {
       let s = state.screens.get(sid);
       if (!s) {
         s = {
@@ -1579,7 +1628,11 @@ async function initRoomView(roomId) {
         state.screens.set(sid, s);
         updateTerminalButton();
       }
-      const url = `data:${payload.mime || 'image/jpeg'};base64,${payload.data}`;
+      const mime = /^image\/(jpeg|png|webp)$/.test(payload.mime || '') ? payload.mime : 'image/jpeg';
+      const url = payload.bin instanceof Uint8Array
+        ? URL.createObjectURL(new Blob([payload.bin], { type: mime }))
+        : `data:${mime};base64,${payload.data}`;
+      if (s.lastFrameUrl.startsWith('blob:')) URL.revokeObjectURL(s.lastFrameUrl);
       s.lastFrameUrl = url;
       s.error = '';
       if (s.open) {
@@ -2279,7 +2332,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
   /** Live Leash hosts connected from this browser (invite-only rooms) or any live Leash host (open rooms). */
   function leashHostsFromHere() {
     const now = Date.now();
-    return [...state.hosts.values()].filter((h) => now - h.lastSeen < 60000 && (
+    return [...state.hosts.values()].filter((h) => now - h.lastSeen < HOST_STALE_MS && (
       roomMode === 'invite' ? leashFingerprints.has(h.hostId) : /^Leash\b/.test(h.hostName || '')));
   }
 
@@ -2839,7 +2892,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     const hosts = [...state.hosts.values()].filter((h) => now - h.lastSeen < 10 * 60000)
       .sort((a, b) => b.lastSeen - a.lastSeen);
     const rows = hosts.map((h) => {
-      const online = now - h.lastSeen < 60000;
+      const online = now - h.lastSeen < HOST_STALE_MS;
       const caps = [h.capabilities?.term && 'Terminal', h.capabilities?.screen && 'Screen', h.capabilities?.rw && 'Control'].filter(Boolean);
       const isLeash = /^Leash\b/.test(h.hostName || '') || leashHere.has(h.hostId);
       return `<div class="access-row">
@@ -2924,7 +2977,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
             <span class="access-meta">${escapeHtml(untilText(grant?.expires))}</span></div>
           <div class="access-row-actions"><button class="btn btn-danger-outline btn-sm" id="give-up-control">Give up control</button></div>
         </div>
-        ${[...state.hosts.values()].some((h) => Date.now() - h.lastSeen < 60000 && !h.capabilities?.deviceAccess)
+        ${[...state.hosts.values()].some((h) => Date.now() - h.lastSeen < HOST_STALE_MS && !h.capabilities?.deviceAccess)
           ? '<p class="access-empty">Some hosts run an older Collar CLI or Leash. Update them to control them from this device.</p>' : ''}
       </section>`);
     }
@@ -3379,10 +3432,12 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
   async function connectWs() {
     const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const auth = encodeURIComponent(await authToken(room.identity, roomId));
-    const ws = new WebSocket(`${wsProto}//${window.location.host}${BASE}/ws?room=${encodeURIComponent(roomId)}&after=${state.lastSeq}&auth=${auth}`);
+    const ws = new WebSocket(`${wsProto}//${window.location.host}${BASE}/ws?room=${encodeURIComponent(roomId)}&after=${state.lastSeq}&auth=${auth}&livesub=1`);
     state.ws = ws;
 
     ws.addEventListener('open', async () => {
+      // Re-declare open drawers before any *_sync below, so their replies are delivered here.
+      updateLiveWatch(true);
       void refreshAccess();
       renderHeaderStatus();
       if (room.isOwner) {
@@ -3398,6 +3453,8 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       try {
         await sendTermFrame({ kind: 'term_sync' });
         await sendScreenFrame({ kind: 'host_sync' });
+        // Agents answer with their presence, so they no longer need a frequent heartbeat.
+        await sendEphemeralFrame('presence', { kind: 'presence_sync' });
       } catch {
         // ignore
       }
@@ -3407,6 +3464,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       try {
         const frame = JSON.parse(evt.data);
         if (frame.event === 'device_access') { await refreshAccess(); return; }
+        if (frame.event === 'live_viewers' || frame.event === 'live_idle') return;
         if (frame.event === 'access_changed') {
           roomMode = frame.data?.accessMode === 'invite' ? 'invite' : 'open';
           renderMenu();
@@ -3453,7 +3511,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
   }
 
   renderStream();
-  setInterval(refreshAccess, 10000);
+  setInterval(() => { if (document.visibilityState !== 'hidden') void refreshAccess(); }, ACCESS_POLL_MS);
   setInterval(showAccessStatus, 1000);
   await refreshAccess();
   connectWs();

@@ -179,31 +179,103 @@ export async function keyRegistrationBody(identity, roomId) {
   return { ed: identity.pubKey, pq: identity.pqPub, ts, ...sig };
 }
 
-export async function encryptAndSign({ roomId, roomSecret, identity, payload, type = 'msg', notify = false }) {
+// ─── Live frames: binary payloads and session ("live") keys ──────────────────
+// See server/live-keys.ts. Only these host-originated kinds may be signed by a live key; chat,
+// control and remote input (term_in, screen_input, *_sync) always carry the full hybrid signature.
+export const LIVE_HOST_KINDS = /^(term_(start|state|out|end)|screen_(start|state|frame|error|end))$/;
+export const LIVE_KEY_TTL_MS = 12 * 60 * 60 * 1000;
+const BIN1 = 0x01;
+
+/**
+ * Plaintext for a payload. A payload with `bin` (Uint8Array) is sent as bin1 —
+ * 0x01, u16 header length, header JSON, raw bytes — instead of base64 inside JSON.
+ */
+export function encodePayload(payload) {
+  if (!(payload && payload.bin instanceof Uint8Array)) return enc.encode(JSON.stringify(payload));
+  const { bin, ...header } = payload;
+  const h = enc.encode(JSON.stringify(header));
+  if (h.length > 0xffff) throw new Error('Payload header too large');
+  const out = new Uint8Array(3 + h.length + bin.length);
+  out[0] = BIN1;
+  out[1] = h.length >> 8;
+  out[2] = h.length & 0xff;
+  out.set(h, 3);
+  out.set(bin, 3 + h.length);
+  return out;
+}
+
+export function decodePayload(bytes) {
+  if (bytes[0] === BIN1) {
+    const n = (bytes[1] << 8) | bytes[2];
+    const header = JSON.parse(dec.decode(bytes.subarray(3, 3 + n)));
+    if (!header || typeof header !== 'object' || Array.isArray(header)) throw new Error('Bad bin1 header');
+    header.bin = bytes.slice(3 + n);
+    return header;
+  }
+  return JSON.parse(dec.decode(bytes));
+}
+
+export function liveKeyStatement(roomId, kid, livePub, issued, expires) {
+  return `collar-live-v1|${roomId}|${kid}|${livePub}|${issued}|${expires}`;
+}
+
+/** A fresh live key for a v2 identity, plus the hybrid-signed body to POST to /live-keys. */
+export async function createLiveKey(identity, roomId, ttlMs = LIVE_KEY_TTL_MS) {
+  if (identity.version !== 2) throw new Error('Live keys need a version-2 identity');
+  const live = await generateEd25519Identity();
+  const issued = Date.now();
+  const expires = issued + ttlMs;
+  const { signature, pqSignature } = await hybridSign(identity, enc.encode(liveKeyStatement(roomId, identity.kid, live.pubKey, issued, expires)));
+  return {
+    liveKey: { pubKey: live.pubKey, privSeed: live.privSeed, expires },
+    body: { kid: identity.kid, livePub: live.pubKey, issued, expires, signature, pqSignature },
+  };
+}
+
+/** Checks a live-key record from the relay against the member's own keys { ed, pq }. */
+export async function verifyLiveKey(rec, roomId, keys, now = Date.now()) {
+  if (!rec || !keys || typeof rec.kid !== 'string' || typeof rec.livePub !== 'string') return false;
+  if (!Number.isSafeInteger(rec.issued) || !Number.isSafeInteger(rec.expires)) return false;
+  if (rec.expires <= now || rec.expires <= rec.issued || rec.expires - rec.issued > 24 * 60 * 60 * 1000) return false;
+  return verifyHybrid(keys, enc.encode(liveKeyStatement(roomId, rec.kid, rec.livePub, rec.issued, rec.expires)), rec.signature, rec.pqSignature);
+}
+
+/**
+ * Encrypts and signs a payload. With `liveKey` (v2 identities, term/screen only) the envelope is
+ * signed by that session key alone; `bulk` marks term_out/screen_frame for viewer-only delivery.
+ */
+export async function encryptAndSign({ roomId, roomSecret, identity, payload, type = 'msg', notify = false, liveKey = null, bulk = false }) {
+  if (liveKey && (identity.version !== 2 || (type !== 'term' && type !== 'screen') || !LIVE_HOST_KINDS.test(String(payload?.kind || '')))) {
+    throw new Error('Live keys only sign host term/screen frames in version-2 rooms');
+  }
+  const signer = liveKey || identity;
   const aesKey = await deriveRoomKey(roomSecret, roomId);
   const ivBytes = new Uint8Array(12);
   crypto.getRandomValues(ivBytes);
   const iv = b64uEncode(ivBytes);
-  const aad = enc.encode(`${roomId}:${identity.pubKey}:${iv}`);
+  const aad = enc.encode(`${roomId}:${signer.pubKey}:${iv}`);
 
   const cipherBuf = await crypto.subtle.encrypt(
     { name: 'AES-GCM', iv: ivBytes, additionalData: aad, tagLength: 128 },
     aesKey,
-    enc.encode(JSON.stringify(payload))
+    encodePayload(payload)
   );
   const ciphertext = b64uEncode(new Uint8Array(cipherBuf));
 
   const digest = await envelopeDigest(roomId, iv, ciphertext);
-  const { signature, pqSignature } = await hybridSign(identity, digest);
+  const { signature, pqSignature } = liveKey
+    ? { signature: b64uEncode(new Uint8Array(await crypto.subtle.sign('Ed25519', await importPrivateKey(liveKey), digest))) }
+    : await hybridSign(identity, digest);
 
   return {
     id: randomB64u(12),
     type,
     ciphertext,
     iv,
-    senderPubKey: identity.pubKey,
+    senderPubKey: signer.pubKey,
     signature,
-    ...(identity.version === 2 ? { senderKid: identity.kid, pqSignature } : {}),
+    ...(identity.version === 2 ? { senderKid: identity.kid, ...(liveKey ? {} : { pqSignature }) } : {}),
+    ...(bulk ? { bulk: true } : {}),
     notify,
   };
 }
@@ -213,7 +285,7 @@ export async function encryptAndSign({ roomId, roomSecret, identity, payload, ty
  * sender's kid and carry an ML-DSA-65 signature; `resolveKeys(kid)` returns that kid's
  * { ed, pq } keys, already checked against the kid hash.
  */
-export async function verifyAndDecrypt({ roomId, roomSecret, envelope, v2Room = false, resolveKeys = null }) {
+export async function verifyAndDecrypt({ roomId, roomSecret, envelope, v2Room = false, resolveKeys = null, resolveLiveKey = null }) {
   try {
     const pubKey = await importPublicKey(envelope.senderPubKey);
     const digest = await envelopeDigest(roomId, envelope.iv, envelope.ciphertext);
@@ -221,10 +293,22 @@ export async function verifyAndDecrypt({ roomId, roomSecret, envelope, v2Room = 
     const valid = await crypto.subtle.verify({ name: 'Ed25519' }, pubKey, sig, digest);
     if (!valid) return null;
     let senderKid = null;
+    let viaLiveKey = false;
     if (v2Room) {
-      if (!isV2Fingerprint(envelope.senderKid) || typeof envelope.pqSignature !== 'string' || !resolveKeys) return null;
+      if (!isV2Fingerprint(envelope.senderKid) || !resolveKeys) return null;
       const keys = await resolveKeys(envelope.senderKid);
-      if (!keys || keys.ed !== envelope.senderPubKey || !verifyMlDsa(keys.pq, digest, envelope.pqSignature)) return null;
+      if (!keys) return null;
+      if (typeof envelope.pqSignature === 'string') {
+        if (keys.ed !== envelope.senderPubKey || !verifyMlDsa(keys.pq, digest, envelope.pqSignature)) return null;
+      } else {
+        // Live-key frame: the Ed25519 signature above is by a session key the member bound to
+        // their kid with a hybrid-signed statement, which is checked here (never trusted from the relay).
+        if ((envelope.type !== 'term' && envelope.type !== 'screen') || !resolveLiveKey) return null;
+        const rec = await resolveLiveKey(envelope.senderPubKey);
+        if (!rec || rec.kid !== envelope.senderKid || rec.livePub !== envelope.senderPubKey) return null;
+        if (!(await verifyLiveKey(rec, roomId, keys))) return null;
+        viaLiveKey = true;
+      }
       senderKid = envelope.senderKid;
     }
 
@@ -238,10 +322,11 @@ export async function verifyAndDecrypt({ roomId, roomSecret, envelope, v2Room = 
       aesKey,
       cipherBytes
     );
-    const payload = JSON.parse(dec.decode(plainBuf));
+    const payload = decodePayload(new Uint8Array(plainBuf));
+    if (viaLiveKey && !LIVE_HOST_KINDS.test(String(payload?.kind || ''))) return null;
     const senderFingerprint = senderKid || await computeFingerprint(envelope.senderPubKey);
     // senderId: the subject other statements use for this sender (kid in v2, Ed25519 key in v1).
-    return { payload, senderFingerprint, senderId: senderKid || envelope.senderPubKey, envelope };
+    return { payload, senderFingerprint, senderId: senderKid || envelope.senderPubKey, envelope, viaLiveKey };
   } catch {
     return null;
   }

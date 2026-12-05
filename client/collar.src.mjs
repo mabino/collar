@@ -174,29 +174,64 @@ function envelopeDigest(roomId, iv, ciphertext) {
   return createHash('sha256').update(`${roomId}\n${iv}\n${ciphertext}`, 'utf8').digest();
 }
 
-function encryptAndSign(state, payloadObj, type = 'msg', notify = false) {
+// ─── Live frames: binary payloads and session ("live") keys ──────────────────
+// Mirrors web/crypto.js and server/live-keys.ts. Only host-originated live kinds may be signed
+// by a live key; chat, control and remote input always carry the full hybrid signature.
+const LIVE_HOST_KINDS = /^(term_(start|state|out|end)|screen_(start|state|frame|error|end))$/;
+const LIVE_KEY_TTL_MS = 12 * 60 * 60 * 1000;
+
+/** Plaintext: JSON, or bin1 (0x01, u16 header length, header JSON, raw bytes) when `bin` is set. */
+function encodePayload(payload) {
+  if (!payload || !Buffer.isBuffer(payload.bin)) return Buffer.from(JSON.stringify(payload), 'utf8');
+  const { bin, ...header } = payload;
+  const h = Buffer.from(JSON.stringify(header), 'utf8');
+  if (h.length > 0xffff) throw new Error('Payload header too large');
+  const len = Buffer.alloc(2);
+  len.writeUInt16BE(h.length);
+  return Buffer.concat([Buffer.from([0x01]), len, h, bin]);
+}
+
+function decodePayload(plain) {
+  if (plain[0] === 0x01) {
+    const n = plain.readUInt16BE(1);
+    const header = JSON.parse(plain.subarray(3, 3 + n).toString('utf8'));
+    if (!header || typeof header !== 'object' || Array.isArray(header)) throw new Error('Bad bin1 header');
+    const bin = Buffer.from(plain.subarray(3 + n));
+    // Consumers in this CLI read base64 `data`; keep both shapes available.
+    return { ...header, bin, data: bin.toString('base64') };
+  }
+  return JSON.parse(plain.toString('utf8'));
+}
+
+function liveKeyStatement(roomId, kid, livePub, issued, expires) {
+  return `collar-live-v1|${roomId}|${kid}|${livePub}|${issued}|${expires}`;
+}
+
+function encryptAndSign(state, payloadObj, type = 'msg', notify = false, { liveKey = null, bulk = false } = {}) {
+  const signer = liveKey || state.identity;
   const key = deriveRoomKey(state.roomSecret, state.roomId);
   const ivBuf = randomBytes(12);
   const iv = b64uEncode(ivBuf);
-  const aad = Buffer.from(`${state.roomId}:${state.identity.pubKey}:${iv}`, 'utf8');
+  const aad = Buffer.from(`${state.roomId}:${signer.pubKey}:${iv}`, 'utf8');
   const cipher = createCipheriv('aes-256-gcm', key, ivBuf);
   cipher.setAAD(aad);
-  const plaintext = Buffer.from(JSON.stringify(payloadObj), 'utf8');
+  const plaintext = encodePayload(payloadObj);
   const enc = Buffer.concat([cipher.update(plaintext), cipher.final()]);
   const tag = cipher.getAuthTag();
   const ciphertext = b64uEncode(Buffer.concat([enc, tag]));
 
   const digest = envelopeDigest(state.roomId, iv, ciphertext);
-  const { signature, pqSignature } = hybridSign(state.identity, digest);
+  const { signature, pqSignature } = liveKey ? { signature: signText(liveKey, digest) } : hybridSign(state.identity, digest);
 
   return {
     id: b64uEncode(randomBytes(12)),
     type,
     ciphertext,
     iv,
-    senderPubKey: state.identity.pubKey,
-    ...(state.identity.version === 2 ? { senderKid: state.identity.kid, pqSignature } : {}),
+    senderPubKey: signer.pubKey,
+    ...(state.identity.version === 2 ? { senderKid: state.identity.kid, ...(liveKey ? {} : { pqSignature }) } : {}),
     signature,
+    ...(bulk ? { bulk: true } : {}),
     notify,
   };
 }
@@ -213,10 +248,24 @@ async function verifyAndDecrypt(state, envelope) {
     if (!cryptoVerify(null, digest, pubKey, sig)) return null;
     // v2 rooms: the sender is named by kid and both signatures must verify.
     let senderKid = null;
+    let viaLiveKey = false;
     if (isV2Room(state)) {
-      if (!isV2Fingerprint(envelope.senderKid) || typeof envelope.pqSignature !== 'string') return null;
+      if (!isV2Fingerprint(envelope.senderKid)) return null;
       const keys = await resolveKeys(state, envelope.senderKid);
-      if (!keys || keys.ed !== envelope.senderPubKey || !verifyMlDsa(keys.pq, digest, envelope.pqSignature)) return null;
+      if (!keys) return null;
+      if (typeof envelope.pqSignature === 'string') {
+        if (keys.ed !== envelope.senderPubKey || !verifyMlDsa(keys.pq, digest, envelope.pqSignature)) return null;
+      } else {
+        // Live-key frame: check the member's hybrid-signed binding of this session key ourselves.
+        if (envelope.type !== 'term' && envelope.type !== 'screen') return null;
+        const rec = await resolveLiveKey(state, envelope.senderPubKey);
+        if (!rec || rec.kid !== envelope.senderKid || rec.livePub !== envelope.senderPubKey) return null;
+        if (!Number.isSafeInteger(rec.issued) || !Number.isSafeInteger(rec.expires) || rec.expires <= Date.now() ||
+            rec.expires <= rec.issued || rec.expires - rec.issued > 24 * 60 * 60 * 1000) return null;
+        const statement = Buffer.from(liveKeyStatement(state.roomId, rec.kid, rec.livePub, rec.issued, rec.expires));
+        if (!verifyEd(keys.ed, statement, rec.signature) || !verifyMlDsa(keys.pq, statement, rec.pqSignature)) return null;
+        viaLiveKey = true;
+      }
       senderKid = envelope.senderKid;
     }
 
@@ -232,7 +281,8 @@ async function verifyAndDecrypt(state, envelope) {
     decipher.setAAD(aad);
     decipher.setAuthTag(tag);
     const plain = Buffer.concat([decipher.update(enc), decipher.final()]);
-    const payload = JSON.parse(plain.toString('utf8'));
+    const payload = decodePayload(plain);
+    if (viaLiveKey && !LIVE_HOST_KINDS.test(String(payload?.kind || ''))) return null;
     const senderFingerprint = senderKid || computeFingerprint(envelope.senderPubKey);
     return { payload, senderFingerprint, senderId: senderKid || envelope.senderPubKey, envelope };
   } catch {
@@ -252,7 +302,7 @@ const SEEN_SIG_LIMIT = 2000;
 const liveSeenSigs = new Set();
 
 function isEphemeralKind(kind) {
-  return kind === 'presence' || /^(term|screen|host)_/.test(String(kind || ''));
+  return kind === 'presence' || kind === 'presence_sync' || /^(term|screen|host)_/.test(String(kind || ''));
 }
 
 function acceptEnvelope(state, dec, { history = false } = {}) {
@@ -347,6 +397,26 @@ function parseState(text) {
   for (const f of RUNTIME_STATE_FIELDS) delete state[f];
   return state;
 }
+// Live-key records fetched from the relay (verified on every use in verifyAndDecrypt).
+const liveKeyCache = new Map();
+async function resolveLiveKey(state, livePub) {
+  const cacheKey = `${state.origin}|${state.roomId}|${livePub}`;
+  if (!liveKeyCache.has(cacheKey)) {
+    liveKeyCache.set(cacheKey, (async () => {
+      try {
+        const { keys } = await apiRequest(state, 'GET', `/api/rooms/${state.roomId}/live-keys?pub=${encodeURIComponent(livePub)}`);
+        const rec = (keys || []).find((k) => k.livePub === livePub) || null;
+        if (!rec) liveKeyCache.delete(cacheKey);
+        return rec;
+      } catch {
+        liveKeyCache.delete(cacheKey);
+        return null;
+      }
+    })());
+  }
+  return liveKeyCache.get(cacheKey);
+}
+
 function loadState() {
   const p = getStatePath();
   if (fs.existsSync(p)) {
@@ -613,6 +683,36 @@ async function apiRequest(state, method, apiPath, body) {
 // When the relay refuses live frames for bandwidth, stop uploading them until it says to retry:
 // a refused frame still costs the relay (and anything in front of it) its full size.
 let liveBackoffUntil = 0;
+// Other connections watching each live type, as last reported by the relay (`live_viewers` on
+// the SSE stream, `viewers` in POST replies). null = unknown: keep sending until told otherwise.
+const liveViewers = { term: null, screen: null };
+// This process's live key: { pubKey, privSeed, expires }, or false once the relay refused one.
+let liveKey = null;
+let liveKeyPending = null;
+
+async function ensureLiveKey(state) {
+  if (!isV2Room(state) || state.identity?.version !== 2 || liveKey === false) return null;
+  if (liveKey && liveKey.expires - Date.now() > 10 * 60_000) return liveKey;
+  liveKeyPending ||= (async () => {
+    const fresh = generateIdentity();
+    const issued = Date.now();
+    const expires = issued + LIVE_KEY_TTL_MS;
+    const statement = Buffer.from(liveKeyStatement(state.roomId, state.identity.kid, fresh.pubKey, issued, expires));
+    const { signature, pqSignature } = hybridSign(state.identity, statement);
+    try {
+      await apiRequest(state, 'POST', `/api/rooms/${state.roomId}/live-keys`,
+        { kid: state.identity.kid, livePub: fresh.pubKey, issued, expires, signature, pqSignature });
+      liveKey = { pubKey: fresh.pubKey, privSeed: fresh.privSeed, expires };
+    } catch (err) {
+      // An older relay without live keys: keep signing every frame with both keys.
+      if (err.status === 404 || err.status === 400 || err.status === 405) liveKey = false;
+    } finally {
+      liveKeyPending = null;
+    }
+    return liveKey || null;
+  })();
+  return liveKeyPending;
+}
 
 async function sendEnvelope(state, payloadObj, type = 'msg', notify = false) {
   const live = type === 'term' || type === 'screen';
@@ -621,12 +721,25 @@ async function sendEnvelope(state, payloadObj, type = 'msg', notify = false) {
     err.status = 429;
     throw err;
   }
-  const env = encryptAndSign(state, payloadObj, type, notify);
+  const kind = String(payloadObj?.kind || '');
+  const bulk = live && (kind === 'term_out' || kind === 'screen_frame');
+  // Nobody is watching: don't upload frames the relay would not deliver.
+  if (bulk && liveViewers[type] === 0) return { id: null, type, seq: 0, skipped: true };
+  let payload = payloadObj;
+  if (bulk && typeof payload.data === 'string') {
+    const { data, ...rest } = payload;
+    payload = { ...rest, bin: Buffer.from(data, 'base64') };
+  }
+  const key = live && LIVE_HOST_KINDS.test(kind) ? await ensureLiveKey(state) : null;
+  const env = encryptAndSign(state, payload, type, notify, { liveKey: key, bulk });
   try {
     const res = await apiRequest(state, 'POST', `/api/rooms/${state.roomId}/messages`, env);
+    if (bulk && typeof res.viewers === 'number') liveViewers[type] = res.viewers;
     return res.message;
   } catch (err) {
     if (live && err.status === 429) liveBackoffUntil = Date.now() + (err.retryAfterMs || 1000);
+    // The relay dropped our live key (restart, expiry): register a fresh one next time.
+    if (key && err.status === 403) liveKey = null;
     throw err;
   }
 }
@@ -687,7 +800,13 @@ async function* streamRoomEvents(state, afterSeq, signal, { live = false } = {})
           if (dataLines.length > 0) {
             const raw = dataLines.join('\n');
             try {
-              yield { event: eventName, data: JSON.parse(raw) };
+              const data = JSON.parse(raw);
+              if (eventName === 'live_viewers') {
+                // How many others watch our live frames; hosts pause bulk frames at zero.
+                for (const t of ['term', 'screen']) if (Number.isInteger(data?.[t])) liveViewers[t] = data[t];
+              } else {
+                yield { event: eventName, data };
+              }
             } catch {
               // Ignore malformed SSE payload
             }
@@ -1425,6 +1544,11 @@ async function opScreen({ mode = 'ro', fps = 4, maxWidth = 1280, quality = 65, t
   try {
     while (running) {
       const t0 = Date.now();
+      // Nobody is watching: skip capturing (and uploading) until a viewer opens the screen.
+      if (liveViewers.screen === 0) {
+        await new Promise((r) => setTimeout(r, 500));
+        continue;
+      }
       try {
         const buf = await captureScreenFrame(tmpFile, maxWidth, quality, testFrame);
         if (buf && buf.length > 0) {
@@ -1566,7 +1690,9 @@ async function opHost({ allowTerm = true, allowScreen = false, rw = false, fps =
   process.on('SIGTERM', shutdown);
 
   await sendHostState();
-  const heartbeat = setInterval(() => void sendHostState(), 15_000);
+  // host_sync from a connecting tab gets an immediate answer; this beat only proves liveness
+  // (tabs drop a host after 150 s without one).
+  const heartbeat = setInterval(() => void sendHostState(), 45_000);
 
   try {
     while (running && !ac.signal.aborted) {
@@ -1968,9 +2094,12 @@ async function opWait(durationMs) {
     }
   }, 400);
 
+  // Tabs ask for presence when they connect (presence_sync), so this is only a slow liveness
+  // beat: every beat is a hybrid-signed envelope copied to every member of the room.
   const presenceHeartbeat = setInterval(() => {
     void sendPresence(state, 'listening');
-  }, 30_000);
+  }, 5 * 60_000);
+  let lastPresenceReply = 0;
 
   try {
     let afterSeq = state.lastSeq;
@@ -1979,6 +2108,14 @@ async function opWait(durationMs) {
         for await (const evt of streamRoomEvents(state, afterSeq, ac.signal)) {
           if (evt.event === 'room_closed') {
             return { exitCode: 4, text: 'Room was closed by owner.' };
+          }
+          if (evt.event === 'presence') {
+            const p = await verifyAndDecrypt(state, evt.data);
+            if (p && p.payload.kind === 'presence_sync' && acceptEnvelope(state, p) && Date.now() - lastPresenceReply > 10_000) {
+              lastPresenceReply = Date.now();
+              void sendPresence(state, 'listening');
+            }
+            continue;
           }
           if (evt.event !== 'message') continue;
           const env = evt.data;

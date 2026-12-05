@@ -1,0 +1,54 @@
+# Live frames: who gets them, how they are signed, how big they are
+
+Terminal and screen shares (`term` / `screen` envelopes) are the only high-volume traffic in
+Collar. Every byte of them crosses the public proxy in front of the relay twice, and once more
+per viewer, so the relay and clients only move frames somebody is looking at.
+
+## Delivery
+
+- **Bulk vs session frames.** Hosts flag `term_out` and `screen_frame` envelopes `bulk: true`.
+  Session frames (`*_start`, `*_state`, `*_end`, `screen_error`, `host_state`) are small and
+  always reach every member, so tabs can show the Terminal / Screen buttons.
+- **Opt-in viewers.** A WebSocket that connects with `livesub=1` declares what it watches with
+  `{"action":"live","types":["term","screen"]}`; the web app sends it when a drawer opens or
+  closes and when the tab is hidden or shown, then asks the host to resync (`term_sync` /
+  `screen_sync`). SSE listeners with `?live=1` (CLI `attach`, hosts) watch every type.
+  WebSockets without `livesub=1` (older clients) still receive everything.
+- **Viewer counts.** The relay sends each connection `live_viewers {term, screen}`: how many
+  *other* connections watch each type. A bulk frame nobody watches is accepted but not fanned
+  out; the reply says `viewers: 0` (POST) or `live_idle {type}` (WebSocket). Hosts stop
+  capturing and uploading at zero and resume, with a full frame, when a viewer arrives.
+- **Size.** A live frame whose ciphertext could never fit a viewer's buffer
+  (`LIVE_MAX_BUFFERED_BYTES` minus 8 KiB) is refused with `413 { maxBytes }`. Leash encodes
+  screen JPEGs to a byte budget (quality, then width) and lowers it on a 413.
+
+## Encoding
+
+`bin1` plaintext carries raw bytes instead of base64 inside JSON:
+`0x01 | UInt16 BE header length | header JSON | bytes` (decoded as `payload.bin`). It is inside
+the AES-GCM envelope, so it is authenticated like any payload.
+
+## Live keys (version-2 rooms)
+
+Every v2 envelope normally carries Ed25519 + ML-DSA-65 signatures; the ML-DSA half
+(~4.4 KB as base64url) can outweigh a terminal frame. A host may register a short-lived Ed25519
+**live key** once (`POST /api/rooms/:id/live-keys`), with a statement hybrid-signed by its
+member keys:
+
+    collar-live-v1|<roomId>|<kid>|<livePub>|<issued ms>|<expires ms>    (TTL ≤ 24 h)
+
+and then sign its own live frames with that key alone (`senderPubKey` = live key, `senderKid`
+= member, no `pqSignature`).
+
+- The relay accepts live-key envelopes only for `term` / `screen`, only from a registered,
+  unexpired key bound to that kid, and only while the kid is still a member. Keys live in
+  memory: after a relay restart hosts get `403 Unknown live key` and register a new one.
+- Viewers fetch the record (`GET /live-keys?pub=`, members only) and verify the statement with
+  the member's own keys — they never trust the relay's word for the binding — and accept
+  live-key frames only for host kinds: `term_start|state|out|end`,
+  `screen_start|state|frame|error|end`.
+- Chat, control, approvals and **all remote input** (`term_in`, `term_resize`, `screen_input`,
+  `*_sync`) always carry the full hybrid signature; hosts never accept live-key input.
+
+Trade-off: a live frame's authenticity rests on Ed25519 under a key that lives at most 24 h,
+while the binding of that key to the member stays post-quantum.
