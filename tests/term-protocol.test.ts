@@ -12,6 +12,7 @@ import {
   createLeaderTracker,
   createOscAlertTracker,
   createOscScanner,
+  createSyncRateLimiter,
   detectStatelessQueries,
   isTerminalQueryReply,
   trimScrollback,
@@ -73,29 +74,35 @@ test('leader tracker prevents passive resize thrashing and gates automatic query
   const t0 = 1_000_000;
 
   // First passive viewer claims leadership since nobody leads yet.
-  const r1 = tracker.onResize({ viewerId: 'laptop', cols: 120, rows: 40, claim: false, now: t0 });
+  const r1 = tracker.onResize({ senderId: 'opA', viewerId: 'laptop', cols: 120, rows: 40, claim: false, now: t0 });
   assert.equal(r1.changed, true);
   assert.equal(r1.leader, 'laptop');
   assert.equal(r1.cols, 120);
   assert.equal(r1.rows, 40);
 
+  // Another operator spoofing opA's viewerId cannot inject auto input or release opA's focus.
+  const spoofAuto = tracker.onInput({ senderId: 'opB', viewerId: 'laptop', auto: true, now: t0 + 500 });
+  assert.equal(spoofAuto.accept, false);
+  tracker.onFocus({ senderId: 'opB', viewerId: 'laptop', focused: false, now: t0 + 600 });
+  assert.equal(tracker.hasActiveLeader(t0 + 700), true);
+
   // Second passive viewer (phone) records preference without stealing size.
-  const r2 = tracker.onResize({ viewerId: 'phone', cols: 50, rows: 24, claim: false, now: t0 + 1000 });
+  const r2 = tracker.onResize({ senderId: 'opB', viewerId: 'phone', cols: 50, rows: 24, claim: false, now: t0 + 1000 });
   assert.equal(r2.changed, false);
   assert.equal(r2.leader, 'laptop');
   assert.equal(r2.cols, 120);
 
   // Automatic query reply from non-leader is dropped and never steals leadership.
-  const aPhone = tracker.onInput({ viewerId: 'phone', auto: true, now: t0 + 1500 });
+  const aPhone = tracker.onInput({ senderId: 'opB', viewerId: 'phone', auto: true, now: t0 + 1500 });
   assert.equal(aPhone.accept, false);
   assert.equal(aPhone.leader, 'laptop');
 
-  // Automatic query reply from active leader is accepted.
-  const aLaptop = tracker.onInput({ viewerId: 'laptop', auto: true, now: t0 + 1600 });
+  // Automatic query reply from active leader (matching senderId + viewerId) is accepted.
+  const aLaptop = tracker.onInput({ senderId: 'opA', viewerId: 'laptop', auto: true, now: t0 + 1600 });
   assert.equal(aLaptop.accept, true);
 
   // Human input from phone claims leadership and applies phone's preferred grid.
-  const hPhone = tracker.onInput({ viewerId: 'phone', auto: false, now: t0 + 2000 });
+  const hPhone = tracker.onInput({ senderId: 'opB', viewerId: 'phone', auto: false, now: t0 + 2000 });
   assert.equal(hPhone.accept, true);
   assert.equal(hPhone.changed, true);
   assert.equal(hPhone.leader, 'phone');
@@ -103,11 +110,20 @@ test('leader tracker prevents passive resize thrashing and gates automatic query
   assert.equal(hPhone.rows, 24);
 
   // Focus release lets another viewer take over passively.
-  tracker.onFocus({ viewerId: 'phone', focused: false, now: t0 + 2500 });
-  const r3 = tracker.onResize({ viewerId: 'laptop', cols: 130, rows: 42, claim: false, now: t0 + 2600 });
+  tracker.onFocus({ senderId: 'opB', viewerId: 'phone', focused: false, now: t0 + 2500 });
+  const r3 = tracker.onResize({ senderId: 'opA', viewerId: 'laptop', cols: 130, rows: 42, claim: false, now: t0 + 2600 });
   assert.equal(r3.changed, true);
   assert.equal(r3.leader, 'laptop');
   assert.equal(r3.cols, 130);
+});
+
+test('sync rate limiter blocks per-sender and global term_sync floods', () => {
+  const lim = createSyncRateLimiter({ perSenderMs: 1000, globalWindowMs: 1000, maxGlobal: 2 });
+  assert.equal(lim.allow('guest-1', 1000), true);
+  assert.equal(lim.allow('guest-1', 1200), false); // per-sender cooldown
+  assert.equal(lim.allow('guest-2', 1300), true);
+  assert.equal(lim.allow('guest-3', 1400), false); // global cap reached (2 in 1s)
+  assert.equal(lim.allow('guest-1', 2100), true);  // window cleared
 });
 
 test('OSC scanner parses OSC 7501, OSC 9, and OSC 777 across split chunks and tracks alerts', () => {
@@ -138,20 +154,29 @@ test('OSC scanner parses OSC 7501, OSC 9, and OSC 777 across split chunks and tr
   assert.deepEqual(misc[0], { type: 'notify', title: '', msg: 'Build complete' });
   assert.deepEqual(misc[1], { type: 'notify', title: 'Codex', msg: 'Tests failed' });
 
-  // Alert tracker deduplicates within cooldown and ignores child records (non-empty id).
-  const tracker = createOscAlertTracker({ cooldownMs: 5000 });
+  // Alert tracker deduplicates within per-key AND global cooldown, prefixes [terminal], and ignores child records.
+  const tracker = createOscAlertTracker({ cooldownMs: 5000, globalCooldownMs: 15_000 });
   const child = tracker.apply({ type: 'status', id: 'child-1', state: 'blocked', title: '', msg: '' }, 1000);
   assert.equal(child.statusChanged, false);
   assert.equal(tracker.current(), null);
 
   const first = tracker.apply(events[0], 1000);
   assert.equal(first.statusChanged, true);
+  assert.ok(first.alertText?.startsWith('[terminal]'));
   assert.ok(first.alertText?.includes('permission'));
 
   const dup = tracker.apply(events[0], 2000);
   assert.equal(dup.alertText, null);
 
-  const cleared = tracker.apply({ type: 'status', id: '', state: 'clear' }, 3000);
+  // Different alert text still respects global push cooldown so untrusted stdout cannot flood pushes.
+  const varied = tracker.apply({ type: 'notify', title: 'Other', msg: 'Different text' }, 4000);
+  assert.equal(varied.alertText, null);
+
+  // After global cooldown elapses, new alert is allowed.
+  const later = tracker.apply({ type: 'notify', title: 'Other', msg: 'After cooldown' }, 17_000);
+  assert.ok(later.alertText?.includes('After cooldown'));
+
+  const cleared = tracker.apply({ type: 'status', id: '', state: 'clear' }, 18_000);
   assert.equal(cleared.statusChanged, true);
   assert.equal(tracker.current(), null);
 });
@@ -272,18 +297,25 @@ test('collar.mjs term end-to-end: seq ordering, targeted sync snapshot, leader g
   assert.equal(statusState.agentStatus.title, 'Claude');
   assert.equal(statusMessages.some((m) => m.notify), false, 'OSC push must remain opt-in by default');
 
-  // Send targeted term_sync with viewerId and verify snapshot targets only that viewerId
+  // Send targeted term_sync with viewerId + syncId and verify snapshot echoes both
   const syncEnv = await wc.encryptAndSign({
     roomId,
     roomSecret,
     identity: owner,
     type: 'term',
-    payload: { kind: 'term_sync', sessionId: sid, viewerId: 'viewer-abc', reason: 'open', ts: Date.now() },
+    payload: { kind: 'term_sync', sessionId: sid, viewerId: 'viewer-abc', syncId: 'sync-xyz', reason: 'open', ts: Date.now() },
   });
   ws.send(JSON.stringify({ action: 'send', envelope: syncEnv }));
 
   const snap = await waitFor(() =>
-    termPayloads.find((p) => p.kind === 'term_out' && p.sessionId === sid && p.snapshot === true && p.targetViewer === 'viewer-abc')
+    termPayloads.find(
+      (p) =>
+        p.kind === 'term_out' &&
+        p.sessionId === sid &&
+        p.snapshot === true &&
+        p.targetViewer === 'viewer-abc' &&
+        p.syncId === 'sync-xyz'
+    )
   );
   assert.equal(typeof snap.seq, 'number');
   assert.equal(snap.cols, 100);

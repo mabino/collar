@@ -1567,11 +1567,18 @@ function createLeaderTracker({
   const init = clampGrid(initialCols, initialRows);
   let cols = init.cols;
   let rows = init.rows;
-  let leaderId = hasLocalTty ? "local" : null;
+  let leaderKey = hasLocalTty ? "local:local" : null;
+  let leaderViewerId = hasLocalTty ? "local" : null;
   let leaderFocused = Boolean(hasLocalTty);
   let leaderActiveAt = hasLocalTty ? Date.now() : 0;
   const preferredSizes = /* @__PURE__ */ new Map();
-  if (hasLocalTty) preferredSizes.set("local", { cols, rows });
+  if (hasLocalTty) preferredSizes.set("local:local", { cols, rows });
+  function compositeKey(senderId, viewerId) {
+    const vid = typeof viewerId === "string" && viewerId.length > 0 ? viewerId : null;
+    if (!vid) return null;
+    const sid = typeof senderId === "string" && senderId.length > 0 ? senderId : "";
+    return `${sid}:${vid}`;
+  }
   function applyGrid(nextCols, nextRows) {
     if (nextCols === cols && nextRows === rows) return false;
     cols = nextCols;
@@ -1579,92 +1586,119 @@ function createLeaderTracker({
     return true;
   }
   function leaderIsStale(now) {
-    if (!leaderId) return true;
+    if (!leaderKey) return true;
     if (!leaderFocused) return true;
     return now - leaderActiveAt > idleTimeoutMs;
   }
   return {
     state() {
-      return { cols, rows, leader: leaderId };
+      return { cols, rows, leader: leaderViewerId };
     },
     hasActiveLeader(now = Date.now()) {
-      return Boolean(leaderId && !leaderIsStale(now));
+      return Boolean(leaderKey && !leaderIsStale(now));
     },
-    onResize({ viewerId = null, cols: rawCols, rows: rawRows, claim = true, now = Date.now() }) {
+    onResize({ senderId = null, viewerId = null, cols: rawCols, rows: rawRows, claim = true, now = Date.now() }) {
       const next = clampGrid(rawCols, rawRows, cols, rows);
       const vid = typeof viewerId === "string" && viewerId.length > 0 ? viewerId : null;
-      if (vid) preferredSizes.set(vid, next);
-      const prevLeader = leaderId;
+      const key = compositeKey(senderId, vid);
+      if (key) preferredSizes.set(key, next);
+      const prevKey = leaderKey;
       let changed = false;
-      if (claim || vid && vid === leaderId || leaderIsStale(now)) {
-        if (vid) {
-          leaderId = vid;
+      if (claim || key && key === leaderKey || leaderIsStale(now)) {
+        if (key) {
+          leaderKey = key;
+          leaderViewerId = vid;
           leaderFocused = true;
           leaderActiveAt = now;
         } else if (claim) {
-          leaderId = null;
+          leaderKey = null;
+          leaderViewerId = null;
           leaderFocused = false;
         }
         changed = applyGrid(next.cols, next.rows);
       }
       return {
         changed,
-        leaderChanged: leaderId !== prevLeader,
+        leaderChanged: leaderKey !== prevKey,
         cols,
         rows,
-        leader: leaderId
+        leader: leaderViewerId
       };
     },
-    onFocus({ viewerId = null, focused = false, now = Date.now() }) {
+    onFocus({ senderId = null, viewerId = null, focused = false, now = Date.now() }) {
       const vid = typeof viewerId === "string" && viewerId.length > 0 ? viewerId : null;
-      const prevLeader = leaderId;
+      const key = compositeKey(senderId, vid);
+      const prevKey = leaderKey;
       let changed = false;
-      if (focused && vid) {
-        leaderId = vid;
+      if (focused && key) {
+        leaderKey = key;
+        leaderViewerId = vid;
         leaderFocused = true;
         leaderActiveAt = now;
-        const pref = preferredSizes.get(vid);
+        const pref = preferredSizes.get(key);
         if (pref) changed = applyGrid(pref.cols, pref.rows);
-      } else if (!focused && vid && vid === leaderId) {
+      } else if (!focused && key && key === leaderKey) {
         leaderFocused = false;
       }
       return {
         changed,
-        leaderChanged: leaderId !== prevLeader,
+        leaderChanged: leaderKey !== prevKey,
         cols,
         rows,
-        leader: leaderId
+        leader: leaderViewerId
       };
     },
-    onInput({ viewerId = null, auto = false, now = Date.now() }) {
+    onInput({ senderId = null, viewerId = null, auto = false, now = Date.now() }) {
       const vid = typeof viewerId === "string" && viewerId.length > 0 ? viewerId : null;
+      const key = compositeKey(senderId, vid);
       if (auto) {
-        const accept = !leaderId || vid !== null && vid === leaderId;
-        return { accept, changed: false, leaderChanged: false, cols, rows, leader: leaderId };
+        const accept = !leaderKey || key !== null && key === leaderKey;
+        return { accept, changed: false, leaderChanged: false, cols, rows, leader: leaderViewerId };
       }
-      const prevLeader = leaderId;
+      const prevKey = leaderKey;
       let changed = false;
-      if (vid) {
-        leaderId = vid;
+      if (key) {
+        leaderKey = key;
+        leaderViewerId = vid;
         leaderFocused = true;
         leaderActiveAt = now;
-        const pref = preferredSizes.get(vid);
+        const pref = preferredSizes.get(key);
         if (pref) changed = applyGrid(pref.cols, pref.rows);
       }
       return {
         accept: true,
         changed,
-        leaderChanged: leaderId !== prevLeader,
+        leaderChanged: leaderKey !== prevKey,
         cols,
         rows,
-        leader: leaderId
+        leader: leaderViewerId
       };
     },
     onLocalInput(now = Date.now()) {
-      return this.onInput({ viewerId: "local", auto: false, now });
+      return this.onInput({ senderId: "local", viewerId: "local", auto: false, now });
     },
     onLocalResize(rawCols, rawRows, now = Date.now()) {
-      return this.onResize({ viewerId: "local", cols: rawCols, rows: rawRows, claim: true, now });
+      return this.onResize({ senderId: "local", viewerId: "local", cols: rawCols, rows: rawRows, claim: true, now });
+    }
+  };
+}
+function createSyncRateLimiter({ perSenderMs = 1e3, globalWindowMs = 1e3, maxGlobal = 2 } = {}) {
+  const lastBySender = /* @__PURE__ */ new Map();
+  let recentGlobal = [];
+  return {
+    allow(senderId, now = Date.now()) {
+      const key = typeof senderId === "string" && senderId ? senderId : "_anon";
+      const prev = lastBySender.get(key);
+      if (prev !== void 0 && now - prev < perSenderMs) return false;
+      recentGlobal = recentGlobal.filter((t) => now - t < globalWindowMs);
+      if (recentGlobal.length >= maxGlobal) return false;
+      lastBySender.set(key, now);
+      if (lastBySender.size > 256) {
+        const oldest = lastBySender.keys().next().value;
+        if (oldest !== void 0) lastBySender.delete(oldest);
+      }
+      recentGlobal.push(now);
+      return true;
     }
   };
 }
@@ -1796,13 +1830,22 @@ function createOscScanner({ maxSeqBytes = DEFAULT_MAX_OSC_BYTES } = {}) {
     }
   };
 }
-function createOscAlertTracker({ cooldownMs = 5e3 } = {}) {
+function createOscAlertTracker({ cooldownMs = 5e3, globalCooldownMs = 15e3 } = {}) {
   let agentStatus = null;
   let lastAlertKey = "";
   let lastAlertAt = 0;
+  let lastGlobalAlertAt = -Infinity;
   function formatAlert(prefix, title, msg) {
     const parts = [title, msg].filter(Boolean).join(": ");
     return parts ? `${prefix} \u2014 ${parts}` : prefix;
+  }
+  function tryEmitAlert(alertKey, candidate, now) {
+    if (now - lastGlobalAlertAt < globalCooldownMs) return null;
+    if (alertKey === lastAlertKey && now - lastAlertAt < cooldownMs) return null;
+    lastAlertKey = alertKey;
+    lastAlertAt = now;
+    lastGlobalAlertAt = now;
+    return candidate;
   }
   return {
     current() {
@@ -1812,7 +1855,6 @@ function createOscAlertTracker({ cooldownMs = 5e3 } = {}) {
       let statusChanged = false;
       let presenceState = null;
       let alertText = null;
-      let alertKey = "";
       if (event.type === "status") {
         if (event.id) {
           return { statusChanged: false, agentStatus, presenceState: null, alertText: null };
@@ -1842,24 +1884,16 @@ function createOscAlertTracker({ cooldownMs = 5e3 } = {}) {
             presenceState = "listening";
           }
           if ((next.state === "blocked" || next.state === "error") && (prevState !== next.state || statusChanged)) {
-            const label = next.state === "blocked" ? `Terminal needs attention${next.kind ? ` (${next.kind})` : ""}` : "Terminal reported an error";
+            const label = next.state === "blocked" ? `[terminal] Needs attention${next.kind ? ` (${next.kind})` : ""}` : "[terminal] Reported an error";
             const candidate = formatAlert(label, next.title || next.app, next.msg);
-            alertKey = `7501:${next.state}:${next.kind || ""}:${next.title || ""}:${next.msg || ""}`;
-            if (alertKey !== lastAlertKey || now - lastAlertAt >= cooldownMs) {
-              alertText = candidate;
-              lastAlertKey = alertKey;
-              lastAlertAt = now;
-            }
+            const alertKey = `7501:${next.state}:${next.kind || ""}:${next.title || ""}:${next.msg || ""}`;
+            alertText = tryEmitAlert(alertKey, candidate, now);
           }
         }
       } else if (event.type === "notify") {
-        const candidate = formatAlert("Terminal alert", event.title, event.msg);
-        alertKey = `osc:${event.title}:${event.msg}`;
-        if (alertKey !== lastAlertKey || now - lastAlertAt >= cooldownMs) {
-          alertText = candidate;
-          lastAlertKey = alertKey;
-          lastAlertAt = now;
-        }
+        const candidate = formatAlert("[terminal] Alert", event.title, event.msg);
+        const alertKey = `osc:${event.title}:${event.msg}`;
+        alertText = tryEmitAlert(alertKey, candidate, now);
       }
       return { statusChanged, agentStatus, presenceState, alertText };
     }
@@ -2317,7 +2351,7 @@ async function currentDeviceGrant(state, subject) {
   try {
     const url = new URL(`${state.origin}/api/rooms/${state.roomId}/device-access`);
     url.searchParams.set("subject", subject);
-    const res = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(3e3) });
+    const res = await fetch(url, { headers: authHeader(state), cache: "no-store", signal: AbortSignal.timeout(3e3) });
     if (!res.ok) return null;
     const { owner, ownerPq, records } = await res.json();
     const v2 = isV2Room(state);
@@ -2721,10 +2755,15 @@ finally:
     out.write(f"E:{code}\\n".encode())
     out.flush()
 `;
+function safeTmuxTarget(sessionName) {
+  const s = String(sessionName || "").trim();
+  if (!s || s.startsWith("-") || /[\x00-\x1f\x7f]/.test(s)) return null;
+  return s;
+}
 async function captureTmuxSnapshot(sessionName) {
-  if (!sessionName) return null;
+  const target = safeTmuxTarget(sessionName);
+  if (!target) return null;
   try {
-    const target = String(sessionName);
     const [{ stdout: pane }, { stdout: meta }] = await Promise.all([
       execFileAsync("tmux", ["capture-pane", "-e", "-p", "-J", "-t", target], 2500),
       execFileAsync(
@@ -2752,22 +2791,28 @@ async function opTerm({ mode = "ro", cmd, tmux, cols, rows, title, headless = fa
   const initCols = Number(cols) || !headless && process.stdout.columns || 100;
   const initRows = Number(rows) || !headless && process.stdout.rows || 30;
   const interactive = !headless && process.stdin.isTTY && process.stdout.isTTY;
+  let tmuxTarget = null;
   let argv;
   if (tmux) {
-    argv = ["tmux", "new-session", "-A", "-s", String(tmux)];
+    tmuxTarget = safeTmuxTarget(tmux);
+    if (!tmuxTarget) throw new Error('Invalid --tmux session name (must not start with "-" or contain control characters)');
+    argv = ["tmux", "new-session", "-A", "-s", tmuxTarget];
   } else if (cmd) {
     argv = [process.env.SHELL || "/bin/sh", "-lc", String(cmd)];
   } else {
     argv = [process.env.SHELL || "/bin/sh", "-i"];
   }
-  const sessionTitle = title || `${state.agentName} \u2014 ${tmux ? `tmux:${tmux}` : cmd ? String(cmd) : path.basename(argv[0])}`;
+  const sessionTitle = title || `${state.agentName} \u2014 ${tmuxTarget ? `tmux:${tmuxTarget}` : cmd ? String(cmd) : path.basename(argv[0])}`;
   const leader = createLeaderTracker({
     initialCols: initCols,
     initialRows: initRows,
     hasLocalTty: interactive
   });
+  const syncLimiter = createSyncRateLimiter({ perSenderMs: 1e3, globalWindowMs: 1e3, maxGlobal: 2 });
   const oscScanner = createOscScanner();
-  const oscTracker = createOscAlertTracker({ cooldownMs: 5e3 });
+  const oscTracker = createOscAlertTracker({ cooldownMs: 5e3, globalCooldownMs: 15e3 });
+  const startedAt = Date.now();
+  let headlessProbeReplies = 0;
   const sendTerm = async (payloadObj) => {
     try {
       return await sendEnvelope(
@@ -2993,13 +3038,16 @@ async function opTerm({ mode = "ro", cmd, tmux, cols, rows, title, headless = fa
           if (dec.senderFingerprint === state.identity.fingerprint) continue;
           const p = dec.payload;
           if (p.sessionId && p.sessionId !== sessionId) continue;
+          const senderId = dec.senderId || dec.envelope.senderPubKey;
           if (p.kind === "term_sync") {
-            const targetViewer = typeof p.viewerId === "string" && p.viewerId ? p.viewerId : void 0;
+            if (!syncLimiter.allow(senderId)) continue;
+            const targetViewer = typeof p.viewerId === "string" && p.viewerId.length <= 32 ? p.viewerId : void 0;
+            const syncId = typeof p.syncId === "string" && p.syncId.length <= 32 ? p.syncId : void 0;
             if (liveViewers.term === 0) liveViewers.term = null;
             void flushOut();
             await enqueueSend(async () => {
               await sendTerm(termStatePayload());
-              const snap = (tmux ? await captureTmuxSnapshot(tmux) : null) || scrollback;
+              const snap = (tmuxTarget ? await captureTmuxSnapshot(tmuxTarget) : null) || scrollback;
               const st = leader.state();
               if (snap.length > 0 || targetViewer) {
                 const seq = ++termSeq;
@@ -3008,6 +3056,7 @@ async function opTerm({ mode = "ro", cmd, tmux, cols, rows, title, headless = fa
                   seq,
                   snapshot: true,
                   ...targetViewer ? { targetViewer } : {},
+                  ...syncId ? { syncId } : {},
                   cols: st.cols,
                   rows: st.rows,
                   leader: st.leader,
@@ -3017,7 +3066,7 @@ async function opTerm({ mode = "ro", cmd, tmux, cols, rows, title, headless = fa
             });
           } else if (p.kind === "term_in" && p.sessionId === sessionId && mode === "rw" && await canOperate(state, dec) && typeof p.data === "string") {
             const viewerId = typeof p.viewerId === "string" ? p.viewerId : null;
-            const res = leader.onInput({ viewerId, auto: Boolean(p.auto) });
+            const res = leader.onInput({ senderId, viewerId, auto: Boolean(p.auto) });
             if (!res.accept) continue;
             if (res.changed) {
               resizePty(res.cols, res.rows);
@@ -3029,7 +3078,7 @@ async function opTerm({ mode = "ro", cmd, tmux, cols, rows, title, headless = fa
           } else if (p.kind === "term_resize" && p.sessionId === sessionId && mode === "rw" && await canOperate(state, dec)) {
             const viewerId = typeof p.viewerId === "string" ? p.viewerId : null;
             const claim = p.claim !== false;
-            const res = leader.onResize({ viewerId, cols: p.cols, rows: p.rows, claim });
+            const res = leader.onResize({ senderId, viewerId, cols: p.cols, rows: p.rows, claim });
             if (res.changed) {
               resizePty(res.cols, res.rows);
               void emitGridUpdate(res);
@@ -3038,7 +3087,7 @@ async function opTerm({ mode = "ro", cmd, tmux, cols, rows, title, headless = fa
             }
           } else if (p.kind === "term_focus" && p.sessionId === sessionId && mode === "rw" && await canOperate(state, dec)) {
             const viewerId = typeof p.viewerId === "string" ? p.viewerId : null;
-            const res = leader.onFocus({ viewerId, focused: Boolean(p.focused) });
+            const res = leader.onFocus({ senderId, viewerId, focused: Boolean(p.focused) });
             if (res.changed) {
               resizePty(res.cols, res.rows);
               void emitGridUpdate(res);
@@ -3065,8 +3114,10 @@ async function opTerm({ mode = "ro", cmd, tmux, cols, rows, title, headless = fa
           const raw = Buffer.from(line.slice(2), "base64");
           if (interactive) process.stdout.write(raw);
           handleOscChunk(raw);
-          if (!leader.hasActiveLeader()) {
+          if (!leader.hasActiveLeader() && headlessProbeReplies < 3 && Date.now() - startedAt <= 5e3) {
             for (const reply of detectStatelessQueries(raw)) {
+              if (headlessProbeReplies >= 3) break;
+              headlessProbeReplies++;
               writePtyIn(reply);
             }
           }
@@ -3157,12 +3208,20 @@ async function dispatchScreenInput(ev) {
   const action = ev.action;
   if (process.platform === "darwin") {
     if (action === "text" && typeof ev.text === "string" && ev.text.length > 0) {
-      const escaped = ev.text.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-      await execFileAsync("osascript", [
-        "-e",
-        `tell application "System Events" to keystroke "${escaped}"`
-      ]).catch(() => {
-      });
+      const cleanText = ev.text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "").slice(0, 500);
+      if (cleanText) {
+        await execFileAsync("osascript", [
+          "-e",
+          "on run argv",
+          "-e",
+          'tell application "System Events" to keystroke (item 1 of argv)',
+          "-e",
+          "end run",
+          "--",
+          cleanText
+        ]).catch(() => {
+        });
+      }
       return;
     }
     if (action === "key" && typeof ev.key === "string") {
@@ -3196,13 +3255,31 @@ async function dispatchScreenInput(ev) {
     return;
   }
   if (process.platform === "linux") {
-    if (action === "text" && typeof ev.text === "string") {
-      await execFileAsync("xdotool", ["type", "--delay", "10", ev.text]).catch(() => {
-      });
+    if (action === "text" && typeof ev.text === "string" && ev.text.length > 0) {
+      const cleanText = ev.text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "").slice(0, 500);
+      if (cleanText) {
+        await execFileAsync("xdotool", ["type", "--delay", "10", "--", cleanText]).catch(() => {
+        });
+      }
     } else if (action === "key" && typeof ev.key === "string") {
-      const map = { Enter: "Return", Backspace: "BackSpace", ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right" };
-      await execFileAsync("xdotool", ["key", map[ev.key] || ev.key]).catch(() => {
-      });
+      const map = {
+        Enter: "Return",
+        Return: "Return",
+        Escape: "Escape",
+        Tab: "Tab",
+        Backspace: "BackSpace",
+        Delete: "Delete",
+        Space: "space",
+        ArrowUp: "Up",
+        ArrowDown: "Down",
+        ArrowLeft: "Left",
+        ArrowRight: "Right"
+      };
+      const mapped = map[ev.key];
+      if (mapped) {
+        await execFileAsync("xdotool", ["key", "--", mapped]).catch(() => {
+        });
+      }
     } else if (action === "click" || action === "rightclick" || action === "dblclick") {
       try {
         const { stdout } = await execFileAsync("xdotool", ["getdisplaygeometry"]);
@@ -3249,7 +3326,12 @@ async function opScreen({ mode = "ro", fps = 4, maxWidth = 1280, quality = 65, t
   const targetFps = Math.max(1, Math.min(15, Number(fps) || 4));
   const intervalMs = Math.round(1e3 / targetFps);
   const sessionTitle = title || `${state.agentName} \u2014 Screen (${os.hostname()})`;
-  const tmpFile = path.join(os.tmpdir(), `collar-screen-${process.pid}-${sessionId}.jpg`);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "collar-screen-"));
+  try {
+    fs.chmodSync(tmpDir, 448);
+  } catch {
+  }
+  const tmpFile = path.join(tmpDir, "frame.jpg");
   const sendScreen = async (payloadObj) => {
     try {
       await sendEnvelope(
@@ -3362,7 +3444,7 @@ async function opScreen({ mode = "ro", fps = 4, maxWidth = 1280, quality = 65, t
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
     try {
-      fs.rmSync(tmpFile, { force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     } catch {
     }
     await sendScreen({ kind: "screen_end" });
@@ -3555,6 +3637,7 @@ async function opAttach(rawUrl, { ro = false, headless = false } = {}) {
   let interactive = false;
   let lastSeq = null;
   let lastGapSyncAt = 0;
+  let pendingSyncId = null;
   const sendTerm = (payloadObj) => sendEnvelope(
     state,
     {
@@ -3640,9 +3723,20 @@ ${msg}\r
     `Connecting to room ${state.roomId} (${canControl ? "interactive" : "read-only"})...
 `
   );
+  const requestSync = (reason) => {
+    const syncId = b64uEncode(randomBytes3(8));
+    pendingSyncId = syncId;
+    void sendTerm({
+      kind: "term_sync",
+      ...activeSessionId ? { sessionId: activeSessionId } : {},
+      viewerId,
+      syncId,
+      reason
+    });
+  };
   setTimeout(() => {
     if (!ac.signal.aborted) {
-      void sendTerm({ kind: "term_sync", viewerId, reason: "open" });
+      requestSync("open");
       void sendScreen({ kind: "host_sync" });
     }
   }, 150);
@@ -3683,6 +3777,15 @@ ${msg}\r
           }
           if (p.kind === "term_out" && typeof p.data === "string") {
             if (p.targetViewer && p.targetViewer !== viewerId) continue;
+            if (p.snapshot) {
+              if (p.syncId) {
+                if (p.syncId !== pendingSyncId) continue;
+                pendingSyncId = null;
+              } else if (p.targetViewer) {
+                if (!pendingSyncId) continue;
+                pendingSyncId = null;
+              }
+            }
             if (!activeSessionId && p.sessionId) activeSessionId = p.sessionId;
             if (!announced) {
               announced = true;
@@ -3697,7 +3800,7 @@ ${msg}\r
                 const now = Date.now();
                 if (now - lastGapSyncAt >= 1e3) {
                   lastGapSyncAt = now;
-                  void sendTerm({ kind: "term_sync", sessionId: activeSessionId, viewerId, reason: "gap" });
+                  requestSync("gap");
                 }
               }
               lastSeq = seq;

@@ -110,7 +110,10 @@ test('v2 owner statements need both signatures: grants, mode, close; members rel
   const grant = await wc.ownerStatement(owner, fields);
   assert.equal((await postJson(api(origin, roomId, '/device-access'), { ...grant, pqSignature: undefined })).status, 403);
   assert.equal((await postJson(api(origin, roomId, '/device-access'), grant)).status, 201);
-  const snap = await fetch(api(origin, roomId, `/device-access?subject=${guest.kid}`)).then((r) => r.json());
+  assert.equal((await fetch(api(origin, roomId, `/device-access?subject=${guest.kid}`))).status, 403);
+  const snap = await fetch(api(origin, roomId, `/device-access?subject=${guest.kid}`), {
+    headers: { 'X-Collar-Auth': await wc.authToken(owner, roomId) },
+  }).then((r) => r.json());
   assert.equal(snap.keyVersion, 2);
   const rec = await wc.verifyDeviceAccess({ ed: snap.owner, pq: snap.ownerPq }, snap.records[0], roomId);
   assert.equal(rec?.subject, guest.kid);

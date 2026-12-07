@@ -24,6 +24,7 @@ import {
   createLeaderTracker,
   createOscAlertTracker,
   createOscScanner,
+  createSyncRateLimiter,
   detectStatelessQueries,
   isTerminalQueryReply,
   trimScrollback,
@@ -614,7 +615,7 @@ async function currentDeviceGrant(state, subject) {
   try {
     const url = new URL(`${state.origin}/api/rooms/${state.roomId}/device-access`);
     url.searchParams.set('subject', subject);
-    const res = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(3000) });
+    const res = await fetch(url, { headers: authHeader(state), cache: 'no-store', signal: AbortSignal.timeout(3000) });
     if (!res.ok) return null;
     const { owner, ownerPq, records } = await res.json();
     const v2 = isV2Room(state);
@@ -1070,10 +1071,16 @@ finally:
     out.flush()
 `;
 
+function safeTmuxTarget(sessionName) {
+  const s = String(sessionName || '').trim();
+  if (!s || s.startsWith('-') || /[\x00-\x1f\x7f]/.test(s)) return null;
+  return s;
+}
+
 async function captureTmuxSnapshot(sessionName) {
-  if (!sessionName) return null;
+  const target = safeTmuxTarget(sessionName);
+  if (!target) return null;
   try {
-    const target = String(sessionName);
     const [{ stdout: pane }, { stdout: meta }] = await Promise.all([
       execFileAsync('tmux', ['capture-pane', '-e', '-p', '-J', '-t', target], 2500),
       execFileAsync(
@@ -1103,9 +1110,12 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
   const initRows = Number(rows) || (!headless && process.stdout.rows) || 30;
   const interactive = !headless && process.stdin.isTTY && process.stdout.isTTY;
 
+  let tmuxTarget = null;
   let argv;
   if (tmux) {
-    argv = ['tmux', 'new-session', '-A', '-s', String(tmux)];
+    tmuxTarget = safeTmuxTarget(tmux);
+    if (!tmuxTarget) throw new Error('Invalid --tmux session name (must not start with "-" or contain control characters)');
+    argv = ['tmux', 'new-session', '-A', '-s', tmuxTarget];
   } else if (cmd) {
     argv = [process.env.SHELL || '/bin/sh', '-lc', String(cmd)];
   } else {
@@ -1113,15 +1123,18 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
   }
 
   const sessionTitle =
-    title || `${state.agentName} — ${tmux ? `tmux:${tmux}` : cmd ? String(cmd) : path.basename(argv[0])}`;
+    title || `${state.agentName} — ${tmuxTarget ? `tmux:${tmuxTarget}` : cmd ? String(cmd) : path.basename(argv[0])}`;
 
   const leader = createLeaderTracker({
     initialCols: initCols,
     initialRows: initRows,
     hasLocalTty: interactive,
   });
+  const syncLimiter = createSyncRateLimiter({ perSenderMs: 1000, globalWindowMs: 1000, maxGlobal: 2 });
   const oscScanner = createOscScanner();
-  const oscTracker = createOscAlertTracker({ cooldownMs: 5000 });
+  const oscTracker = createOscAlertTracker({ cooldownMs: 5000, globalCooldownMs: 15_000 });
+  const startedAt = Date.now();
+  let headlessProbeReplies = 0;
 
   const sendTerm = async (payloadObj) => {
     try {
@@ -1366,14 +1379,17 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
           const p = dec.payload;
           if (p.sessionId && p.sessionId !== sessionId) continue;
 
+          const senderId = dec.senderId || dec.envelope.senderPubKey;
           if (p.kind === 'term_sync') {
-            const targetViewer = typeof p.viewerId === 'string' && p.viewerId ? p.viewerId : undefined;
+            if (!syncLimiter.allow(senderId)) continue;
+            const targetViewer = typeof p.viewerId === 'string' && p.viewerId.length <= 32 ? p.viewerId : undefined;
+            const syncId = typeof p.syncId === 'string' && p.syncId.length <= 32 ? p.syncId : undefined;
             // Clear a stale 0-viewer cache so a racing sync before live_viewers arrives isn't dropped.
             if (liveViewers.term === 0) liveViewers.term = null;
             void flushOut();
             await enqueueSend(async () => {
               await sendTerm(termStatePayload());
-              const snap = (tmux ? await captureTmuxSnapshot(tmux) : null) || scrollback;
+              const snap = (tmuxTarget ? await captureTmuxSnapshot(tmuxTarget) : null) || scrollback;
               const st = leader.state();
               if (snap.length > 0 || targetViewer) {
                 const seq = ++termSeq;
@@ -1382,6 +1398,7 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
                   seq,
                   snapshot: true,
                   ...(targetViewer ? { targetViewer } : {}),
+                  ...(syncId ? { syncId } : {}),
                   cols: st.cols,
                   rows: st.rows,
                   leader: st.leader,
@@ -1397,7 +1414,7 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
             typeof p.data === 'string'
           ) {
             const viewerId = typeof p.viewerId === 'string' ? p.viewerId : null;
-            const res = leader.onInput({ viewerId, auto: Boolean(p.auto) });
+            const res = leader.onInput({ senderId, viewerId, auto: Boolean(p.auto) });
             if (!res.accept) continue;
             if (res.changed) {
               resizePty(res.cols, res.rows);
@@ -1414,7 +1431,7 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
           ) {
             const viewerId = typeof p.viewerId === 'string' ? p.viewerId : null;
             const claim = p.claim !== false;
-            const res = leader.onResize({ viewerId, cols: p.cols, rows: p.rows, claim });
+            const res = leader.onResize({ senderId, viewerId, cols: p.cols, rows: p.rows, claim });
             if (res.changed) {
               resizePty(res.cols, res.rows);
               void emitGridUpdate(res);
@@ -1428,7 +1445,7 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
             await canOperate(state, dec)
           ) {
             const viewerId = typeof p.viewerId === 'string' ? p.viewerId : null;
-            const res = leader.onFocus({ viewerId, focused: Boolean(p.focused) });
+            const res = leader.onFocus({ senderId, viewerId, focused: Boolean(p.focused) });
             if (res.changed) {
               resizePty(res.cols, res.rows);
               void emitGridUpdate(res);
@@ -1456,8 +1473,10 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
           const raw = Buffer.from(line.slice(2), 'base64');
           if (interactive) process.stdout.write(raw);
           handleOscChunk(raw);
-          if (!leader.hasActiveLeader()) {
+          if (!leader.hasActiveLeader() && headlessProbeReplies < 3 && Date.now() - startedAt <= 5000) {
             for (const reply of detectStatelessQueries(raw)) {
+              if (headlessProbeReplies >= 3) break;
+              headlessProbeReplies++;
               writePtyIn(reply);
             }
           }
@@ -1555,11 +1574,15 @@ async function dispatchScreenInput(ev) {
   const action = ev.action;
   if (process.platform === 'darwin') {
     if (action === 'text' && typeof ev.text === 'string' && ev.text.length > 0) {
-      const escaped = ev.text.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-      await execFileAsync('osascript', [
-        '-e',
-        `tell application "System Events" to keystroke "${escaped}"`,
-      ]).catch(() => {});
+      const cleanText = ev.text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '').slice(0, 500);
+      if (cleanText) {
+        await execFileAsync('osascript', [
+          '-e', 'on run argv',
+          '-e', 'tell application "System Events" to keystroke (item 1 of argv)',
+          '-e', 'end run',
+          '--', cleanText,
+        ]).catch(() => {});
+      }
       return;
     }
     if (action === 'key' && typeof ev.key === 'string') {
@@ -1593,11 +1616,29 @@ async function dispatchScreenInput(ev) {
 
   // Linux X11 fallback via xdotool
   if (process.platform === 'linux') {
-    if (action === 'text' && typeof ev.text === 'string') {
-      await execFileAsync('xdotool', ['type', '--delay', '10', ev.text]).catch(() => {});
+    if (action === 'text' && typeof ev.text === 'string' && ev.text.length > 0) {
+      const cleanText = ev.text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '').slice(0, 500);
+      if (cleanText) {
+        await execFileAsync('xdotool', ['type', '--delay', '10', '--', cleanText]).catch(() => {});
+      }
     } else if (action === 'key' && typeof ev.key === 'string') {
-      const map = { Enter: 'Return', Backspace: 'BackSpace', ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right' };
-      await execFileAsync('xdotool', ['key', map[ev.key] || ev.key]).catch(() => {});
+      const map = {
+        Enter: 'Return',
+        Return: 'Return',
+        Escape: 'Escape',
+        Tab: 'Tab',
+        Backspace: 'BackSpace',
+        Delete: 'Delete',
+        Space: 'space',
+        ArrowUp: 'Up',
+        ArrowDown: 'Down',
+        ArrowLeft: 'Left',
+        ArrowRight: 'Right',
+      };
+      const mapped = map[ev.key];
+      if (mapped) {
+        await execFileAsync('xdotool', ['key', '--', mapped]).catch(() => {});
+      }
     } else if (action === 'click' || action === 'rightclick' || action === 'dblclick') {
       try {
         const { stdout } = await execFileAsync('xdotool', ['getdisplaygeometry']);
@@ -1647,7 +1688,13 @@ async function opScreen({ mode = 'ro', fps = 4, maxWidth = 1280, quality = 65, t
   const targetFps = Math.max(1, Math.min(15, Number(fps) || 4));
   const intervalMs = Math.round(1000 / targetFps);
   const sessionTitle = title || `${state.agentName} — Screen (${os.hostname()})`;
-  const tmpFile = path.join(os.tmpdir(), `collar-screen-${process.pid}-${sessionId}.jpg`);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'collar-screen-'));
+  try {
+    fs.chmodSync(tmpDir, 0o700);
+  } catch {
+    // ignore on platforms without POSIX chmod
+  }
+  const tmpFile = path.join(tmpDir, 'frame.jpg');
 
   const sendScreen = async (payloadObj) => {
     try {
@@ -1778,7 +1825,7 @@ async function opScreen({ mode = 'ro', fps = 4, maxWidth = 1280, quality = 65, t
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
     try {
-      fs.rmSync(tmpFile, { force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     } catch {
       // ignore
     }
@@ -1994,6 +2041,7 @@ async function opAttach(rawUrl, { ro = false, headless = false } = {}) {
   let interactive = false;
   let lastSeq = null;
   let lastGapSyncAt = 0;
+  let pendingSyncId = null;
 
   const sendTerm = (payloadObj) =>
     sendEnvelope(
@@ -2087,10 +2135,22 @@ async function opAttach(rawUrl, { ro = false, headless = false } = {}) {
     `Connecting to room ${state.roomId} (${canControl ? 'interactive' : 'read-only'})...\n`
   );
 
+  const requestSync = (reason) => {
+    const syncId = b64uEncode(randomBytes(8));
+    pendingSyncId = syncId;
+    void sendTerm({
+      kind: 'term_sync',
+      ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+      viewerId,
+      syncId,
+      reason,
+    });
+  };
+
   // Ask any active terminal or host daemon to announce itself
   setTimeout(() => {
     if (!ac.signal.aborted) {
-      void sendTerm({ kind: 'term_sync', viewerId, reason: 'open' });
+      requestSync('open');
       void sendScreen({ kind: 'host_sync' });
     }
   }, 150);
@@ -2133,6 +2193,15 @@ async function opAttach(rawUrl, { ro = false, headless = false } = {}) {
 
           if (p.kind === 'term_out' && typeof p.data === 'string') {
             if (p.targetViewer && p.targetViewer !== viewerId) continue;
+            if (p.snapshot) {
+              if (p.syncId) {
+                if (p.syncId !== pendingSyncId) continue;
+                pendingSyncId = null;
+              } else if (p.targetViewer) {
+                if (!pendingSyncId) continue;
+                pendingSyncId = null;
+              }
+            }
             if (!activeSessionId && p.sessionId) activeSessionId = p.sessionId;
             if (!announced) {
               announced = true;
@@ -2147,7 +2216,7 @@ async function opAttach(rawUrl, { ro = false, headless = false } = {}) {
                 const now = Date.now();
                 if (now - lastGapSyncAt >= 1000) {
                   lastGapSyncAt = now;
-                  void sendTerm({ kind: 'term_sync', sessionId: activeSessionId, viewerId, reason: 'gap' });
+                  requestSync('gap');
                 }
               }
               lastSeq = seq;

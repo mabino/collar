@@ -187,7 +187,12 @@ test('Guests can give up control or leave, signed by their own key', async (t) =
   const now = Date.now();
   const grant = await wc.ownerStatement(owner, ['collar-access-v1', roomId, guest.pubKey, 1, now - 1000, 0, 'operator', wc.randomB64u(16)]);
   assert.equal((await postJson(api(origin, roomId, '/device-access'), grant)).status, 201);
-  const grants = () => fetch(api(origin, roomId, `/device-access?subject=${guest.pubKey}`)).then((r) => r.json());
+  // Invite-only rooms refuse unauthenticated reads of /device-access metadata.
+  assert.equal((await fetch(api(origin, roomId, `/device-access?subject=${guest.pubKey}`))).status, 403);
+  const grants = async () =>
+    fetch(api(origin, roomId, `/device-access?subject=${guest.pubKey}`), {
+      headers: { 'X-Collar-Auth': await wc.authToken(owner, roomId) },
+    }).then((r) => r.json());
   assert.equal((await grants()).records.length, 1);
 
   // Nobody else can give it up on the guest's behalf.

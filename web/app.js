@@ -963,7 +963,7 @@ async function initRoomView(roomId) {
     if (document.visibilityState === 'visible' && liveWatchSent && liveWatchSent !== wasWatching) {
       if (state.openTermId) {
         const t = state.terminals.get(state.openTermId);
-        if (t) void sendTermFrame({ kind: 'term_sync', sessionId: t.sessionId, ...(t.viewerId ? { viewerId: t.viewerId } : {}), reason: 'reconnect' });
+        if (t) sendTermSyncRequest(t, 'reconnect');
       }
       if (state.openScreenId) void sendScreenFrame({ kind: 'screen_sync', sessionId: state.openScreenId, formats: screenFormats });
     } else if (document.visibilityState === 'hidden' && state.openTermId) {
@@ -1049,7 +1049,7 @@ async function initRoomView(roomId) {
     const seq = ++refreshSequence;
     const started = Date.now();
     try {
-      const res = await fetch(accessUrl, { cache: 'no-store', signal: AbortSignal.timeout(4000) });
+      const res = await roomFetch('/device-access', { cache: 'no-store', signal: AbortSignal.timeout(4000) });
       if (!res.ok) throw Error('Device access unavailable');
       const data = await res.json();
       const ownerKeys = roomV2 ? { ed: data.owner, pq: data.ownerPq } : data.owner;
@@ -1277,6 +1277,19 @@ async function initRoomView(roomId) {
     }
   }
 
+  function sendTermSyncRequest(t, reason = 'open') {
+    if (!t) return;
+    const syncId = randomB64u(8);
+    t.pendingSyncId = syncId;
+    void sendTermFrame({
+      kind: 'term_sync',
+      sessionId: t.sessionId,
+      ...(t.viewerId ? { viewerId: t.viewerId } : {}),
+      syncId,
+      reason,
+    });
+  }
+
   function closeTerminalDrawer() {
     const overlay = document.getElementById('term-overlay');
     if (overlay) {
@@ -1290,6 +1303,7 @@ async function initRoomView(roomId) {
       }
       t.open = false;
       t.viewerId = null;
+      t.pendingSyncId = null;
       if (t.resizeTimer) {
         clearTimeout(t.resizeTimer);
         t.resizeTimer = null;
@@ -1506,19 +1520,14 @@ async function initRoomView(roomId) {
       viewport.innerHTML = '<pre style="color:#e2e8f0;margin:0;white-space:pre-wrap;font-size:12px;">Terminal renderer loading...</pre>';
     }
 
-    void sendTermFrame({ kind: 'term_sync', sessionId: t.sessionId, viewerId: t.viewerId, reason: 'open' });
+    sendTermSyncRequest(t, 'open');
   }
 
   function requestTermGapSync(t) {
     const now = Date.now();
     if (now - (t.lastGapSyncAt || 0) < 1000) return;
     t.lastGapSyncAt = now;
-    void sendTermFrame({
-      kind: 'term_sync',
-      sessionId: t.sessionId,
-      ...(t.viewerId ? { viewerId: t.viewerId } : {}),
-      reason: 'gap',
-    });
+    sendTermSyncRequest(t, 'gap');
   }
 
   function handleTermFrame(dec) {
@@ -1606,6 +1615,15 @@ async function initRoomView(roomId) {
         updateTerminalButton();
       }
       if (payload.targetViewer && payload.targetViewer !== t.viewerId) return;
+      if (payload.snapshot === true) {
+        if (payload.syncId) {
+          if (payload.syncId !== t.pendingSyncId) return;
+          t.pendingSyncId = null;
+        } else if (payload.targetViewer) {
+          if (!t.pendingSyncId) return;
+          t.pendingSyncId = null;
+        }
+      }
 
       // Apply in-band grid / leader change before writing subsequent bytes.
       let headerDirty = false;
@@ -3861,10 +3879,11 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       // Ask any active shared terminal, screen, or host daemon to announce its state
       try {
         const openT = state.openTermId ? state.terminals.get(state.openTermId) : null;
-        await sendTermFrame({
-          kind: 'term_sync',
-          ...(openT ? { sessionId: openT.sessionId, ...(openT.viewerId ? { viewerId: openT.viewerId } : {}), reason: 'reconnect' } : {}),
-        });
+        if (openT) {
+          sendTermSyncRequest(openT, 'reconnect');
+        } else {
+          await sendTermFrame({ kind: 'term_sync' });
+        }
         await sendScreenFrame({ kind: 'host_sync' });
         // Agents answer with their presence, so they no longer need a frequent heartbeat.
         await sendEphemeralFrame('presence', { kind: 'presence_sync' });
