@@ -1461,6 +1461,411 @@ async function verifyGrant(owner, record, roomId, verifySignature, kidFor2) {
   }
 }
 
+// client/term-protocol.mjs
+var DEFAULT_MAX_SCROLLBACK = 32 * 1024;
+var DEFAULT_MAX_OSC_BYTES = 8 * 1024;
+var VALID_7501_STATES = /* @__PURE__ */ new Set(["idle", "working", "done", "blocked", "error", "clear"]);
+var VALID_7501_KINDS = /* @__PURE__ */ new Set(["permission", "question", "auth"]);
+function sanitizeOscText(raw, maxLen = 200) {
+  return String(raw ?? "").replace(/[\r\n\u2028\u2029]+/g, " ").replace(/[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim().slice(0, maxLen);
+}
+function trimScrollback(buf, maxBytes = DEFAULT_MAX_SCROLLBACK) {
+  if (!Buffer.isBuffer(buf)) buf = Buffer.from(buf || "");
+  if (buf.length <= maxBytes) return buf;
+  let start = buf.length - maxBytes;
+  const lookbackStart = Math.max(0, start - 64);
+  let lastEsc = -1;
+  for (let i = start - 1; i >= lookbackStart; i--) {
+    if (buf[i] === 27) {
+      lastEsc = i;
+      break;
+    }
+  }
+  if (lastEsc !== -1) {
+    const next = lastEsc + 1 < buf.length ? buf[lastEsc + 1] : -1;
+    if (next === 91) {
+      let terminatedBeforeStart = false;
+      for (let i = lastEsc + 2; i < start; i++) {
+        if (buf[i] >= 64 && buf[i] <= 126) {
+          terminatedBeforeStart = true;
+          break;
+        }
+      }
+      if (!terminatedBeforeStart) {
+        const limit = Math.min(buf.length, start + 64);
+        for (let i = start; i < limit; i++) {
+          if (buf[i] >= 64 && buf[i] <= 126) {
+            start = i + 1;
+            break;
+          }
+        }
+      }
+    } else if (next === 93) {
+      let terminatedBeforeStart = false;
+      for (let i = lastEsc + 2; i < start; i++) {
+        if (buf[i] === 7 || buf[i] === 27 && i + 1 < start && buf[i + 1] === 92) {
+          terminatedBeforeStart = true;
+          break;
+        }
+      }
+      if (!terminatedBeforeStart) {
+        const limit = Math.min(buf.length, start + 256);
+        for (let i = start; i < limit; i++) {
+          if (buf[i] === 7) {
+            start = i + 1;
+            break;
+          }
+          if (buf[i] === 27 && i + 1 < buf.length && buf[i + 1] === 92) {
+            start = i + 2;
+            break;
+          }
+        }
+      }
+    } else if (lastEsc === start - 1 && next >= 32 && next <= 126) {
+      start += 1;
+    }
+  }
+  let cont = 0;
+  while (start < buf.length && (buf[start] & 192) === 128 && cont < 3) {
+    start++;
+    cont++;
+  }
+  return buf.subarray(start);
+}
+var QUERY_REPLY_RE = /^(?:\x1b\[\?[0-9;]*c|\x1b\[>[0-9;]*c|\x1bP!\|[0-9A-Fa-f]*\x1b\\|\x1b\[[0-9]+;[0-9]+R|\x1b\[[0-9;]*n|\x1b\[\??[0-9;]+\$y|\x1bP>\|[^\x1b\x07]*(?:\x1b\\|\x07)|\x1b\](?:1[012]|4;[0-9]+);(?:rgb:)?[^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[48;[0-9;]+t)+$/;
+function isTerminalQueryReply(str) {
+  return typeof str === "string" && str.length > 0 && QUERY_REPLY_RE.test(str);
+}
+function detectStatelessQueries(buf) {
+  const text = Buffer.isBuffer(buf) ? buf.toString("latin1") : String(buf || "");
+  const replies = [];
+  const re = /\x1b\[(?:0?c|>0?c|5n)/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const seq = m[0];
+    if (seq === "\x1B[c" || seq === "\x1B[0c") {
+      replies.push(Buffer.from("\x1B[?62;22c", "ascii"));
+    } else if (seq === "\x1B[>c" || seq === "\x1B[>0c") {
+      replies.push(Buffer.from("\x1B[>0;10;1c", "ascii"));
+    } else if (seq === "\x1B[5n") {
+      replies.push(Buffer.from("\x1B[0n", "ascii"));
+    }
+  }
+  return replies;
+}
+function clampGrid(cols, rows, fallbackCols = 100, fallbackRows = 30) {
+  const c = Math.max(20, Math.min(400, Math.trunc(Number(cols)) || fallbackCols));
+  const r = Math.max(5, Math.min(200, Math.trunc(Number(rows)) || fallbackRows));
+  return { cols: c, rows: r };
+}
+function createLeaderTracker({
+  initialCols = 100,
+  initialRows = 30,
+  hasLocalTty = false,
+  idleTimeoutMs = 3e4
+} = {}) {
+  const init = clampGrid(initialCols, initialRows);
+  let cols = init.cols;
+  let rows = init.rows;
+  let leaderId = hasLocalTty ? "local" : null;
+  let leaderFocused = Boolean(hasLocalTty);
+  let leaderActiveAt = hasLocalTty ? Date.now() : 0;
+  const preferredSizes = /* @__PURE__ */ new Map();
+  if (hasLocalTty) preferredSizes.set("local", { cols, rows });
+  function applyGrid(nextCols, nextRows) {
+    if (nextCols === cols && nextRows === rows) return false;
+    cols = nextCols;
+    rows = nextRows;
+    return true;
+  }
+  function leaderIsStale(now) {
+    if (!leaderId) return true;
+    if (!leaderFocused) return true;
+    return now - leaderActiveAt > idleTimeoutMs;
+  }
+  return {
+    state() {
+      return { cols, rows, leader: leaderId };
+    },
+    hasActiveLeader(now = Date.now()) {
+      return Boolean(leaderId && !leaderIsStale(now));
+    },
+    onResize({ viewerId = null, cols: rawCols, rows: rawRows, claim = true, now = Date.now() }) {
+      const next = clampGrid(rawCols, rawRows, cols, rows);
+      const vid = typeof viewerId === "string" && viewerId.length > 0 ? viewerId : null;
+      if (vid) preferredSizes.set(vid, next);
+      const prevLeader = leaderId;
+      let changed = false;
+      if (claim || vid && vid === leaderId || leaderIsStale(now)) {
+        if (vid) {
+          leaderId = vid;
+          leaderFocused = true;
+          leaderActiveAt = now;
+        } else if (claim) {
+          leaderId = null;
+          leaderFocused = false;
+        }
+        changed = applyGrid(next.cols, next.rows);
+      }
+      return {
+        changed,
+        leaderChanged: leaderId !== prevLeader,
+        cols,
+        rows,
+        leader: leaderId
+      };
+    },
+    onFocus({ viewerId = null, focused = false, now = Date.now() }) {
+      const vid = typeof viewerId === "string" && viewerId.length > 0 ? viewerId : null;
+      const prevLeader = leaderId;
+      let changed = false;
+      if (focused && vid) {
+        leaderId = vid;
+        leaderFocused = true;
+        leaderActiveAt = now;
+        const pref = preferredSizes.get(vid);
+        if (pref) changed = applyGrid(pref.cols, pref.rows);
+      } else if (!focused && vid && vid === leaderId) {
+        leaderFocused = false;
+      }
+      return {
+        changed,
+        leaderChanged: leaderId !== prevLeader,
+        cols,
+        rows,
+        leader: leaderId
+      };
+    },
+    onInput({ viewerId = null, auto = false, now = Date.now() }) {
+      const vid = typeof viewerId === "string" && viewerId.length > 0 ? viewerId : null;
+      if (auto) {
+        const accept = !leaderId || vid !== null && vid === leaderId;
+        return { accept, changed: false, leaderChanged: false, cols, rows, leader: leaderId };
+      }
+      const prevLeader = leaderId;
+      let changed = false;
+      if (vid) {
+        leaderId = vid;
+        leaderFocused = true;
+        leaderActiveAt = now;
+        const pref = preferredSizes.get(vid);
+        if (pref) changed = applyGrid(pref.cols, pref.rows);
+      }
+      return {
+        accept: true,
+        changed,
+        leaderChanged: leaderId !== prevLeader,
+        cols,
+        rows,
+        leader: leaderId
+      };
+    },
+    onLocalInput(now = Date.now()) {
+      return this.onInput({ viewerId: "local", auto: false, now });
+    },
+    onLocalResize(rawCols, rawRows, now = Date.now()) {
+      return this.onResize({ viewerId: "local", cols: rawCols, rows: rawRows, claim: true, now });
+    }
+  };
+}
+function decodeBase64Utf8(val, maxLen) {
+  if (!val) return "";
+  try {
+    const norm = val.replace(/-/g, "+").replace(/_/g, "/");
+    const pad = norm.length % 4 === 0 ? "" : "=".repeat(4 - norm.length % 4);
+    const decoded = Buffer.from(norm + pad, "base64").toString("utf8");
+    return sanitizeOscText(decoded, maxLen);
+  } catch {
+    return "";
+  }
+}
+function parseOscPayload(rawStr) {
+  const semi = rawStr.indexOf(";");
+  if (semi <= 0) return null;
+  const code = rawStr.slice(0, semi);
+  const body = rawStr.slice(semi + 1);
+  if (code === "7501") {
+    const rec = {
+      type: "status",
+      id: "",
+      state: "",
+      kind: void 0,
+      progress: void 0,
+      app: "",
+      title: "",
+      msg: ""
+    };
+    for (const part of body.split(":")) {
+      const eq = part.indexOf("=");
+      if (eq <= 0) continue;
+      const k = part.slice(0, eq);
+      const v = part.slice(eq + 1);
+      if (k === "state" && VALID_7501_STATES.has(v)) rec.state = v;
+      else if (k === "id") rec.id = sanitizeOscText(v, 80);
+      else if (k === "kind" && VALID_7501_KINDS.has(v)) rec.kind = v;
+      else if (k === "progress") {
+        const n = Number(v);
+        if (Number.isInteger(n) && n >= 0 && n <= 100) rec.progress = n;
+      } else if (k === "app") rec.app = sanitizeOscText(v, 40);
+      else if (k === "title") rec.title = decodeBase64Utf8(v, 120);
+      else if (k === "msg") rec.msg = decodeBase64Utf8(v, 240);
+    }
+    if (!rec.state) return null;
+    return rec;
+  }
+  if (code === "9") {
+    if (body.startsWith("4;")) return null;
+    const msg = sanitizeOscText(body, 240);
+    if (!msg) return null;
+    return { type: "notify", title: "", msg };
+  }
+  if (code === "777") {
+    if (!body.startsWith("notify;")) return null;
+    const rest = body.slice("notify;".length);
+    const sep = rest.indexOf(";");
+    const title = sanitizeOscText(sep === -1 ? rest : rest.slice(0, sep), 120);
+    const msg = sanitizeOscText(sep === -1 ? "" : rest.slice(sep + 1), 240);
+    if (!title && !msg) return null;
+    return { type: "notify", title, msg };
+  }
+  return null;
+}
+function createOscScanner({ maxSeqBytes = DEFAULT_MAX_OSC_BYTES } = {}) {
+  let mode = 0;
+  let chunks = [];
+  let len = 0;
+  function reset() {
+    mode = 0;
+    chunks = [];
+    len = 0;
+  }
+  return {
+    feed(buf) {
+      const bytes = Buffer.isBuffer(buf) ? buf : Buffer.from(buf || "");
+      const events = [];
+      for (let i = 0; i < bytes.length; i++) {
+        const b = bytes[i];
+        if (mode === 0) {
+          if (b === 27) mode = 1;
+        } else if (mode === 1) {
+          if (b === 93) {
+            mode = 2;
+            chunks = [];
+            len = 0;
+          } else if (b === 27) {
+            mode = 1;
+          } else {
+            mode = 0;
+          }
+        } else if (mode === 2) {
+          if (b === 7) {
+            const evt = parseOscPayload(Buffer.from(chunks).toString("utf8"));
+            if (evt) events.push(evt);
+            reset();
+          } else if (b === 27) {
+            mode = 3;
+          } else if (b === 0 || b === 24 || b === 26) {
+            reset();
+          } else {
+            if (len < maxSeqBytes) {
+              chunks.push(b);
+              len++;
+            } else {
+              reset();
+            }
+          }
+        } else if (mode === 3) {
+          if (b === 92) {
+            const evt = parseOscPayload(Buffer.from(chunks).toString("utf8"));
+            if (evt) events.push(evt);
+            reset();
+          } else if (b === 93) {
+            mode = 2;
+            chunks = [];
+            len = 0;
+          } else if (b === 27) {
+            mode = 1;
+            chunks = [];
+            len = 0;
+          } else {
+            reset();
+          }
+        }
+      }
+      return events;
+    }
+  };
+}
+function createOscAlertTracker({ cooldownMs = 5e3 } = {}) {
+  let agentStatus = null;
+  let lastAlertKey = "";
+  let lastAlertAt = 0;
+  function formatAlert(prefix, title, msg) {
+    const parts = [title, msg].filter(Boolean).join(": ");
+    return parts ? `${prefix} \u2014 ${parts}` : prefix;
+  }
+  return {
+    current() {
+      return agentStatus;
+    },
+    apply(event, now = Date.now()) {
+      let statusChanged = false;
+      let presenceState = null;
+      let alertText = null;
+      let alertKey = "";
+      if (event.type === "status") {
+        if (event.id) {
+          return { statusChanged: false, agentStatus, presenceState: null, alertText: null };
+        }
+        const prevState = agentStatus?.state || null;
+        if (event.state === "clear") {
+          if (agentStatus !== null) {
+            agentStatus = null;
+            statusChanged = true;
+            presenceState = "listening";
+          }
+        } else {
+          const next = {
+            state: event.state,
+            ...event.kind ? { kind: event.kind } : {},
+            ...typeof event.progress === "number" ? { progress: event.progress } : {},
+            ...event.app ? { app: event.app } : {},
+            ...event.title ? { title: event.title } : {},
+            ...event.msg ? { msg: event.msg } : {},
+            ts: now
+          };
+          const same = agentStatus && agentStatus.state === next.state && agentStatus.kind === next.kind && agentStatus.progress === next.progress && agentStatus.app === next.app && agentStatus.title === next.title && agentStatus.msg === next.msg;
+          agentStatus = next;
+          statusChanged = !same;
+          if (next.state === "working") presenceState = "working";
+          else if (next.state === "idle" || next.state === "done" || next.state === "blocked" || next.state === "error") {
+            presenceState = "listening";
+          }
+          if ((next.state === "blocked" || next.state === "error") && (prevState !== next.state || statusChanged)) {
+            const label = next.state === "blocked" ? `Terminal needs attention${next.kind ? ` (${next.kind})` : ""}` : "Terminal reported an error";
+            const candidate = formatAlert(label, next.title || next.app, next.msg);
+            alertKey = `7501:${next.state}:${next.kind || ""}:${next.title || ""}:${next.msg || ""}`;
+            if (alertKey !== lastAlertKey || now - lastAlertAt >= cooldownMs) {
+              alertText = candidate;
+              lastAlertKey = alertKey;
+              lastAlertAt = now;
+            }
+          }
+        }
+      } else if (event.type === "notify") {
+        const candidate = formatAlert("Terminal alert", event.title, event.msg);
+        alertKey = `osc:${event.title}:${event.msg}`;
+        if (alertKey !== lastAlertKey || now - lastAlertAt >= cooldownMs) {
+          alertText = candidate;
+          lastAlertKey = alertKey;
+          lastAlertAt = now;
+        }
+      }
+      return { statusChanged, agentStatus, presenceState, alertText };
+    }
+  };
+}
+
 // client/collar.src.mjs
 import fs from "node:fs";
 import os from "node:os";
@@ -2055,7 +2460,7 @@ async function sendPresence(state, presenceState) {
   } catch {
   }
 }
-async function* streamRoomEvents(state, afterSeq, signal, { live = false } = {}) {
+async function* streamRoomEvents(state, afterSeq, signal, { live = false, onLiveViewers = null } = {}) {
   const url = `${state.origin}/api/rooms/${state.roomId}/events?after=${afterSeq}${live ? "&live=1" : ""}`;
   const res = await fetch(url, {
     headers: { Accept: "text/event-stream", ...authHeader(state) },
@@ -2090,6 +2495,7 @@ async function* streamRoomEvents(state, afterSeq, signal, { live = false } = {})
               const data = JSON.parse(raw);
               if (eventName === "live_viewers") {
                 for (const t of ["term", "screen"]) if (Number.isInteger(data?.[t])) liveViewers[t] = data[t];
+                onLiveViewers?.({ ...liveViewers });
               } else {
                 yield { event: eventName, data };
               }
@@ -2315,11 +2721,37 @@ finally:
     out.write(f"E:{code}\\n".encode())
     out.flush()
 `;
-async function opTerm({ mode = "ro", cmd, tmux, cols, rows, title, headless = false }) {
+async function captureTmuxSnapshot(sessionName) {
+  if (!sessionName) return null;
+  try {
+    const target = String(sessionName);
+    const [{ stdout: pane }, { stdout: meta }] = await Promise.all([
+      execFileAsync("tmux", ["capture-pane", "-e", "-p", "-J", "-t", target], 2500),
+      execFileAsync(
+        "tmux",
+        ["display-message", "-p", "-t", target, "#{cursor_x},#{cursor_y},#{alternate_on}"],
+        2500
+      ).catch(() => ({ stdout: "" }))
+    ]);
+    const lines = String(pane || "").replace(/\r?\n$/, "").split("\n");
+    let body = "\x1B[0m\x1B[2J\x1B[H" + lines.join("\r\n");
+    const [cxStr, cyStr] = String(meta || "").trim().split(",");
+    const cx = Number(cxStr);
+    const cy = Number(cyStr);
+    if (Number.isInteger(cx) && Number.isInteger(cy) && cx >= 0 && cy >= 0) {
+      body += `\x1B[${cy + 1};${cx + 1}H`;
+    }
+    return Buffer.from(body, "utf8");
+  } catch {
+    return null;
+  }
+}
+async function opTerm({ mode = "ro", cmd, tmux, cols, rows, title, headless = false, oscNotify = false }) {
   const state = loadState();
   const sessionId = b64uEncode(randomBytes3(8));
   const initCols = Number(cols) || !headless && process.stdout.columns || 100;
   const initRows = Number(rows) || !headless && process.stdout.rows || 30;
+  const interactive = !headless && process.stdin.isTTY && process.stdout.isTTY;
   let argv;
   if (tmux) {
     argv = ["tmux", "new-session", "-A", "-s", String(tmux)];
@@ -2329,9 +2761,16 @@ async function opTerm({ mode = "ro", cmd, tmux, cols, rows, title, headless = fa
     argv = [process.env.SHELL || "/bin/sh", "-i"];
   }
   const sessionTitle = title || `${state.agentName} \u2014 ${tmux ? `tmux:${tmux}` : cmd ? String(cmd) : path.basename(argv[0])}`;
+  const leader = createLeaderTracker({
+    initialCols: initCols,
+    initialRows: initRows,
+    hasLocalTty: interactive
+  });
+  const oscScanner = createOscScanner();
+  const oscTracker = createOscAlertTracker({ cooldownMs: 5e3 });
   const sendTerm = async (payloadObj) => {
     try {
-      await sendEnvelope(
+      return await sendEnvelope(
         state,
         {
           ...payloadObj,
@@ -2345,30 +2784,85 @@ async function opTerm({ mode = "ro", cmd, tmux, cols, rows, title, headless = fa
         false
       );
     } catch {
+      return null;
     }
   };
-  let curCols = initCols;
-  let curRows = initRows;
+  const termStatePayload = () => {
+    const st = leader.state();
+    const agentStatus = oscTracker.current();
+    return {
+      kind: "term_state",
+      mode,
+      cols: st.cols,
+      rows: st.rows,
+      leader: st.leader,
+      title: sessionTitle,
+      ...agentStatus ? { agentStatus } : {}
+    };
+  };
   let scrollback = Buffer.alloc(0);
   const MAX_SCROLLBACK = 32 * 1024;
+  const MAX_FRAME_BYTES = 32 * 1024;
   let pendingOut = [];
   let pendingBytes = 0;
   let flushTimer = null;
-  const flushOut = async () => {
+  let termSeq = 0;
+  let sendChain = Promise.resolve();
+  const enqueueSend = (fn) => {
+    sendChain = sendChain.then(fn, fn);
+    return sendChain;
+  };
+  const takePendingBuffer = () => {
     if (flushTimer) {
       clearTimeout(flushTimer);
       flushTimer = null;
     }
-    if (pendingOut.length === 0) return;
+    if (pendingOut.length === 0) return null;
     const merged = Buffer.concat(pendingOut);
     pendingOut = [];
     pendingBytes = 0;
-    await sendTerm({ kind: "term_out", data: merged.toString("base64") });
+    return merged;
+  };
+  const flushOut = () => {
+    const merged = takePendingBuffer();
+    if (!merged) return sendChain;
+    if (liveViewers.term === 0) return sendChain;
+    return enqueueSend(async () => {
+      if (liveViewers.term === 0) return;
+      for (let off = 0; off < merged.length; off += MAX_FRAME_BYTES) {
+        if (liveViewers.term === 0) break;
+        const slice = merged.subarray(off, Math.min(merged.length, off + MAX_FRAME_BYTES));
+        const seq = ++termSeq;
+        await sendTerm({ kind: "term_out", seq, data: slice.toString("base64") });
+      }
+    });
+  };
+  const emitGridUpdate = (st) => {
+    void flushOut();
+    return enqueueSend(async () => {
+      await sendTerm(termStatePayload());
+      if (liveViewers.term === 0) return;
+      const seq = ++termSeq;
+      await sendTerm({
+        kind: "term_out",
+        seq,
+        cols: st.cols,
+        rows: st.rows,
+        leader: st.leader,
+        data: ""
+      });
+    });
   };
   const queueOut = (buf) => {
-    scrollback = Buffer.concat([scrollback, buf]);
-    if (scrollback.length > MAX_SCROLLBACK) {
-      scrollback = scrollback.subarray(scrollback.length - MAX_SCROLLBACK);
+    scrollback = trimScrollback(Buffer.concat([scrollback, buf]), MAX_SCROLLBACK);
+    if (liveViewers.term === 0) {
+      pendingOut = [];
+      pendingBytes = 0;
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      return;
     }
     pendingOut.push(buf);
     pendingBytes += buf.length;
@@ -2376,6 +2870,33 @@ async function opTerm({ mode = "ro", cmd, tmux, cols, rows, title, headless = fa
       void flushOut();
     } else if (!flushTimer) {
       flushTimer = setTimeout(() => void flushOut(), 35);
+    }
+  };
+  const handleOscChunk = (buf) => {
+    const events = oscScanner.feed(buf);
+    for (const ev of events) {
+      const res = oscTracker.apply(ev);
+      if (res.statusChanged) {
+        void sendTerm(termStatePayload());
+      }
+      if (res.presenceState) {
+        void sendPresence(state, res.presenceState);
+      }
+      if (res.alertText && oscNotify) {
+        void sendEnvelope(
+          state,
+          {
+            kind: "status",
+            text: `${state.agentName}: ${res.alertText}`,
+            senderName: state.agentName,
+            senderRole: "agent",
+            ts: Date.now()
+          },
+          "status",
+          true
+        ).catch(() => {
+        });
+      }
     }
   };
   await sendEnvelope(
@@ -2390,14 +2911,16 @@ async function opTerm({ mode = "ro", cmd, tmux, cols, rows, title, headless = fa
     "status",
     false
   );
+  const initSt = leader.state();
   await sendTerm({
     kind: "term_start",
     mode,
-    cols: curCols,
-    rows: curRows,
+    cols: initSt.cols,
+    rows: initSt.rows,
+    leader: initSt.leader,
     title: sessionTitle
   });
-  const py = spawn("python3", ["-u", "-c", PTY_HELPER_PY, String(initCols), String(initRows), ...argv], {
+  const py = spawn("python3", ["-u", "-c", PTY_HELPER_PY, String(initSt.cols), String(initSt.rows), ...argv], {
     stdio: ["pipe", "pipe", "inherit"]
   });
   const writePtyIn = (buf) => {
@@ -2407,20 +2930,30 @@ async function opTerm({ mode = "ro", cmd, tmux, cols, rows, title, headless = fa
     }
   };
   const resizePty = (c, r) => {
-    const nc = Math.max(20, Math.min(400, Number(c) || curCols));
-    const nr = Math.max(5, Math.min(200, Number(r) || curRows));
-    curCols = nc;
-    curRows = nr;
     if (!py.stdin.destroyed && py.stdin.writable) {
-      py.stdin.write(`R:${nc},${nr}
+      py.stdin.write(`R:${c},${r}
 `);
     }
   };
-  const interactive = !headless && process.stdin.isTTY && process.stdout.isTTY;
-  const onLocalData = (chunk) => writePtyIn(Buffer.from(chunk));
+  const onLocalData = (chunk) => {
+    const res = leader.onLocalInput();
+    if (res.changed) {
+      resizePty(res.cols, res.rows);
+      void emitGridUpdate(res);
+    } else if (res.leaderChanged) {
+      void sendTerm(termStatePayload());
+    }
+    writePtyIn(Buffer.from(chunk));
+  };
   const onLocalResize = () => {
     if (process.stdout.columns && process.stdout.rows) {
-      resizePty(process.stdout.columns, process.stdout.rows);
+      const res = leader.onLocalResize(process.stdout.columns, process.stdout.rows);
+      if (res.changed) {
+        resizePty(res.cols, res.rows);
+        void emitGridUpdate(res);
+      } else if (res.leaderChanged) {
+        void sendTerm(termStatePayload());
+      }
     }
   };
   if (interactive) {
@@ -2430,19 +2963,25 @@ async function opTerm({ mode = "ro", cmd, tmux, cols, rows, title, headless = fa
     process.stdout.on("resize", onLocalResize);
   }
   const heartbeat = setInterval(() => {
-    void sendTerm({
-      kind: "term_state",
-      mode,
-      cols: curCols,
-      rows: curRows,
-      title: sessionTitle
-    });
+    void sendTerm(termStatePayload());
   }, 12e3);
   const sseAc = new AbortController();
   const sseLoop = (async () => {
     while (!sseAc.signal.aborted) {
       try {
-        for await (const evt of streamRoomEvents(state, state.lastSeq, sseAc.signal, { live: true })) {
+        for await (const evt of streamRoomEvents(state, state.lastSeq, sseAc.signal, {
+          live: true,
+          onLiveViewers: (counts) => {
+            if (counts.term === 0) {
+              pendingOut = [];
+              pendingBytes = 0;
+              if (flushTimer) {
+                clearTimeout(flushTimer);
+                flushTimer = null;
+              }
+            }
+          }
+        })) {
           if (evt.event === "room_closed") {
             sseAc.abort();
             py.kill("SIGTERM");
@@ -2455,20 +2994,57 @@ async function opTerm({ mode = "ro", cmd, tmux, cols, rows, title, headless = fa
           const p = dec.payload;
           if (p.sessionId && p.sessionId !== sessionId) continue;
           if (p.kind === "term_sync") {
-            await sendTerm({
-              kind: "term_state",
-              mode,
-              cols: curCols,
-              rows: curRows,
-              title: sessionTitle
+            const targetViewer = typeof p.viewerId === "string" && p.viewerId ? p.viewerId : void 0;
+            if (liveViewers.term === 0) liveViewers.term = null;
+            void flushOut();
+            await enqueueSend(async () => {
+              await sendTerm(termStatePayload());
+              const snap = (tmux ? await captureTmuxSnapshot(tmux) : null) || scrollback;
+              const st = leader.state();
+              if (snap.length > 0 || targetViewer) {
+                const seq = ++termSeq;
+                await sendTerm({
+                  kind: "term_out",
+                  seq,
+                  snapshot: true,
+                  ...targetViewer ? { targetViewer } : {},
+                  cols: st.cols,
+                  rows: st.rows,
+                  leader: st.leader,
+                  data: snap.toString("base64")
+                });
+              }
             });
-            if (scrollback.length > 0) {
-              await sendTerm({ kind: "term_out", data: scrollback.toString("base64") });
-            }
           } else if (p.kind === "term_in" && p.sessionId === sessionId && mode === "rw" && await canOperate(state, dec) && typeof p.data === "string") {
+            const viewerId = typeof p.viewerId === "string" ? p.viewerId : null;
+            const res = leader.onInput({ viewerId, auto: Boolean(p.auto) });
+            if (!res.accept) continue;
+            if (res.changed) {
+              resizePty(res.cols, res.rows);
+              void emitGridUpdate(res);
+            } else if (res.leaderChanged) {
+              void sendTerm(termStatePayload());
+            }
             writePtyIn(Buffer.from(p.data, "base64"));
           } else if (p.kind === "term_resize" && p.sessionId === sessionId && mode === "rw" && await canOperate(state, dec)) {
-            resizePty(p.cols, p.rows);
+            const viewerId = typeof p.viewerId === "string" ? p.viewerId : null;
+            const claim = p.claim !== false;
+            const res = leader.onResize({ viewerId, cols: p.cols, rows: p.rows, claim });
+            if (res.changed) {
+              resizePty(res.cols, res.rows);
+              void emitGridUpdate(res);
+            } else if (res.leaderChanged) {
+              void sendTerm(termStatePayload());
+            }
+          } else if (p.kind === "term_focus" && p.sessionId === sessionId && mode === "rw" && await canOperate(state, dec)) {
+            const viewerId = typeof p.viewerId === "string" ? p.viewerId : null;
+            const res = leader.onFocus({ viewerId, focused: Boolean(p.focused) });
+            if (res.changed) {
+              resizePty(res.cols, res.rows);
+              void emitGridUpdate(res);
+            } else if (res.leaderChanged) {
+              void sendTerm(termStatePayload());
+            }
           }
         }
       } catch {
@@ -2488,6 +3064,12 @@ async function opTerm({ mode = "ro", cmd, tmux, cols, rows, title, headless = fa
         if (line.startsWith("O:")) {
           const raw = Buffer.from(line.slice(2), "base64");
           if (interactive) process.stdout.write(raw);
+          handleOscChunk(raw);
+          if (!leader.hasActiveLeader()) {
+            for (const reply of detectStatelessQueries(raw)) {
+              writePtyIn(reply);
+            }
+          }
           queueOut(raw);
         } else if (line.startsWith("E:")) {
           exitCode = Number(line.slice(2)) || 0;
@@ -2798,7 +3380,16 @@ async function opScreen({ mode = "ro", fps = 4, maxWidth = 1280, quality = 65, t
     );
   }
 }
-async function opHost({ allowTerm = true, allowScreen = false, rw = false, fps = 4, maxWidth = 1280, tmux, cmd }) {
+async function opHost({
+  allowTerm = true,
+  allowScreen = false,
+  rw = false,
+  fps = 4,
+  maxWidth = 1280,
+  tmux,
+  cmd,
+  oscNotify = false
+}) {
   const state = loadState();
   const scriptPath = path.resolve(fileURLToPath(import.meta.url));
   const hostId = state.identity.fingerprint;
@@ -2839,6 +3430,7 @@ async function opHost({ allowTerm = true, allowScreen = false, rw = false, fps =
     const args = [scriptPath, "term", "--headless", rw ? "--rw" : "--ro"];
     if (tmux) args.push("--tmux", String(tmux));
     if (cmd) args.push("--cmd", String(cmd));
+    if (oscNotify) args.push("--osc-notify");
     termChild = spawn(process.execPath, args, {
       env: { ...process.env, COLLAR_STATE_DIR: getStateDir() },
       stdio: "ignore"
@@ -2954,12 +3546,15 @@ async function opAttach(rawUrl, { ro = false, headless = false } = {}) {
   }
   const grant = !isOwnerKey && !ro ? await currentDeviceGrant(state, identityId(state.identity)) : null;
   const canControl = (isOwnerKey || Boolean(grant)) && !ro;
+  const viewerId = b64uEncode(randomBytes3(8));
   const ac = new AbortController();
   let activeSessionId = "";
   let attachedMode = "ro";
   let requestedStart = false;
   let announced = false;
   let interactive = false;
+  let lastSeq = null;
+  let lastGapSyncAt = 0;
   const sendTerm = (payloadObj) => sendEnvelope(
     state,
     {
@@ -2999,23 +3594,29 @@ ${msg}\r
       return;
     }
     if (!activeSessionId || !canControl || attachedMode !== "rw") return;
+    const auto = isTerminalQueryReply(buf.toString("latin1"));
     void sendTerm({
       kind: "term_in",
       sessionId: activeSessionId,
+      viewerId,
+      ...auto ? { auto: true } : {},
       data: buf.toString("base64")
     });
   };
-  const onResize = () => {
+  const sendResize = (claim = true) => {
     if (!activeSessionId || !canControl || attachedMode !== "rw") return;
     if (process.stdout.columns && process.stdout.rows) {
       void sendTerm({
         kind: "term_resize",
         sessionId: activeSessionId,
+        viewerId,
+        claim,
         cols: process.stdout.columns,
         rows: process.stdout.rows
       });
     }
   };
+  const onResize = () => sendResize(true);
   const onSig = () => detach("[Detached]");
   process.on("SIGTERM", onSig);
   if (!process.stdin.isTTY) {
@@ -3041,7 +3642,7 @@ ${msg}\r
   );
   setTimeout(() => {
     if (!ac.signal.aborted) {
-      void sendTerm({ kind: "term_sync" });
+      void sendTerm({ kind: "term_sync", viewerId, reason: "open" });
       void sendScreen({ kind: "host_sync" });
     }
   }, 150);
@@ -3076,17 +3677,33 @@ ${msg}\r
 `
               );
               enableInput();
-              onResize();
+              sendResize(false);
             }
             continue;
           }
           if (p.kind === "term_out" && typeof p.data === "string") {
+            if (p.targetViewer && p.targetViewer !== viewerId) continue;
             if (!activeSessionId && p.sessionId) activeSessionId = p.sessionId;
             if (!announced) {
               announced = true;
               enableInput();
             }
-            process.stdout.write(Buffer.from(p.data, "base64"));
+            const seq = Number.isSafeInteger(p.seq) ? p.seq : null;
+            if (p.snapshot) {
+              if (seq !== null) lastSeq = seq;
+              process.stdout.write("\x1B[2J\x1B[H");
+            } else if (seq !== null) {
+              if (lastSeq !== null && seq !== lastSeq + 1) {
+                const now = Date.now();
+                if (now - lastGapSyncAt >= 1e3) {
+                  lastGapSyncAt = now;
+                  void sendTerm({ kind: "term_sync", sessionId: activeSessionId, viewerId, reason: "gap" });
+                }
+              }
+              lastSeq = seq;
+            }
+            const bytes = Buffer.from(p.data, "base64");
+            if (bytes.length > 0) process.stdout.write(bytes);
             continue;
           }
           if (p.kind === "term_end" && (!activeSessionId || p.sessionId === activeSessionId)) {
@@ -3529,10 +4146,10 @@ Commands:
   approve <action> [--detail "..."] [--careful]     Request approval (0=yes, 1=no)
   wait [duration]                                   Listen for next message (default 24h)
   inbox                                             Check unread messages
-  term [--ro | --rw] [--cmd "..."] [--tmux <name>]  Share live E2EE terminal in room
+  term [--ro | --rw] [--cmd "..."] [--tmux <name>] [--osc-notify]  Share live E2EE terminal in room
   attach [room-or-pairing-url] [--ro]               Attach local terminal to a room's E2EE terminal
   screen [--ro | --rw] [--fps 4] [--max-width 1280] Share live E2EE screen in room
-  host [--allow-term] [--allow-screen] [--rw]       Wait for owner to start/stop term or screen
+  host [--allow-term] [--allow-screen] [--rw] [--osc-notify]       Wait for owner to start/stop term or screen
   leave [reason]                                    Announce departure and leave room
   mcp                                               Run as MCP stdio server`);
     process.exit(0);
@@ -3597,7 +4214,8 @@ Commands:
         cols: flags.cols,
         rows: flags.rows,
         title: typeof flags.title === "string" ? flags.title : void 0,
-        headless: Boolean(flags.headless)
+        headless: Boolean(flags.headless),
+        oscNotify: Boolean(flags["osc-notify"])
       });
       process.exit(res.exitCode);
     } else if (cmd === "attach") {
@@ -3623,7 +4241,8 @@ Commands:
         fps: flags.fps ? Number(flags.fps) : 4,
         maxWidth: flags["max-width"] ? Number(flags["max-width"]) : 1280,
         tmux: typeof flags.tmux === "string" ? flags.tmux : void 0,
-        cmd: typeof flags.cmd === "string" ? flags.cmd : void 0
+        cmd: typeof flags.cmd === "string" ? flags.cmd : void 0,
+        oscNotify: Boolean(flags["osc-notify"])
       });
     } else if (cmd === "leave") {
       const reason = positionals.join(" ").trim() || void 0;

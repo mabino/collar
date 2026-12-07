@@ -20,6 +20,14 @@ import { execFile, spawn } from 'node:child_process';
 // ML-DSA-65 (FIPS 204) for post-quantum hybrid signatures; bundled into collar.mjs at build time.
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { verifyGrant } from '../web/access-grants.js';
+import {
+  createLeaderTracker,
+  createOscAlertTracker,
+  createOscScanner,
+  detectStatelessQueries,
+  isTerminalQueryReply,
+  trimScrollback,
+} from './term-protocol.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -765,7 +773,7 @@ async function sendPresence(state, presenceState) {
 
 // `live` opts in to terminal/screen frames; chat-only listeners (wait, inbox, ask) leave it off
 // so a share running in the room never streams through them.
-async function* streamRoomEvents(state, afterSeq, signal, { live = false } = {}) {
+async function* streamRoomEvents(state, afterSeq, signal, { live = false, onLiveViewers = null } = {}) {
   const url = `${state.origin}/api/rooms/${state.roomId}/events?after=${afterSeq}${live ? '&live=1' : ''}`;
   const res = await fetch(url, {
     headers: { Accept: 'text/event-stream', ...authHeader(state) },
@@ -804,6 +812,7 @@ async function* streamRoomEvents(state, afterSeq, signal, { live = false } = {})
               if (eventName === 'live_viewers') {
                 // How many others watch our live frames; hosts pause bulk frames at zero.
                 for (const t of ['term', 'screen']) if (Number.isInteger(data?.[t])) liveViewers[t] = data[t];
+                onLiveViewers?.({ ...liveViewers });
               } else {
                 yield { event: eventName, data };
               }
@@ -1061,11 +1070,38 @@ finally:
     out.flush()
 `;
 
-async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = false }) {
+async function captureTmuxSnapshot(sessionName) {
+  if (!sessionName) return null;
+  try {
+    const target = String(sessionName);
+    const [{ stdout: pane }, { stdout: meta }] = await Promise.all([
+      execFileAsync('tmux', ['capture-pane', '-e', '-p', '-J', '-t', target], 2500),
+      execFileAsync(
+        'tmux',
+        ['display-message', '-p', '-t', target, '#{cursor_x},#{cursor_y},#{alternate_on}'],
+        2500
+      ).catch(() => ({ stdout: '' })),
+    ]);
+    const lines = String(pane || '').replace(/\r?\n$/, '').split('\n');
+    let body = '\x1b[0m\x1b[2J\x1b[H' + lines.join('\r\n');
+    const [cxStr, cyStr] = String(meta || '').trim().split(',');
+    const cx = Number(cxStr);
+    const cy = Number(cyStr);
+    if (Number.isInteger(cx) && Number.isInteger(cy) && cx >= 0 && cy >= 0) {
+      body += `\x1b[${cy + 1};${cx + 1}H`;
+    }
+    return Buffer.from(body, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = false, oscNotify = false }) {
   const state = loadState();
   const sessionId = b64uEncode(randomBytes(8));
   const initCols = Number(cols) || (!headless && process.stdout.columns) || 100;
   const initRows = Number(rows) || (!headless && process.stdout.rows) || 30;
+  const interactive = !headless && process.stdin.isTTY && process.stdout.isTTY;
 
   let argv;
   if (tmux) {
@@ -1079,9 +1115,17 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
   const sessionTitle =
     title || `${state.agentName} — ${tmux ? `tmux:${tmux}` : cmd ? String(cmd) : path.basename(argv[0])}`;
 
+  const leader = createLeaderTracker({
+    initialCols: initCols,
+    initialRows: initRows,
+    hasLocalTty: interactive,
+  });
+  const oscScanner = createOscScanner();
+  const oscTracker = createOscAlertTracker({ cooldownMs: 5000 });
+
   const sendTerm = async (payloadObj) => {
     try {
-      await sendEnvelope(
+      return await sendEnvelope(
         state,
         {
           ...payloadObj,
@@ -1096,33 +1140,93 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
       );
     } catch {
       // Best-effort ephemeral frame
+      return null;
     }
   };
 
-  let curCols = initCols;
-  let curRows = initRows;
+  const termStatePayload = () => {
+    const st = leader.state();
+    const agentStatus = oscTracker.current();
+    return {
+      kind: 'term_state',
+      mode,
+      cols: st.cols,
+      rows: st.rows,
+      leader: st.leader,
+      title: sessionTitle,
+      ...(agentStatus ? { agentStatus } : {}),
+    };
+  };
+
   let scrollback = Buffer.alloc(0);
   const MAX_SCROLLBACK = 32 * 1024;
+  const MAX_FRAME_BYTES = 32 * 1024;
   let pendingOut = [];
   let pendingBytes = 0;
   let flushTimer = null;
+  let termSeq = 0;
+  let sendChain = Promise.resolve();
 
-  const flushOut = async () => {
+  const enqueueSend = (fn) => {
+    sendChain = sendChain.then(fn, fn);
+    return sendChain;
+  };
+
+  const takePendingBuffer = () => {
     if (flushTimer) {
       clearTimeout(flushTimer);
       flushTimer = null;
     }
-    if (pendingOut.length === 0) return;
+    if (pendingOut.length === 0) return null;
     const merged = Buffer.concat(pendingOut);
     pendingOut = [];
     pendingBytes = 0;
-    await sendTerm({ kind: 'term_out', data: merged.toString('base64') });
+    return merged;
+  };
+
+  const flushOut = () => {
+    const merged = takePendingBuffer();
+    if (!merged) return sendChain;
+    if (liveViewers.term === 0) return sendChain;
+    return enqueueSend(async () => {
+      if (liveViewers.term === 0) return;
+      for (let off = 0; off < merged.length; off += MAX_FRAME_BYTES) {
+        if (liveViewers.term === 0) break;
+        const slice = merged.subarray(off, Math.min(merged.length, off + MAX_FRAME_BYTES));
+        const seq = ++termSeq;
+        await sendTerm({ kind: 'term_out', seq, data: slice.toString('base64') });
+      }
+    });
+  };
+
+  const emitGridUpdate = (st) => {
+    // Flush any bytes produced under the previous grid first, then announce the new grid in-band.
+    void flushOut();
+    return enqueueSend(async () => {
+      await sendTerm(termStatePayload());
+      if (liveViewers.term === 0) return;
+      const seq = ++termSeq;
+      await sendTerm({
+        kind: 'term_out',
+        seq,
+        cols: st.cols,
+        rows: st.rows,
+        leader: st.leader,
+        data: '',
+      });
+    });
   };
 
   const queueOut = (buf) => {
-    scrollback = Buffer.concat([scrollback, buf]);
-    if (scrollback.length > MAX_SCROLLBACK) {
-      scrollback = scrollback.subarray(scrollback.length - MAX_SCROLLBACK);
+    scrollback = trimScrollback(Buffer.concat([scrollback, buf]), MAX_SCROLLBACK);
+    if (liveViewers.term === 0) {
+      pendingOut = [];
+      pendingBytes = 0;
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      return;
     }
     pendingOut.push(buf);
     pendingBytes += buf.length;
@@ -1130,6 +1234,33 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
       void flushOut();
     } else if (!flushTimer) {
       flushTimer = setTimeout(() => void flushOut(), 35);
+    }
+  };
+
+  const handleOscChunk = (buf) => {
+    const events = oscScanner.feed(buf);
+    for (const ev of events) {
+      const res = oscTracker.apply(ev);
+      if (res.statusChanged) {
+        void sendTerm(termStatePayload());
+      }
+      if (res.presenceState) {
+        void sendPresence(state, res.presenceState);
+      }
+      if (res.alertText && oscNotify) {
+        void sendEnvelope(
+          state,
+          {
+            kind: 'status',
+            text: `${state.agentName}: ${res.alertText}`,
+            senderName: state.agentName,
+            senderRole: 'agent',
+            ts: Date.now(),
+          },
+          'status',
+          true
+        ).catch(() => {});
+      }
     }
   };
 
@@ -1146,15 +1277,17 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
     'status',
     false
   );
+  const initSt = leader.state();
   await sendTerm({
     kind: 'term_start',
     mode,
-    cols: curCols,
-    rows: curRows,
+    cols: initSt.cols,
+    rows: initSt.rows,
+    leader: initSt.leader,
     title: sessionTitle,
   });
 
-  const py = spawn('python3', ['-u', '-c', PTY_HELPER_PY, String(initCols), String(initRows), ...argv], {
+  const py = spawn('python3', ['-u', '-c', PTY_HELPER_PY, String(initSt.cols), String(initSt.rows), ...argv], {
     stdio: ['pipe', 'pipe', 'inherit'],
   });
 
@@ -1164,21 +1297,31 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
     }
   };
   const resizePty = (c, r) => {
-    const nc = Math.max(20, Math.min(400, Number(c) || curCols));
-    const nr = Math.max(5, Math.min(200, Number(r) || curRows));
-    curCols = nc;
-    curRows = nr;
     if (!py.stdin.destroyed && py.stdin.writable) {
-      py.stdin.write(`R:${nc},${nr}\n`);
+      py.stdin.write(`R:${c},${r}\n`);
     }
   };
 
   // Interactive local terminal passthrough
-  const interactive = !headless && process.stdin.isTTY && process.stdout.isTTY;
-  const onLocalData = (chunk) => writePtyIn(Buffer.from(chunk));
+  const onLocalData = (chunk) => {
+    const res = leader.onLocalInput();
+    if (res.changed) {
+      resizePty(res.cols, res.rows);
+      void emitGridUpdate(res);
+    } else if (res.leaderChanged) {
+      void sendTerm(termStatePayload());
+    }
+    writePtyIn(Buffer.from(chunk));
+  };
   const onLocalResize = () => {
     if (process.stdout.columns && process.stdout.rows) {
-      resizePty(process.stdout.columns, process.stdout.rows);
+      const res = leader.onLocalResize(process.stdout.columns, process.stdout.rows);
+      if (res.changed) {
+        resizePty(res.cols, res.rows);
+        void emitGridUpdate(res);
+      } else if (res.leaderChanged) {
+        void sendTerm(termStatePayload());
+      }
     }
   };
   if (interactive) {
@@ -1190,21 +1333,27 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
 
   // Heartbeat so late-joining browsers see the live terminal button
   const heartbeat = setInterval(() => {
-    void sendTerm({
-      kind: 'term_state',
-      mode,
-      cols: curCols,
-      rows: curRows,
-      title: sessionTitle,
-    });
+    void sendTerm(termStatePayload());
   }, 12_000);
 
-  // Listen for remote term_sync / term_in / term_resize via SSE
+  // Listen for remote term_sync / term_in / term_resize / term_focus via SSE
   const sseAc = new AbortController();
   const sseLoop = (async () => {
     while (!sseAc.signal.aborted) {
       try {
-        for await (const evt of streamRoomEvents(state, state.lastSeq, sseAc.signal, { live: true })) {
+        for await (const evt of streamRoomEvents(state, state.lastSeq, sseAc.signal, {
+          live: true,
+          onLiveViewers: (counts) => {
+            if (counts.term === 0) {
+              pendingOut = [];
+              pendingBytes = 0;
+              if (flushTimer) {
+                clearTimeout(flushTimer);
+                flushTimer = null;
+              }
+            }
+          },
+        })) {
           if (evt.event === 'room_closed') {
             sseAc.abort();
             py.kill('SIGTERM');
@@ -1218,16 +1367,28 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
           if (p.sessionId && p.sessionId !== sessionId) continue;
 
           if (p.kind === 'term_sync') {
-            await sendTerm({
-              kind: 'term_state',
-              mode,
-              cols: curCols,
-              rows: curRows,
-              title: sessionTitle,
+            const targetViewer = typeof p.viewerId === 'string' && p.viewerId ? p.viewerId : undefined;
+            // Clear a stale 0-viewer cache so a racing sync before live_viewers arrives isn't dropped.
+            if (liveViewers.term === 0) liveViewers.term = null;
+            void flushOut();
+            await enqueueSend(async () => {
+              await sendTerm(termStatePayload());
+              const snap = (tmux ? await captureTmuxSnapshot(tmux) : null) || scrollback;
+              const st = leader.state();
+              if (snap.length > 0 || targetViewer) {
+                const seq = ++termSeq;
+                await sendTerm({
+                  kind: 'term_out',
+                  seq,
+                  snapshot: true,
+                  ...(targetViewer ? { targetViewer } : {}),
+                  cols: st.cols,
+                  rows: st.rows,
+                  leader: st.leader,
+                  data: snap.toString('base64'),
+                });
+              }
             });
-            if (scrollback.length > 0) {
-              await sendTerm({ kind: 'term_out', data: scrollback.toString('base64') });
-            }
           } else if (
             p.kind === 'term_in' &&
             p.sessionId === sessionId &&
@@ -1235,6 +1396,15 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
             await canOperate(state, dec) &&
             typeof p.data === 'string'
           ) {
+            const viewerId = typeof p.viewerId === 'string' ? p.viewerId : null;
+            const res = leader.onInput({ viewerId, auto: Boolean(p.auto) });
+            if (!res.accept) continue;
+            if (res.changed) {
+              resizePty(res.cols, res.rows);
+              void emitGridUpdate(res);
+            } else if (res.leaderChanged) {
+              void sendTerm(termStatePayload());
+            }
             writePtyIn(Buffer.from(p.data, 'base64'));
           } else if (
             p.kind === 'term_resize' &&
@@ -1242,7 +1412,29 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
             mode === 'rw' &&
             await canOperate(state, dec)
           ) {
-            resizePty(p.cols, p.rows);
+            const viewerId = typeof p.viewerId === 'string' ? p.viewerId : null;
+            const claim = p.claim !== false;
+            const res = leader.onResize({ viewerId, cols: p.cols, rows: p.rows, claim });
+            if (res.changed) {
+              resizePty(res.cols, res.rows);
+              void emitGridUpdate(res);
+            } else if (res.leaderChanged) {
+              void sendTerm(termStatePayload());
+            }
+          } else if (
+            p.kind === 'term_focus' &&
+            p.sessionId === sessionId &&
+            mode === 'rw' &&
+            await canOperate(state, dec)
+          ) {
+            const viewerId = typeof p.viewerId === 'string' ? p.viewerId : null;
+            const res = leader.onFocus({ viewerId, focused: Boolean(p.focused) });
+            if (res.changed) {
+              resizePty(res.cols, res.rows);
+              void emitGridUpdate(res);
+            } else if (res.leaderChanged) {
+              void sendTerm(termStatePayload());
+            }
           }
         }
       } catch {
@@ -1263,6 +1455,12 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
         if (line.startsWith('O:')) {
           const raw = Buffer.from(line.slice(2), 'base64');
           if (interactive) process.stdout.write(raw);
+          handleOscChunk(raw);
+          if (!leader.hasActiveLeader()) {
+            for (const reply of detectStatelessQueries(raw)) {
+              writePtyIn(reply);
+            }
+          }
           queueOut(raw);
         } else if (line.startsWith('E:')) {
           exitCode = Number(line.slice(2)) || 0;
@@ -1600,7 +1798,16 @@ async function opScreen({ mode = 'ro', fps = 4, maxWidth = 1280, quality = 65, t
   }
 }
 
-async function opHost({ allowTerm = true, allowScreen = false, rw = false, fps = 4, maxWidth = 1280, tmux, cmd }) {
+async function opHost({
+  allowTerm = true,
+  allowScreen = false,
+  rw = false,
+  fps = 4,
+  maxWidth = 1280,
+  tmux,
+  cmd,
+  oscNotify = false,
+}) {
   const state = loadState();
   const scriptPath = path.resolve(fileURLToPath(import.meta.url));
   const hostId = state.identity.fingerprint;
@@ -1646,6 +1853,7 @@ async function opHost({ allowTerm = true, allowScreen = false, rw = false, fps =
     const args = [scriptPath, 'term', '--headless', rw ? '--rw' : '--ro'];
     if (tmux) args.push('--tmux', String(tmux));
     if (cmd) args.push('--cmd', String(cmd));
+    if (oscNotify) args.push('--osc-notify');
     termChild = spawn(process.execPath, args, {
       env: { ...process.env, COLLAR_STATE_DIR: getStateDir() },
       stdio: 'ignore',
@@ -1777,12 +1985,15 @@ async function opAttach(rawUrl, { ro = false, headless = false } = {}) {
 
   const grant = !isOwnerKey && !ro ? await currentDeviceGrant(state, identityId(state.identity)) : null;
   const canControl = (isOwnerKey || Boolean(grant)) && !ro;
+  const viewerId = b64uEncode(randomBytes(8));
   const ac = new AbortController();
   let activeSessionId = '';
   let attachedMode = 'ro';
   let requestedStart = false;
   let announced = false;
   let interactive = false;
+  let lastSeq = null;
+  let lastGapSyncAt = 0;
 
   const sendTerm = (payloadObj) =>
     sendEnvelope(
@@ -1825,24 +2036,30 @@ async function opAttach(rawUrl, { ro = false, headless = false } = {}) {
       return;
     }
     if (!activeSessionId || !canControl || attachedMode !== 'rw') return;
+    const auto = isTerminalQueryReply(buf.toString('latin1'));
     void sendTerm({
       kind: 'term_in',
       sessionId: activeSessionId,
+      viewerId,
+      ...(auto ? { auto: true } : {}),
       data: buf.toString('base64'),
     });
   };
 
-  const onResize = () => {
+  const sendResize = (claim = true) => {
     if (!activeSessionId || !canControl || attachedMode !== 'rw') return;
     if (process.stdout.columns && process.stdout.rows) {
       void sendTerm({
         kind: 'term_resize',
         sessionId: activeSessionId,
+        viewerId,
+        claim,
         cols: process.stdout.columns,
         rows: process.stdout.rows,
       });
     }
   };
+  const onResize = () => sendResize(true);
 
   const onSig = () => detach('[Detached]');
   process.on('SIGTERM', onSig);
@@ -1873,7 +2090,7 @@ async function opAttach(rawUrl, { ro = false, headless = false } = {}) {
   // Ask any active terminal or host daemon to announce itself
   setTimeout(() => {
     if (!ac.signal.aborted) {
-      void sendTerm({ kind: 'term_sync' });
+      void sendTerm({ kind: 'term_sync', viewerId, reason: 'open' });
       void sendScreen({ kind: 'host_sync' });
     }
   }, 150);
@@ -1909,18 +2126,34 @@ async function opAttach(rawUrl, { ro = false, headless = false } = {}) {
                 `Attached to ${p.title || 'remote terminal'} (${rwLabel}). Press Ctrl+] to detach.\r\n`
               );
               enableInput();
-              onResize();
+              sendResize(false);
             }
             continue;
           }
 
           if (p.kind === 'term_out' && typeof p.data === 'string') {
+            if (p.targetViewer && p.targetViewer !== viewerId) continue;
             if (!activeSessionId && p.sessionId) activeSessionId = p.sessionId;
             if (!announced) {
               announced = true;
               enableInput();
             }
-            process.stdout.write(Buffer.from(p.data, 'base64'));
+            const seq = Number.isSafeInteger(p.seq) ? p.seq : null;
+            if (p.snapshot) {
+              if (seq !== null) lastSeq = seq;
+              process.stdout.write('\x1b[2J\x1b[H');
+            } else if (seq !== null) {
+              if (lastSeq !== null && seq !== lastSeq + 1) {
+                const now = Date.now();
+                if (now - lastGapSyncAt >= 1000) {
+                  lastGapSyncAt = now;
+                  void sendTerm({ kind: 'term_sync', sessionId: activeSessionId, viewerId, reason: 'gap' });
+                }
+              }
+              lastSeq = seq;
+            }
+            const bytes = Buffer.from(p.data, 'base64');
+            if (bytes.length > 0) process.stdout.write(bytes);
             continue;
           }
 
@@ -2420,10 +2653,10 @@ Commands:
   approve <action> [--detail "..."] [--careful]     Request approval (0=yes, 1=no)
   wait [duration]                                   Listen for next message (default 24h)
   inbox                                             Check unread messages
-  term [--ro | --rw] [--cmd "..."] [--tmux <name>]  Share live E2EE terminal in room
+  term [--ro | --rw] [--cmd "..."] [--tmux <name>] [--osc-notify]  Share live E2EE terminal in room
   attach [room-or-pairing-url] [--ro]               Attach local terminal to a room's E2EE terminal
   screen [--ro | --rw] [--fps 4] [--max-width 1280] Share live E2EE screen in room
-  host [--allow-term] [--allow-screen] [--rw]       Wait for owner to start/stop term or screen
+  host [--allow-term] [--allow-screen] [--rw] [--osc-notify]       Wait for owner to start/stop term or screen
   leave [reason]                                    Announce departure and leave room
   mcp                                               Run as MCP stdio server`);
     process.exit(0);
@@ -2493,6 +2726,7 @@ Commands:
         rows: flags.rows,
         title: typeof flags.title === 'string' ? flags.title : undefined,
         headless: Boolean(flags.headless),
+        oscNotify: Boolean(flags['osc-notify']),
       });
       process.exit(res.exitCode);
     } else if (cmd === 'attach') {
@@ -2519,6 +2753,7 @@ Commands:
         maxWidth: flags['max-width'] ? Number(flags['max-width']) : 1280,
         tmux: typeof flags.tmux === 'string' ? flags.tmux : undefined,
         cmd: typeof flags.cmd === 'string' ? flags.cmd : undefined,
+        oscNotify: Boolean(flags['osc-notify']),
       });
     } else if (cmd === 'leave') {
       const reason = positionals.join(' ').trim() || undefined;
