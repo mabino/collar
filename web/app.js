@@ -32,6 +32,15 @@ const STORED_MAX_SKEW_MS = 10 * 60_000;
 // answer host_sync at once, so a connecting tab never waits for a beat.
 const HOST_STALE_MS = 150_000;
 
+// Matches automatic terminal query replies emitted by xterm.js (DA1/2/3, DSR/CPR, DECRPM,
+// XTVERSION, OSC color replies, mode 2048) so hosts only accept them from the active leader.
+const TERM_QUERY_REPLY_RE =
+  /^(?:\x1b\[\?[0-9;]*c|\x1b\[>[0-9;]*c|\x1bP!\|[0-9A-Fa-f]*\x1b\\|\x1b\[[0-9]+;[0-9]+R|\x1b\[[0-9;]*n|\x1b\[\??[0-9;]+\$y|\x1bP>\|[^\x1b\x07]*(?:\x1b\\|\x07)|\x1b\](?:1[012]|4;[0-9]+);(?:rgb:)?[^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[48;[0-9;]+t)+$/;
+
+function isTerminalQueryReply(str) {
+  return typeof str === 'string' && str.length > 0 && TERM_QUERY_REPLY_RE.test(str);
+}
+
 // Screen formats this browser can show, sent with every screen_sync. Hosts stream H.264 only when
 // every viewer lists it, and fall back to JPEG frames otherwise.
 let screenFormats = ['jpeg'];
@@ -952,8 +961,16 @@ async function initRoomView(roomId) {
     updateLiveWatch();
     // Back in view: frames were skipped while hidden, so ask the hosts for a fresh picture.
     if (document.visibilityState === 'visible' && liveWatchSent && liveWatchSent !== wasWatching) {
-      if (state.openTermId) { const t = state.terminals.get(state.openTermId); if (t) void sendTermFrame({ kind: 'term_sync', sessionId: t.sessionId }); }
+      if (state.openTermId) {
+        const t = state.terminals.get(state.openTermId);
+        if (t) void sendTermFrame({ kind: 'term_sync', sessionId: t.sessionId, ...(t.viewerId ? { viewerId: t.viewerId } : {}), reason: 'reconnect' });
+      }
       if (state.openScreenId) void sendScreenFrame({ kind: 'screen_sync', sessionId: state.openScreenId, formats: screenFormats });
+    } else if (document.visibilityState === 'hidden' && state.openTermId) {
+      const t = state.terminals.get(state.openTermId);
+      if (t && t.viewerId && canControlSession(t) && t.mode === 'rw') {
+        void sendTermFrame({ kind: 'term_focus', sessionId: t.sessionId, viewerId: t.viewerId, focused: false });
+      }
     }
     if (document.visibilityState === 'visible') void refreshAccess();
   });
@@ -1173,10 +1190,42 @@ async function initRoomView(roomId) {
     }
   }
 
+  function formatAgentStatus(st) {
+    if (!st || typeof st !== 'object' || !st.state) return null;
+    const stateName = String(st.state);
+    const kind = st.kind ? String(st.kind) : '';
+    const pct = Number.isInteger(st.progress) ? ` ${st.progress}%` : '';
+    let label = stateName;
+    if (stateName === 'working') label = `Working${pct}`;
+    else if (stateName === 'blocked') label = kind ? `Blocked (${kind})` : 'Blocked';
+    else if (stateName === 'error') label = 'Error';
+    else if (stateName === 'done') label = 'Done';
+    else if (stateName === 'idle') label = 'Idle';
+    const detail = [st.app, st.title, st.msg].filter(Boolean).join(' — ');
+    return { state: stateName, label, detail };
+  }
+
   function updateTerminalButton() {
     try { renderMenuIfChanged(); } catch { /* menu not built yet */ }
-    setSessionButton(document.getElementById('open-term-btn'), 'term',
-      getActiveTerminals(), canOperate() ? getLiveHosts('term') : []);
+    const activeTerms = getActiveTerminals();
+    const termBtn = document.getElementById('open-term-btn');
+    setSessionButton(termBtn, 'term',
+      activeTerms, canOperate() ? getLiveHosts('term') : []);
+    if (termBtn) {
+      const priority = ['blocked', 'error', 'working', 'done', 'idle'];
+      let picked = null;
+      for (const p of priority) {
+        const hit = activeTerms.find((x) => x.agentStatus?.state === p);
+        if (hit) { picked = formatAgentStatus(hit.agentStatus); break; }
+      }
+      if (picked) {
+        termBtn.dataset.agentStatus = picked.state;
+        const suffix = picked.detail ? ` — ${picked.label}: ${picked.detail}` : ` — ${picked.label}`;
+        termBtn.title = (termBtn.title || 'Terminal') + suffix;
+      } else {
+        delete termBtn.dataset.agentStatus;
+      }
+    }
     setSessionButton(document.getElementById('open-screen-btn'), 'screen',
       getActiveScreens(), canOperate() ? getLiveHosts('screen') : []);
   }
@@ -1199,6 +1248,35 @@ async function initRoomView(roomId) {
     if (changed) updateTerminalButton();
   }
 
+  function updateOpenTermHeader(t) {
+    if (!t || !t.open || state.openTermId !== t.sessionId) return;
+    const statusEl = document.getElementById('term-agent-status');
+    if (statusEl) {
+      const fmt = formatAgentStatus(t.agentStatus);
+      if (fmt) {
+        statusEl.textContent = fmt.label;
+        statusEl.title = fmt.detail || fmt.label;
+        statusEl.dataset.state = fmt.state;
+        statusEl.classList.remove('hidden');
+      } else {
+        statusEl.textContent = '';
+        statusEl.title = '';
+        delete statusEl.dataset.state;
+        statusEl.classList.add('hidden');
+      }
+    }
+    const gridEl = document.getElementById('term-grid-meta');
+    if (gridEl) {
+      gridEl.textContent = `${t.cols || 100}×${t.rows || 30}`;
+    }
+    const fitBtn = document.getElementById('term-claim-fit-btn');
+    if (fitBtn) {
+      const canControl = Boolean(canControlSession(t) && t.mode === 'rw' && t.active);
+      const following = Boolean(canControl && t.leader && t.viewerId && t.leader !== t.viewerId);
+      fitBtn.classList.toggle('hidden', !following);
+    }
+  }
+
   function closeTerminalDrawer() {
     const overlay = document.getElementById('term-overlay');
     if (overlay) {
@@ -1207,7 +1285,15 @@ async function initRoomView(roomId) {
     }
     const t = state.openTermId ? state.terminals.get(state.openTermId) : null;
     if (t) {
+      if (t.viewerId && canControlSession(t) && t.mode === 'rw' && t.active) {
+        void sendTermFrame({ kind: 'term_focus', sessionId: t.sessionId, viewerId: t.viewerId, focused: false });
+      }
       t.open = false;
+      t.viewerId = null;
+      if (t.resizeTimer) {
+        clearTimeout(t.resizeTimer);
+        t.resizeTimer = null;
+      }
       if (t.resizeObs) {
         t.resizeObs.disconnect();
         t.resizeObs = null;
@@ -1229,6 +1315,9 @@ async function initRoomView(roomId) {
     state.openTermId = t.sessionId;
     // Output stops while the drawer is closed, so start clean and let term_sync repaint it.
     t.chunks = [];
+    t.viewerId = randomB64u(8);
+    t.lastSeq = null;
+    t.lastGapSyncAt = 0;
     updateLiveWatch();
     const hostEntry = t.hostId ? state.hosts.get(t.hostId) : null;
     const canControl = Boolean(canControlSession(t) && t.mode === 'rw' && t.active);
@@ -1244,8 +1333,11 @@ async function initRoomView(roomId) {
             <span class="dot ${t.active ? 'listening' : ''}"></span>
             <span class="label">${escapeHtml(t.title || 'Shared Terminal')}</span>
             <span class="badge ${canControl ? 'badge-warn' : ''}">${canControl ? 'Interactive' : 'Read-only'}</span>
+            <span class="badge term-agent-status hidden" id="term-agent-status"></span>
+            <span class="term-grid-meta" id="term-grid-meta">${t.cols || 100}×${t.rows || 30}</span>
           </div>
           <div style="display:flex;align-items:center;gap:6px;">
+            ${canControl ? '<button class="btn btn-secondary hidden" id="term-claim-fit-btn" style="padding:4px 8px;font-size:11px;" title="Resize the shared terminal to fit this screen">Fit here</button>' : ''}
             ${hostManaged ? '<button class="btn btn-danger" id="stop-host-term-btn" style="padding:5px 10px;font-size:12px;">Stop Term</button>' : ''}
             ${FULLSCREEN_BTN_HTML}
             <button class="icon-btn" id="close-term-btn" aria-label="Close terminal">✕</button>
@@ -1286,9 +1378,12 @@ async function initRoomView(roomId) {
     const TermCtor = window.Terminal;
     const FitCtor = window.FitAddon?.FitAddon;
     t.open = true;
+    updateOpenTermHeader(t);
 
     if (TermCtor && viewport) {
       const term = new TermCtor({
+        cols: t.cols || 100,
+        rows: t.rows || 30,
         cursorBlink: canControl,
         disableStdin: !canControl,
         convertEol: false,
@@ -1303,61 +1398,81 @@ async function initRoomView(roomId) {
       const fitAddon = FitCtor ? new FitCtor() : null;
       if (fitAddon) term.loadAddon(fitAddon);
       term.open(viewport);
-      if (fitAddon) {
-        try {
-          fitAddon.fit();
-        } catch {
-          // ignore initial fit error
-        }
-      }
       t.xterm = term;
       t.fitAddon = fitAddon;
+
+      const proposeSize = () => {
+        if (!fitAddon || !t.xterm) return null;
+        try {
+          const dims = fitAddon.proposeDimensions();
+          if (dims && dims.cols >= 20 && dims.rows >= 5) return dims;
+        } catch {
+          // ignore
+        }
+        return null;
+      };
 
       for (const chunk of t.chunks) {
         term.write(chunk);
       }
 
-      if (!canControl && fitAddon) {
-        const ro = new ResizeObserver(() => {
-          try {
-            if (t.xterm) fitAddon.fit();
-          } catch {
-            // ignore
-          }
-        });
-        ro.observe(viewport);
-        t.resizeObs = ro;
-      }
-
       if (canControl) {
         const encoder = new TextEncoder();
         term.onData((data) => {
+          const auto = isTerminalQueryReply(data);
           void sendTermFrame({
             kind: 'term_in',
             sessionId: t.sessionId,
+            viewerId: t.viewerId,
+            ...(auto ? { auto: true } : {}),
             data: bytesToB64(encoder.encode(data)),
           });
         });
 
-        const sendSize = () => {
-          if (!fitAddon || !t.xterm) return;
-          try {
-            fitAddon.fit();
-            void sendTermFrame({
-              kind: 'term_resize',
-              sessionId: t.sessionId,
-              cols: term.cols,
-              rows: term.rows,
-            });
-          } catch {
-            // ignore
+        const sendSize = (claim = false) => {
+          const dims = proposeSize();
+          if (!dims || !t.viewerId) return;
+          if (claim && t.xterm && (t.xterm.cols !== dims.cols || t.xterm.rows !== dims.rows)) {
+            try { t.xterm.resize(dims.cols, dims.rows); } catch { /* ignore */ }
           }
+          void sendTermFrame({
+            kind: 'term_resize',
+            sessionId: t.sessionId,
+            viewerId: t.viewerId,
+            claim,
+            cols: dims.cols,
+            rows: dims.rows,
+          });
         };
 
-        const ro = new ResizeObserver(() => sendSize());
+        const ro = new ResizeObserver(() => {
+          if (t.resizeTimer) clearTimeout(t.resizeTimer);
+          t.resizeTimer = setTimeout(() => {
+            t.resizeTimer = null;
+            const isLeader = !t.leader || t.leader === t.viewerId;
+            sendSize(isLeader);
+          }, 80);
+        });
         ro.observe(viewport);
         t.resizeObs = ro;
-        sendSize();
+        // Passive initial resize: adopts our viewport when nobody leads, follows without thrashing otherwise.
+        sendSize(false);
+
+        document.getElementById('term-claim-fit-btn')?.addEventListener('click', () => {
+          sendSize(true);
+          term.focus();
+        });
+
+        term.textarea?.addEventListener('focus', () => {
+          if (t.open && t.viewerId) {
+            void sendTermFrame({ kind: 'term_focus', sessionId: t.sessionId, viewerId: t.viewerId, focused: true });
+          }
+        });
+        term.textarea?.addEventListener('blur', () => {
+          if (t.open && t.viewerId) {
+            void sendTermFrame({ kind: 'term_focus', sessionId: t.sessionId, viewerId: t.viewerId, focused: false });
+          }
+        });
         term.focus();
 
         const keyMap = {
@@ -1379,6 +1494,7 @@ async function initRoomView(roomId) {
               void sendTermFrame({
                 kind: 'term_in',
                 sessionId: t.sessionId,
+                viewerId: t.viewerId,
                 data: bytesToB64(encoder.encode(seq)),
               });
             }
@@ -1390,7 +1506,19 @@ async function initRoomView(roomId) {
       viewport.innerHTML = '<pre style="color:#e2e8f0;margin:0;white-space:pre-wrap;font-size:12px;">Terminal renderer loading...</pre>';
     }
 
-    void sendTermFrame({ kind: 'term_sync', sessionId: t.sessionId });
+    void sendTermFrame({ kind: 'term_sync', sessionId: t.sessionId, viewerId: t.viewerId, reason: 'open' });
+  }
+
+  function requestTermGapSync(t) {
+    const now = Date.now();
+    if (now - (t.lastGapSyncAt || 0) < 1000) return;
+    t.lastGapSyncAt = now;
+    void sendTermFrame({
+      kind: 'term_sync',
+      sessionId: t.sessionId,
+      ...(t.viewerId ? { viewerId: t.viewerId } : {}),
+      reason: 'gap',
+    });
   }
 
   function handleTermFrame(dec) {
@@ -1409,11 +1537,17 @@ async function initRoomView(roomId) {
           title: payload.title || `${payload.senderName || 'Agent'} terminal`,
           cols: payload.cols || 100,
           rows: payload.rows || 30,
+          leader: payload.leader ?? null,
+          agentStatus: payload.agentStatus ?? null,
           active: true,
           open: false,
+          viewerId: null,
+          lastSeq: null,
+          lastGapSyncAt: 0,
           xterm: null,
           fitAddon: null,
           resizeObs: null,
+          resizeTimer: null,
           chunks: [],
         };
         state.terminals.set(sid, t);
@@ -1421,8 +1555,23 @@ async function initRoomView(roomId) {
       t.deviceAccess = payload.deviceAccess === true;
       t.mode = payload.mode || t.mode;
       t.title = payload.title || t.title;
+      if (Number.isInteger(payload.cols) && Number.isInteger(payload.rows)) {
+        const sizeChanged = payload.cols !== t.cols || payload.rows !== t.rows;
+        t.cols = payload.cols;
+        t.rows = payload.rows;
+        if (sizeChanged && t.open && t.xterm) {
+          try { t.xterm.resize(t.cols, t.rows); } catch { /* ignore */ }
+        }
+      }
+      if ('leader' in payload) t.leader = payload.leader ?? null;
+      if ('agentStatus' in payload) {
+        t.agentStatus = payload.agentStatus && payload.agentStatus.state !== 'clear' ? payload.agentStatus : null;
+      } else if (payload.kind === 'term_state' && t.agentStatus && payload.agentStatus === undefined) {
+        t.agentStatus = null;
+      }
       t.active = true;
       updateTerminalButton();
+      updateOpenTermHeader(t);
       if (state.pendingOpenTermHost && (state.pendingOpenTermHost === '*' || state.pendingOpenTermHost === senderFingerprint)) {
         state.pendingOpenTermHost = null;
         openTerminalDrawer(sid);
@@ -1440,20 +1589,60 @@ async function initRoomView(roomId) {
           title: `${payload.senderName || 'Agent'} terminal`,
           cols: 100,
           rows: 30,
+          leader: null,
+          agentStatus: null,
           active: true,
           open: false,
+          viewerId: null,
+          lastSeq: null,
+          lastGapSyncAt: 0,
           xterm: null,
           fitAddon: null,
           resizeObs: null,
+          resizeTimer: null,
           chunks: [],
         };
         state.terminals.set(sid, t);
         updateTerminalButton();
       }
+      if (payload.targetViewer && payload.targetViewer !== t.viewerId) return;
+
+      // Apply in-band grid / leader change before writing subsequent bytes.
+      let headerDirty = false;
+      if (Number.isInteger(payload.cols) && Number.isInteger(payload.rows)) {
+        if (payload.cols !== t.cols || payload.rows !== t.rows) {
+          t.cols = payload.cols;
+          t.rows = payload.rows;
+          headerDirty = true;
+          if (t.open && t.xterm) {
+            try { t.xterm.resize(t.cols, t.rows); } catch { /* ignore */ }
+          }
+        }
+      }
+      if ('leader' in payload && payload.leader !== t.leader) {
+        t.leader = payload.leader ?? null;
+        headerDirty = true;
+      }
+      if (headerDirty) updateOpenTermHeader(t);
+
+      const seq = Number.isSafeInteger(payload.seq) ? payload.seq : null;
+      if (payload.snapshot === true) {
+        t.chunks = [];
+        if (t.open && t.xterm) t.xterm.reset();
+        if (seq !== null) t.lastSeq = seq;
+      } else if (seq !== null) {
+        if (t.lastSeq !== null && seq !== t.lastSeq + 1) {
+          requestTermGapSync(t);
+        }
+        t.lastSeq = seq;
+      }
+
       const bytes = payload.bin instanceof Uint8Array ? payload.bin : b64ToBytes(payload.data);
-      t.chunks.push(bytes);
-      if (t.chunks.length > 200) t.chunks.splice(0, t.chunks.length - 200);
-      if (t.open && t.xterm) t.xterm.write(bytes);
+      if (bytes.length > 0) {
+        t.chunks.push(bytes);
+        if (t.chunks.length > 200) t.chunks.splice(0, t.chunks.length - 200);
+        if (t.open && t.xterm) t.xterm.write(bytes);
+      }
       return;
     }
 
@@ -1461,7 +1650,9 @@ async function initRoomView(roomId) {
       const t = state.terminals.get(sid);
       if (t) {
         t.active = false;
+        t.agentStatus = null;
         updateTerminalButton();
+        updateOpenTermHeader(t);
         if (t.open && t.xterm) {
           t.xterm.write('\r\n\x1b[33m[Shared terminal ended]\x1b[0m\r\n');
         }
@@ -3669,7 +3860,11 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       }
       // Ask any active shared terminal, screen, or host daemon to announce its state
       try {
-        await sendTermFrame({ kind: 'term_sync' });
+        const openT = state.openTermId ? state.terminals.get(state.openTermId) : null;
+        await sendTermFrame({
+          kind: 'term_sync',
+          ...(openT ? { sessionId: openT.sessionId, ...(openT.viewerId ? { viewerId: openT.viewerId } : {}), reason: 'reconnect' } : {}),
+        });
         await sendScreenFrame({ kind: 'host_sync' });
         // Agents answer with their presence, so they no longer need a frequent heartbeat.
         await sendEphemeralFrame('presence', { kind: 'presence_sync' });

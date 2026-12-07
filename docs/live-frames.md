@@ -47,11 +47,37 @@ and then sign its own live frames with that key alone (`senderPubKey` = live key
   the member's own keys — they never trust the relay's word for the binding — and accept
   live-key frames only for host kinds: `term_start|state|out|end`,
   `screen_start|state|frame|error|end`.
-- Chat, control, approvals and **all remote input** (`term_in`, `term_resize`, `screen_input`,
+- Chat, control, approvals and **all remote input** (`term_in`, `term_resize`, `term_focus`, `screen_input`,
   `*_sync`) always carry the full hybrid signature; hosts never accept live-key input.
 
 Trade-off: a live frame's authenticity rests on Ed25519 under a key that lives at most 24 h,
 while the binding of that key to the member stays post-quantum.
+
+## Terminal frames (`term_out`, sync, sizing, and OSC status)
+
+- **Sequencing & recovery.** Hosts serialize `term_out` uploads with a monotonic `seq` per session and
+  pause bulk uploads while `live_viewers.term === 0`. A viewer that sees a `seq` gap requests a
+  rate-limited `term_sync { sessionId, viewerId, reason: "gap" }` (at most once per second).
+- **Targeted snapshots.** `term_sync` carries an ephemeral `viewerId`. Hosts reply with a `term_out`
+  carrying `snapshot: true`, `targetViewer`, `seq`, `cols`, `rows`, and `leader`. Other open viewers
+  ignore frames addressed to another `viewerId`; the requesting viewer resets its terminal before
+  applying the snapshot. When `--tmux` is active, `collar.mjs` captures an authoritative pane
+  snapshot via `tmux capture-pane -e -p -J`; raw PTY hosts trim scrollback on valid UTF-8 and
+  escape-sequence boundaries.
+- **Ordered size leadership.** Hosts track a single active size leader (`leader`) and each viewer's
+  preferred dimensions. Passive opens/reconnects send `term_resize { claim: false }`, which adopts
+  the viewer's viewport only when nobody else leads or the leader is idle/unfocused. Active input,
+  `term_focus { focused: true }`, or `term_resize { claim: true }` claims leadership; the host flushes
+  prior output, resizes the PTY, and emits `{ cols, rows, leader }` in-band on `term_out` so all
+  viewers (including read-only viewers) apply the grid change at the exact byte boundary.
+- **Automatic query reply isolation.** Viewers tag automatic xterm/terminal probe replies (`DA1`,
+  `DA2`, `CPR`, `DECRPM`, `XTVERSION`, `OSC 10/11/12`) with `auto: true` on `term_in`. Hosts accept
+  `auto: true` only from the current leader (never transferring leadership) and answer stateless
+  `DA1`/`DA2`/`DSR 5n` probes directly when no leader is attached.
+- **Passive OSC status.** Hosts scan PTY output for OSC 7501 (`state`, `kind`, `progress`, `app`,
+  base64 `title`/`msg`) plus OSC 9 / OSC 777 notifications and include the root `agentStatus` in
+  `term_state`. Web Push for terminal alerts is strictly opt-in (`--osc-notify` in `collar.mjs`,
+  per-room **Terminal Alerts** in Leash).
 
 ## Screen video (H.264)
 
