@@ -908,7 +908,12 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         if (subPath === '/device-access' && (method === 'GET' || method === 'POST')) {
           const room = db.getRoom(roomId);
           if (!room || room.closed_at !== null) return sendJson(res, 404, { error: 'Room unavailable' });
-          if (method === 'GET') return sendJson(res, 200, readDeviceAccess(db, room, url.searchParams.get('subject')));
+          if (method === 'GET') {
+            if (accessMode(room) === 'invite' && !isMember(db, room, authenticate(db, room, req, url))) {
+              return sendJson(res, 403, { error: 'Invite required' });
+            }
+            return sendJson(res, 200, readDeviceAccess(db, room, url.searchParams.get('subject')));
+          }
           const body = await readJsonBody(req);
           const fresh = db.getRoom(roomId);
           if (!fresh || fresh.closed_at !== null) return sendJson(res, 410, { error: 'Room closed' });

@@ -132,6 +132,8 @@ export function clampGrid(cols, rows, fallbackCols = 100, fallbackRows = 30) {
 
 /**
  * Tracks active terminal size/control leader across local TTY and remote viewers.
+ * Leadership is bound to `(senderId, viewerId)` internally so one operator cannot spoof
+ * another operator's `viewerId` observed in `term_state.leader`.
  */
 export function createLeaderTracker({
   initialCols = 100,
@@ -142,11 +144,19 @@ export function createLeaderTracker({
   const init = clampGrid(initialCols, initialRows);
   let cols = init.cols;
   let rows = init.rows;
-  let leaderId = hasLocalTty ? 'local' : null;
+  let leaderKey = hasLocalTty ? 'local:local' : null;
+  let leaderViewerId = hasLocalTty ? 'local' : null;
   let leaderFocused = Boolean(hasLocalTty);
   let leaderActiveAt = hasLocalTty ? Date.now() : 0;
   const preferredSizes = new Map();
-  if (hasLocalTty) preferredSizes.set('local', { cols, rows });
+  if (hasLocalTty) preferredSizes.set('local:local', { cols, rows });
+
+  function compositeKey(senderId, viewerId) {
+    const vid = typeof viewerId === 'string' && viewerId.length > 0 ? viewerId : null;
+    if (!vid) return null;
+    const sid = typeof senderId === 'string' && senderId.length > 0 ? senderId : '';
+    return `${sid}:${vid}`;
+  }
 
   function applyGrid(nextCols, nextRows) {
     if (nextCols === cols && nextRows === rows) return false;
@@ -156,35 +166,38 @@ export function createLeaderTracker({
   }
 
   function leaderIsStale(now) {
-    if (!leaderId) return true;
+    if (!leaderKey) return true;
     if (!leaderFocused) return true;
     return now - leaderActiveAt > idleTimeoutMs;
   }
 
   return {
     state() {
-      return { cols, rows, leader: leaderId };
+      return { cols, rows, leader: leaderViewerId };
     },
 
     hasActiveLeader(now = Date.now()) {
-      return Boolean(leaderId && !leaderIsStale(now));
+      return Boolean(leaderKey && !leaderIsStale(now));
     },
 
-    onResize({ viewerId = null, cols: rawCols, rows: rawRows, claim = true, now = Date.now() }) {
+    onResize({ senderId = null, viewerId = null, cols: rawCols, rows: rawRows, claim = true, now = Date.now() }) {
       const next = clampGrid(rawCols, rawRows, cols, rows);
       const vid = typeof viewerId === 'string' && viewerId.length > 0 ? viewerId : null;
-      if (vid) preferredSizes.set(vid, next);
+      const key = compositeKey(senderId, vid);
+      if (key) preferredSizes.set(key, next);
 
-      const prevLeader = leaderId;
+      const prevKey = leaderKey;
       let changed = false;
 
-      if (claim || (vid && vid === leaderId) || leaderIsStale(now)) {
-        if (vid) {
-          leaderId = vid;
+      if (claim || (key && key === leaderKey) || leaderIsStale(now)) {
+        if (key) {
+          leaderKey = key;
+          leaderViewerId = vid;
           leaderFocused = true;
           leaderActiveAt = now;
         } else if (claim) {
-          leaderId = null;
+          leaderKey = null;
+          leaderViewerId = null;
           leaderFocused = false;
         }
         changed = applyGrid(next.cols, next.rows);
@@ -192,71 +205,101 @@ export function createLeaderTracker({
 
       return {
         changed,
-        leaderChanged: leaderId !== prevLeader,
+        leaderChanged: leaderKey !== prevKey,
         cols,
         rows,
-        leader: leaderId,
+        leader: leaderViewerId,
       };
     },
 
-    onFocus({ viewerId = null, focused = false, now = Date.now() }) {
+    onFocus({ senderId = null, viewerId = null, focused = false, now = Date.now() }) {
       const vid = typeof viewerId === 'string' && viewerId.length > 0 ? viewerId : null;
-      const prevLeader = leaderId;
+      const key = compositeKey(senderId, vid);
+      const prevKey = leaderKey;
       let changed = false;
 
-      if (focused && vid) {
-        leaderId = vid;
+      if (focused && key) {
+        leaderKey = key;
+        leaderViewerId = vid;
         leaderFocused = true;
         leaderActiveAt = now;
-        const pref = preferredSizes.get(vid);
+        const pref = preferredSizes.get(key);
         if (pref) changed = applyGrid(pref.cols, pref.rows);
-      } else if (!focused && vid && vid === leaderId) {
+      } else if (!focused && key && key === leaderKey) {
         leaderFocused = false;
       }
 
       return {
         changed,
-        leaderChanged: leaderId !== prevLeader,
+        leaderChanged: leaderKey !== prevKey,
         cols,
         rows,
-        leader: leaderId,
+        leader: leaderViewerId,
       };
     },
 
-    onInput({ viewerId = null, auto = false, now = Date.now() }) {
+    onInput({ senderId = null, viewerId = null, auto = false, now = Date.now() }) {
       const vid = typeof viewerId === 'string' && viewerId.length > 0 ? viewerId : null;
+      const key = compositeKey(senderId, vid);
       if (auto) {
         // Automatic terminal query replies only pass through from the active leader
-        // (or when no leader is claimed yet) and never transfer leadership.
-        const accept = !leaderId || (vid !== null && vid === leaderId);
-        return { accept, changed: false, leaderChanged: false, cols, rows, leader: leaderId };
+        // (matching both senderId and viewerId) and never transfer leadership.
+        const accept = !leaderKey || (key !== null && key === leaderKey);
+        return { accept, changed: false, leaderChanged: false, cols, rows, leader: leaderViewerId };
       }
 
-      const prevLeader = leaderId;
+      const prevKey = leaderKey;
       let changed = false;
-      if (vid) {
-        leaderId = vid;
+      if (key) {
+        leaderKey = key;
+        leaderViewerId = vid;
         leaderFocused = true;
         leaderActiveAt = now;
-        const pref = preferredSizes.get(vid);
+        const pref = preferredSizes.get(key);
         if (pref) changed = applyGrid(pref.cols, pref.rows);
       }
       return {
         accept: true,
         changed,
-        leaderChanged: leaderId !== prevLeader,
+        leaderChanged: leaderKey !== prevKey,
         cols,
         rows,
-        leader: leaderId,
+        leader: leaderViewerId,
       };
     },
 
     onLocalInput(now = Date.now()) {
-      return this.onInput({ viewerId: 'local', auto: false, now });
+      return this.onInput({ senderId: 'local', viewerId: 'local', auto: false, now });
     },
 
     onLocalResize(rawCols, rawRows, now = Date.now()) {
-      return this.onResize({ viewerId: 'local', cols: rawCols, rows: rawRows, claim: true, now });
+      return this.onResize({ senderId: 'local', viewerId: 'local', cols: rawCols, rows: rawRows, claim: true, now });
+    },
+  };
+}
+
+/**
+ * Per-sender and global rate limiter for `term_sync` snapshot requests so a noisy or
+ * read-only member cannot flood snapshot uploads or `tmux` subprocesses.
+ */
+export function createSyncRateLimiter({ perSenderMs = 1000, globalWindowMs = 1000, maxGlobal = 2 } = {}) {
+  const lastBySender = new Map();
+  let recentGlobal = [];
+
+  return {
+    allow(senderId, now = Date.now()) {
+      const key = typeof senderId === 'string' && senderId ? senderId : '_anon';
+      const prev = lastBySender.get(key);
+      if (prev !== undefined && now - prev < perSenderMs) return false;
+      recentGlobal = recentGlobal.filter((t) => now - t < globalWindowMs);
+      if (recentGlobal.length >= maxGlobal) return false;
+      lastBySender.set(key, now);
+      if (lastBySender.size > 256) {
+        const oldest = lastBySender.keys().next().value;
+        if (oldest !== undefined) lastBySender.delete(oldest);
+      }
+      recentGlobal.push(now);
+      return true;
     },
   };
 }
@@ -409,16 +452,28 @@ export function createOscScanner({ maxSeqBytes = DEFAULT_MAX_OSC_BYTES } = {}) {
 }
 
 /**
- * Tracks root OSC 7501 status and deduplicates/rate-limits opt-in alert notifications.
+ * Tracks root OSC 7501 status and deduplicates/rate-limits opt-in alert notifications
+ * with both per-key deduplication and a global push cooldown so untrusted PTY output
+ * cannot bypass throttling by varying message text.
  */
-export function createOscAlertTracker({ cooldownMs = 5000 } = {}) {
+export function createOscAlertTracker({ cooldownMs = 5000, globalCooldownMs = 15_000 } = {}) {
   let agentStatus = null;
   let lastAlertKey = '';
   let lastAlertAt = 0;
+  let lastGlobalAlertAt = -Infinity;
 
   function formatAlert(prefix, title, msg) {
     const parts = [title, msg].filter(Boolean).join(': ');
     return parts ? `${prefix} — ${parts}` : prefix;
+  }
+
+  function tryEmitAlert(alertKey, candidate, now) {
+    if (now - lastGlobalAlertAt < globalCooldownMs) return null;
+    if (alertKey === lastAlertKey && now - lastAlertAt < cooldownMs) return null;
+    lastAlertKey = alertKey;
+    lastAlertAt = now;
+    lastGlobalAlertAt = now;
+    return candidate;
   }
 
   return {
@@ -430,7 +485,6 @@ export function createOscAlertTracker({ cooldownMs = 5000 } = {}) {
       let statusChanged = false;
       let presenceState = null;
       let alertText = null;
-      let alertKey = '';
 
       if (event.type === 'status') {
         // Track root records only for the session badge; ignore child records (non-empty id).
@@ -470,25 +524,17 @@ export function createOscAlertTracker({ cooldownMs = 5000 } = {}) {
           }
           if ((next.state === 'blocked' || next.state === 'error') && (prevState !== next.state || statusChanged)) {
             const label = next.state === 'blocked'
-              ? `Terminal needs attention${next.kind ? ` (${next.kind})` : ''}`
-              : 'Terminal reported an error';
+              ? `[terminal] Needs attention${next.kind ? ` (${next.kind})` : ''}`
+              : '[terminal] Reported an error';
             const candidate = formatAlert(label, next.title || next.app, next.msg);
-            alertKey = `7501:${next.state}:${next.kind || ''}:${next.title || ''}:${next.msg || ''}`;
-            if (alertKey !== lastAlertKey || now - lastAlertAt >= cooldownMs) {
-              alertText = candidate;
-              lastAlertKey = alertKey;
-              lastAlertAt = now;
-            }
+            const alertKey = `7501:${next.state}:${next.kind || ''}:${next.title || ''}:${next.msg || ''}`;
+            alertText = tryEmitAlert(alertKey, candidate, now);
           }
         }
       } else if (event.type === 'notify') {
-        const candidate = formatAlert('Terminal alert', event.title, event.msg);
-        alertKey = `osc:${event.title}:${event.msg}`;
-        if (alertKey !== lastAlertKey || now - lastAlertAt >= cooldownMs) {
-          alertText = candidate;
-          lastAlertKey = alertKey;
-          lastAlertAt = now;
-        }
+        const candidate = formatAlert('[terminal] Alert', event.title, event.msg);
+        const alertKey = `osc:${event.title}:${event.msg}`;
+        alertText = tryEmitAlert(alertKey, candidate, now);
       }
 
       return { statusChanged, agentStatus, presenceState, alertText };

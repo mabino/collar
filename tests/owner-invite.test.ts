@@ -77,7 +77,12 @@ for (const v2 of [false, true]) {
       ['collar-access-v1', id, subject, rev, Date.now() - 10, 0, role, wc.randomB64u(16)];
     const postGrant = (grant: unknown) => postJson(api('/device-access'), grant).then((r) => r.status);
     const list = async (identity: typeof first) => fetch(api('/access'), { headers: { 'X-Collar-Auth': await wc.authToken(identity, id) } });
-    const record = (subject: string) => fetch(api('/device-access?subject=' + subject)).then((r) => r.json()).then((r) => r.records[0]);
+    const record = async (subject: string) =>
+      fetch(api('/device-access?subject=' + subject), {
+        headers: { 'X-Collar-Auth': await wc.authToken(owner, id) },
+      })
+        .then((r) => r.json())
+        .then((r) => r.records[0]);
     const firstId = wc.identityId(first);
     const secondId = wc.identityId(second);
     const opId = wc.identityId(operator);
