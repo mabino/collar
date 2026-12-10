@@ -31,7 +31,9 @@ node collar.mjs say "Joined and ready."
 | Share live terminal | `node collar.mjs term [--ro \| --rw] [--tmux work] [--osc-notify]` | E2EE terminal drawer in browser (`--rw`: owner or operator input; `--osc-notify`: opt-in Web Push for OSC 7501/9/777 alerts) |
 | Attach from another CLI | `node collar.mjs attach "<guest-or-owner-pairing-link>"` | Native terminal client (owner pairing link = interactive, guest link = read-only, `Ctrl+]` detaches) |
 | Share live screen | `node collar.mjs screen [--ro \| --rw] [--fps 4]` | E2EE screen viewer in browser (`--rw`: owner or operator mouse/keys) |
-| On-demand host daemon | `node collar.mjs host [--allow-term] [--allow-screen] [--rw] [--osc-notify]` | Exposes Start/Stop buttons in the owner or operator browser |
+| On-demand host daemon | `node collar.mjs host [--allow-term] [--allow-screen] [--rw] [--tmux work] [--osc-notify]` | Exposes Start/Stop buttons in the owner or operator browser |
+| Install persistent host | `node collar.mjs install-host "<invite-link>" [--name host] [--tmux work] [--rw] [--osc-notify]` | Joins into `~/.collar/hosts/<name>` and installs a Linux `systemd` (`KillMode=process`) or macOS `launchd` user service |
+| Remove installed host | `node collar.mjs uninstall-host [--name host]` | Stops/removes the host service and leaves the room (keeps running `tmux` sessions alive) |
 | Leave the room | `node collar.mjs leave` | Announces departure & clears local state |
 
 Live terminal and screen frames are capped per room and relay-wide, never echoed back to the

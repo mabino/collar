@@ -3218,6 +3218,70 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     });
   }
 
+  async function showConnectTerminalHostDialog() {
+    let link = canonicalUrl;
+    if (roomMode === 'invite') {
+      const inv = await createInvite('Terminal host', 86400000, 'host').catch(() => null);
+      if (!inv) { showToast('Could not create an invite for this host. Try again.'); return; }
+      link = inv.link;
+    }
+    const buildCmd = (rw, tmux, oscNotify) => {
+      const safeTmux = String(tmux || '').trim().replace(/[^A-Za-z0-9._:@/-]+/g, '').replace(/^-+/, '');
+      const parts = [
+        clientDownloadCommand(),
+        `node collar.mjs install-host '${link}'` +
+          (rw ? ' --rw' : '') +
+          (safeTmux ? ` --tmux '${safeTmux}'` : '') +
+          (oscNotify ? ' --osc-notify' : ''),
+      ];
+      return parts.join(' && ');
+    };
+
+    const modal = openModal(
+      'Connect Terminal Host',
+      `<p class="dialog-text">Run this on a Linux server (systemd) or headless Mac (launchd) to register a persistent terminal host for this room. Needs Node 20+ and Python 3; uses <code>tmux</code> automatically when installed.</p>
+       <div style="display:flex;flex-direction:column;gap:8px;margin:10px 0;">
+         <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+           <input type="checkbox" id="host-opt-rw" />
+           <span>Allow interactive control (<code>--rw</code>)</span>
+         </label>
+         <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+           <input type="checkbox" id="host-opt-osc" />
+           <span>Push OSC terminal alerts (<code>--osc-notify</code>)</span>
+         </label>
+         <label style="display:flex;align-items:center;gap:8px;font-size:13px;">
+           <span style="white-space:nowrap;">tmux session (optional):</span>
+           <input class="input" id="host-opt-tmux" type="text" placeholder="defaults to hostname" style="flex:1;padding:6px 8px;font-size:13px;" />
+         </label>
+       </div>
+       <pre class="onboarding-cmd" id="host-install-cmd" style="white-space:pre-wrap;word-break:break-all;margin:8px 0;"></pre>
+       <div style="display:flex;gap:8px;margin-top:10px;">
+         <button class="btn btn-primary btn-full" id="host-copy-cmd">Copy setup command</button>
+       </div>
+       <p class="dialog-hint" style="margin-top:10px;">${roomMode === 'invite' ? 'Includes a single-use invite valid for 1 day. ' : ''}To remove later, run <code>node ~/.local/bin/collar.mjs uninstall-host</code>.</p>`
+    );
+
+    const rwEl = modal.querySelector('#host-opt-rw');
+    const oscEl = modal.querySelector('#host-opt-osc');
+    const tmuxEl = modal.querySelector('#host-opt-tmux');
+    const cmdEl = modal.querySelector('#host-install-cmd');
+    const updateCmd = () => {
+      cmdEl.textContent = buildCmd(rwEl.checked, tmuxEl.value, oscEl.checked);
+    };
+    updateCmd();
+    rwEl.addEventListener('change', updateCmd);
+    oscEl.addEventListener('change', updateCmd);
+    tmuxEl.addEventListener('input', updateCmd);
+    modal.querySelector('#host-copy-cmd').addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(cmdEl.textContent || '');
+        showToast('Setup command copied');
+      } catch {
+        showToast('Could not copy automatically — select the command above');
+      }
+    });
+  }
+
   function showAgentsModal() {
     const entries = Array.from(state.agents.entries());
     const onboarding = `
@@ -3327,7 +3391,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     });
     return `<section class="access-section">
       <div class="access-head"><h4>Hosts</h4><span class="pill">${hosts.length}</span></div>
-      <p class="dialog-text" style="margin-bottom:4px">Macs and machines sharing Terminal or Screen in this room.${canManageRoom() ? ' Add a Mac with <strong>Connect Leash</strong>.' : ''}</p>
+      <p class="dialog-text" style="margin-bottom:4px">Macs and machines sharing Terminal or Screen in this room.${canManageRoom() ? ' Add a Mac with <strong>Connect Leash</strong> or a server with <strong>Connect Terminal Host</strong>.' : ''}</p>
       ${rows.join('') || '<p class="access-empty">No hosts connected.</p>'}
     </section>`;
   }
@@ -3663,6 +3727,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       items.push(leashHostsFromHere().length
         ? '<button class="menu-item" data-menu="leash-disconnect" title="Stop sharing the Mac connected from this browser">Disconnect Leash</button>'
         : '<button class="menu-item" data-menu="leash" title="Make a Mac’s Terminal and Screen available in this room">Connect Leash</button>');
+      items.push('<button class="menu-item" data-menu="terminal-host" title="Install a persistent headless terminal host on Linux or macOS">Connect Terminal Host</button>');
     } else if (roomMode === 'open') {
       items.push('<button class="menu-item" data-menu="invite" title="Anyone with this link can chat and watch shared sessions, but cannot start or control Terminal or Screen">Share guest link</button>');
     }
@@ -3701,6 +3766,8 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         showGuestLinkDialog(canonicalUrl);
       } else if (action === 'leash') {
         showConnectLeashDialog();
+      } else if (action === 'terminal-host') {
+        await showConnectTerminalHostDialog();
       } else if (action === 'devices') {
         showDevicesModal();
       } else if (action === 'forget') {
