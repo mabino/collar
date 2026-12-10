@@ -21,6 +21,14 @@ import { execFile, spawn } from 'node:child_process';
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { verifyGrant } from '../web/access-grants.js';
 import {
+  buildHostArgs,
+  hostPaths,
+  renderLaunchdPlist,
+  renderSystemdUnit,
+  sanitizeHostSlug,
+  validateTmuxSession,
+} from './host-service.mjs';
+import {
   createLeaderTracker,
   createOscAlertTracker,
   createOscScanner,
@@ -2008,6 +2016,174 @@ async function opHost({
   }
 }
 
+async function commandExists(bin, args = ['--version']) {
+  try {
+    await execFileAsync(bin, args, 3000);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function opInstallHost(rawUrl, { name, tmux, noTmux = false, rw = false, oscNotify = false } = {}) {
+  if (!rawUrl) {
+    throw new Error('Usage: node collar.mjs install-host "<room-or-invite-link>" [--name <name>] [--tmux <session> | --no-tmux] [--rw] [--osc-notify]');
+  }
+  if (rawUrl.includes('#pair=')) {
+    throw new Error('Refusing owner pairing link (#pair=). Use a room or single-use invite link instead.');
+  }
+  const platform = process.platform;
+  if (platform !== 'linux' && platform !== 'darwin') {
+    throw new Error(`install-host supports Linux (systemd) and macOS (launchd); got ${platform}`);
+  }
+  if (!(await commandExists('python3', ['--version']))) {
+    throw new Error('python3 is required to allocate PTYs for remote terminal sessions.');
+  }
+
+  const slug = sanitizeHostSlug(name || os.hostname().split('.')[0] || 'host');
+  let tmuxSession = null;
+  if (!noTmux) {
+    if (typeof tmux === 'string' && tmux.trim()) {
+      tmuxSession = validateTmuxSession(tmux);
+      if (!tmuxSession) {
+        throw new Error('Invalid --tmux session name (must not start with "-" or contain control characters).');
+      }
+      if (!(await commandExists('tmux', ['-V']))) {
+        throw new Error('tmux was requested via --tmux but is not installed on PATH.');
+      }
+    } else if (await commandExists('tmux', ['-V'])) {
+      tmuxSession = slug;
+    }
+  }
+
+  const homeDir = os.homedir();
+  const paths = hostPaths(homeDir, slug, platform);
+  const currentScript = path.resolve(fileURLToPath(import.meta.url));
+  fs.mkdirSync(path.dirname(paths.installScript), { recursive: true });
+  if (currentScript !== path.resolve(paths.installScript)) {
+    fs.copyFileSync(currentScript, paths.installScript);
+  }
+  try {
+    fs.chmodSync(paths.installScript, 0o755);
+  } catch {
+    // ignore
+  }
+
+  fs.mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
+  const prevStateDir = process.env.COLLAR_STATE_DIR;
+  process.env.COLLAR_STATE_DIR = paths.stateDir;
+  let joined;
+  try {
+    joined = await opJoin(rawUrl, slug);
+  } finally {
+    if (prevStateDir === undefined) delete process.env.COLLAR_STATE_DIR;
+    else process.env.COLLAR_STATE_DIR = prevStateDir;
+  }
+
+  const hostArgs = buildHostArgs({ rw, tmux: tmuxSession, oscNotify });
+  const serviceBody =
+    platform === 'darwin'
+      ? renderLaunchdPlist({
+          label: paths.label,
+          nodePath: process.execPath,
+          scriptPath: paths.installScript,
+          stateDir: paths.stateDir,
+          hostArgs,
+          logPath: paths.logPath,
+        })
+      : renderSystemdUnit({
+          slug: paths.slug,
+          nodePath: process.execPath,
+          scriptPath: paths.installScript,
+          stateDir: paths.stateDir,
+          hostArgs,
+        });
+
+  fs.mkdirSync(path.dirname(paths.servicePath), { recursive: true });
+  fs.mkdirSync(path.dirname(paths.logPath), { recursive: true });
+  fs.writeFileSync(paths.servicePath, serviceBody, { mode: 0o600 });
+
+  let lingerHint = '';
+  const skipActivate = process.env.COLLAR_HOST_NO_ACTIVATE === '1';
+  if (!skipActivate) {
+    if (platform === 'linux') {
+      await execFileAsync('systemctl', ['--user', 'daemon-reload'], 10_000);
+      await execFileAsync('systemctl', ['--user', 'enable', '--now', paths.serviceName], 15_000);
+      await execFileAsync('systemctl', ['--user', 'restart', paths.serviceName], 15_000);
+      try {
+        const user = os.userInfo().username;
+        const { stdout } = await execFileAsync('loginctl', ['show-user', user, '-p', 'Linger'], 3000);
+        if (/Linger=no/i.test(stdout)) {
+          lingerHint = `Run once so the service survives logout/reboot: sudo loginctl enable-linger ${user}`;
+        }
+      } catch {
+        // loginctl unavailable
+      }
+    } else {
+      const domain = `gui/${process.getuid()}`;
+      await execFileAsync('launchctl', ['bootout', domain, paths.servicePath], 5000).catch(() => {});
+      await execFileAsync('launchctl', ['bootstrap', domain, paths.servicePath], 10_000);
+    }
+  }
+
+  return {
+    slug: paths.slug,
+    roomId: joined.roomId,
+    tmux: tmuxSession,
+    rw,
+    oscNotify,
+    serviceName: paths.serviceName,
+    servicePath: paths.servicePath,
+    stateDir: paths.stateDir,
+    installScript: paths.installScript,
+    lingerHint,
+  };
+}
+
+async function opUninstallHost({ name } = {}) {
+  const platform = process.platform;
+  if (platform !== 'linux' && platform !== 'darwin') {
+    throw new Error(`uninstall-host supports Linux (systemd) and macOS (launchd); got ${platform}`);
+  }
+  const slug = sanitizeHostSlug(name || os.hostname().split('.')[0] || 'host');
+  const paths = hostPaths(os.homedir(), slug, platform);
+  const skipActivate = process.env.COLLAR_HOST_NO_ACTIVATE === '1';
+
+  if (!skipActivate) {
+    if (platform === 'linux') {
+      await execFileAsync('systemctl', ['--user', 'disable', '--now', paths.serviceName], 10_000).catch(() => {});
+    } else {
+      const domain = `gui/${process.getuid()}`;
+      await execFileAsync('launchctl', ['bootout', domain, paths.servicePath], 5000).catch(() => {});
+    }
+  }
+  try {
+    fs.rmSync(paths.servicePath, { force: true });
+  } catch {
+    // ignore
+  }
+  if (!skipActivate && platform === 'linux') {
+    await execFileAsync('systemctl', ['--user', 'daemon-reload'], 10_000).catch(() => {});
+  }
+
+  const prevStateDir = process.env.COLLAR_STATE_DIR;
+  process.env.COLLAR_STATE_DIR = paths.stateDir;
+  try {
+    if (fs.existsSync(getStatePath())) {
+      await opLeave('Host uninstalled').catch(() => {});
+    }
+  } finally {
+    if (prevStateDir === undefined) delete process.env.COLLAR_STATE_DIR;
+    else process.env.COLLAR_STATE_DIR = prevStateDir;
+  }
+  try {
+    fs.rmSync(paths.stateDir, { recursive: true, force: true });
+  } catch {
+    // ignore
+  }
+  return { slug: paths.slug, serviceName: paths.serviceName, servicePath: paths.servicePath };
+}
+
 async function opAttach(rawUrl, { ro = false, headless = false } = {}) {
   let state;
   let isOwnerKey = false;
@@ -2726,6 +2902,8 @@ Commands:
   attach [room-or-pairing-url] [--ro]               Attach local terminal to a room's E2EE terminal
   screen [--ro | --rw] [--fps 4] [--max-width 1280] Share live E2EE screen in room
   host [--allow-term] [--allow-screen] [--rw] [--osc-notify]       Wait for owner to start/stop term or screen
+  install-host <room-url> [--name <n>] [--tmux <s>] [--rw]         Install persistent headless terminal host service
+  uninstall-host [--name <n>]                                      Stop and remove installed host service
   leave [reason]                                    Announce departure and leave room
   mcp                                               Run as MCP stdio server`);
     process.exit(0);
@@ -2824,6 +3002,24 @@ Commands:
         cmd: typeof flags.cmd === 'string' ? flags.cmd : undefined,
         oscNotify: Boolean(flags['osc-notify']),
       });
+    } else if (cmd === 'install-host') {
+      const res = await opInstallHost(positionals[0], {
+        name: typeof flags.name === 'string' ? flags.name : undefined,
+        tmux: typeof flags.tmux === 'string' ? flags.tmux : undefined,
+        noTmux: Boolean(flags['no-tmux']),
+        rw: Boolean(flags.rw),
+        oscNotify: Boolean(flags['osc-notify']),
+      });
+      console.log(`Installed Collar terminal host "${res.slug}" in room ${res.roomId}`);
+      console.log(`  Service : ${res.serviceName} (${res.servicePath})`);
+      console.log(`  Mode    : ${res.rw ? 'interactive (--rw)' : 'read-only (--ro)'}${res.tmux ? `, persistent tmux "${res.tmux}"` : ''}${res.oscNotify ? ', OSC push on' : ''}`);
+      if (res.lingerHint) console.log(`  Note    : ${res.lingerHint}`);
+      console.log(`  Remove  : node "${res.installScript}" uninstall-host --name "${res.slug}"`);
+    } else if (cmd === 'uninstall-host') {
+      const res = await opUninstallHost({
+        name: typeof flags.name === 'string' ? flags.name : positionals[0] || undefined,
+      });
+      console.log(`Removed Collar terminal host "${res.slug}" (${res.serviceName}). Existing tmux sessions were left running.`);
     } else if (cmd === 'leave') {
       const reason = positionals.join(' ').trim() || undefined;
       const res = await opLeave(reason);

@@ -1461,6 +1461,120 @@ async function verifyGrant(owner, record, roomId, verifySignature, kidFor2) {
   }
 }
 
+// client/host-service.mjs
+import path from "node:path";
+function sanitizeHostSlug(raw, fallback = "host") {
+  const cleaned = String(raw || "").trim().replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[.-]+|[.-]+$/g, "").slice(0, 48);
+  return cleaned || fallback;
+}
+function validateTmuxSession(raw) {
+  const s = String(raw || "").trim();
+  if (!s || s.startsWith("-") || /[\x00-\x1f\x7f]/.test(s)) return null;
+  return s;
+}
+function buildHostArgs({ rw = false, tmux = null, oscNotify = false } = {}) {
+  const args = ["host", "--allow-term"];
+  if (rw) args.push("--rw");
+  if (tmux) args.push("--tmux", String(tmux));
+  if (oscNotify) args.push("--osc-notify");
+  return args;
+}
+function hostPaths(homeDir, slug, platform = process.platform) {
+  const safeSlug = sanitizeHostSlug(slug);
+  const installScript = path.join(homeDir, ".local", "bin", "collar.mjs");
+  const stateDir = path.join(homeDir, ".collar", "hosts", safeSlug);
+  const logPath = platform === "darwin" ? path.join(homeDir, "Library", "Logs", `collar-host-${safeSlug}.log`) : path.join(stateDir, "host.log");
+  if (platform === "darwin") {
+    const label = `com.collar.host.${safeSlug}`;
+    return {
+      slug: safeSlug,
+      installScript,
+      stateDir,
+      logPath,
+      label,
+      serviceName: label,
+      servicePath: path.join(homeDir, "Library", "LaunchAgents", `${label}.plist`)
+    };
+  }
+  const unit = `collar-host-${safeSlug}.service`;
+  return {
+    slug: safeSlug,
+    installScript,
+    stateDir,
+    logPath,
+    label: unit,
+    serviceName: unit,
+    servicePath: path.join(homeDir, ".config", "systemd", "user", unit)
+  };
+}
+function escapeSystemdValue(str) {
+  if (/[\r\n\0]/.test(str)) {
+    throw new Error("Service argument must not contain newlines or NUL bytes");
+  }
+  return `"${String(str).replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%")}"`;
+}
+function renderSystemdUnit({ slug, nodePath, scriptPath, stateDir, hostArgs }) {
+  const safeSlug = sanitizeHostSlug(slug);
+  const execTokens = [nodePath, scriptPath, ...hostArgs].map(escapeSystemdValue).join(" ");
+  const envState = escapeSystemdValue(`COLLAR_STATE_DIR=${stateDir}`);
+  return [
+    "[Unit]",
+    `Description=Collar headless terminal host (${safeSlug})`,
+    "After=network-online.target",
+    "",
+    "[Service]",
+    `Environment=${envState}`,
+    `ExecStart=${execTokens}`,
+    "Restart=always",
+    "RestartSec=3",
+    // Keep detached tmux servers alive when the Collar host service stops or restarts.
+    "KillMode=process",
+    "",
+    "[Install]",
+    "WantedBy=default.target",
+    ""
+  ].join("\n");
+}
+function escapeXml(str) {
+  if (/[\0]/.test(str)) {
+    throw new Error("Plist value must not contain NUL bytes");
+  }
+  return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+}
+function renderLaunchdPlist({ label, nodePath, scriptPath, stateDir, hostArgs, logPath }) {
+  const argv = [nodePath, scriptPath, ...hostArgs].map((arg) => `    <string>${escapeXml(arg)}</string>`).join("\n");
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0">',
+    "<dict>",
+    "  <key>Label</key>",
+    `  <string>${escapeXml(label)}</string>`,
+    "  <key>ProgramArguments</key>",
+    "  <array>",
+    argv,
+    "  </array>",
+    "  <key>EnvironmentVariables</key>",
+    "  <dict>",
+    "    <key>COLLAR_STATE_DIR</key>",
+    `    <string>${escapeXml(stateDir)}</string>`,
+    "    <key>PATH</key>",
+    "    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>",
+    "  </dict>",
+    "  <key>RunAtLoad</key>",
+    "  <true/>",
+    "  <key>KeepAlive</key>",
+    "  <true/>",
+    "  <key>StandardOutPath</key>",
+    `  <string>${escapeXml(logPath)}</string>`,
+    "  <key>StandardErrorPath</key>",
+    `  <string>${escapeXml(logPath)}</string>`,
+    "</dict>",
+    "</plist>",
+    ""
+  ].join("\n");
+}
+
 // client/term-protocol.mjs
 var DEFAULT_MAX_SCROLLBACK = 32 * 1024;
 var DEFAULT_MAX_OSC_BYTES = 8 * 1024;
@@ -1903,7 +2017,7 @@ function createOscAlertTracker({ cooldownMs = 5e3, globalCooldownMs = 15e3 } = {
 // client/collar.src.mjs
 import fs from "node:fs";
 import os from "node:os";
-import path from "node:path";
+import path2 from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 var ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
@@ -2159,7 +2273,7 @@ function sanitizeTextLines(raw) {
   return String(raw ?? "").split(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/).map((l) => l.replace(UNSAFE_CHARS_RE, ""));
 }
 function detectDefaultAgentName() {
-  const proj = path.basename(process.cwd()) || os.hostname();
+  const proj = path2.basename(process.cwd()) || os.hostname();
   if (process.env.CLAUDECODE || process.env.CLAUDE_CODE_ENTRYPOINT) return `Claude Code (${proj})`;
   if (process.env.CODEX_SANDBOX || process.env.OPENAI_CODEX) return `Codex (${proj})`;
   if (process.env.ANTIGRAVITY_CLI || process.env.ANTIGRAVITY_SESSION) return `Antigravity (${proj})`;
@@ -2172,13 +2286,13 @@ var activeStateDirOverride = "";
 function getStateDir() {
   if (activeStateDirOverride) return activeStateDirOverride;
   if (process.env.COLLAR_STATE_DIR) return process.env.COLLAR_STATE_DIR;
-  return path.resolve(process.cwd(), ".collar");
+  return path2.resolve(process.cwd(), ".collar");
 }
 function getStatePath() {
-  return path.join(getStateDir(), "state.json");
+  return path2.join(getStateDir(), "state.json");
 }
 function getWaitLockPath() {
-  return path.join(getStateDir(), "wait.lock");
+  return path2.join(getStateDir(), "wait.lock");
 }
 var RUNTIME_STATE_FIELDS = ["_keys"];
 function parseState(text) {
@@ -2210,9 +2324,9 @@ function loadState() {
     return parseState(fs.readFileSync(p, "utf8"));
   }
   if (!process.env.COLLAR_STATE_DIR && !activeStateDirOverride) {
-    const agentsRoot = path.resolve(process.cwd(), ".collar", "agents");
+    const agentsRoot = path2.resolve(process.cwd(), ".collar", "agents");
     if (fs.existsSync(agentsRoot)) {
-      const candidates = fs.readdirSync(agentsRoot).map((d) => path.join(agentsRoot, d, "state.json")).filter((f) => fs.existsSync(f)).map((f) => ({ f, dir: path.dirname(f), mtime: fs.statSync(f).mtimeMs })).sort((a, b) => b.mtime - a.mtime);
+      const candidates = fs.readdirSync(agentsRoot).map((d) => path2.join(agentsRoot, d, "state.json")).filter((f) => fs.existsSync(f)).map((f) => ({ f, dir: path2.dirname(f), mtime: fs.statSync(f).mtimeMs })).sort((a, b) => b.mtime - a.mtime);
       if (candidates.length > 0) {
         activeStateDirOverride = candidates[0].dir;
         return parseState(fs.readFileSync(candidates[0].f, "utf8"));
@@ -2557,7 +2671,7 @@ async function opJoin(rawUrl, name) {
   const resolvedName = name || detectDefaultAgentName();
   if (!process.env.COLLAR_STATE_DIR && !activeStateDirOverride) {
     const slug = slugifyAgent(resolvedName);
-    activeStateDirOverride = path.resolve(process.cwd(), ".collar", "agents", slug);
+    activeStateDirOverride = path2.resolve(process.cwd(), ".collar", "agents", slug);
   }
   const existing = fs.existsSync(getStatePath()) ? JSON.parse(fs.readFileSync(getStatePath(), "utf8")) : null;
   const identity = existing && existing.roomId === parsed.roomId && existing.identity ? existing.identity : generateIdentity({ v2: isV2Fingerprint(parsed.ownerFingerprint) });
@@ -2601,7 +2715,7 @@ async function opJoin(rawUrl, name) {
   );
   if (joinEnv.seq > state.lastSeq) state.lastSeq = joinEnv.seq;
   saveState(state);
-  const scriptPath = path.resolve(fileURLToPath(import.meta.url));
+  const scriptPath = path2.resolve(fileURLToPath(import.meta.url));
   const waitCmd = `COLLAR_STATE_DIR="${getStateDir()}" node "${scriptPath}" wait 24h`;
   return {
     joined: true,
@@ -2802,7 +2916,7 @@ async function opTerm({ mode = "ro", cmd, tmux, cols, rows, title, headless = fa
   } else {
     argv = [process.env.SHELL || "/bin/sh", "-i"];
   }
-  const sessionTitle = title || `${state.agentName} \u2014 ${tmuxTarget ? `tmux:${tmuxTarget}` : cmd ? String(cmd) : path.basename(argv[0])}`;
+  const sessionTitle = title || `${state.agentName} \u2014 ${tmuxTarget ? `tmux:${tmuxTarget}` : cmd ? String(cmd) : path2.basename(argv[0])}`;
   const leader = createLeaderTracker({
     initialCols: initCols,
     initialRows: initRows,
@@ -3326,12 +3440,12 @@ async function opScreen({ mode = "ro", fps = 4, maxWidth = 1280, quality = 65, t
   const targetFps = Math.max(1, Math.min(15, Number(fps) || 4));
   const intervalMs = Math.round(1e3 / targetFps);
   const sessionTitle = title || `${state.agentName} \u2014 Screen (${os.hostname()})`;
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "collar-screen-"));
+  const tmpDir = fs.mkdtempSync(path2.join(os.tmpdir(), "collar-screen-"));
   try {
     fs.chmodSync(tmpDir, 448);
   } catch {
   }
-  const tmpFile = path.join(tmpDir, "frame.jpg");
+  const tmpFile = path2.join(tmpDir, "frame.jpg");
   const sendScreen = async (payloadObj) => {
     try {
       await sendEnvelope(
@@ -3473,7 +3587,7 @@ async function opHost({
   oscNotify = false
 }) {
   const state = loadState();
-  const scriptPath = path.resolve(fileURLToPath(import.meta.url));
+  const scriptPath = path2.resolve(fileURLToPath(import.meta.url));
   const hostId = state.identity.fingerprint;
   const hostName = `${state.agentName} (${os.hostname()})`;
   let termChild = null;
@@ -3604,6 +3718,160 @@ async function opHost({
     process.off("SIGINT", shutdown);
     process.off("SIGTERM", shutdown);
   }
+}
+async function commandExists(bin, args = ["--version"]) {
+  try {
+    await execFileAsync(bin, args, 3e3);
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function opInstallHost(rawUrl, { name, tmux, noTmux = false, rw = false, oscNotify = false } = {}) {
+  if (!rawUrl) {
+    throw new Error('Usage: node collar.mjs install-host "<room-or-invite-link>" [--name <name>] [--tmux <session> | --no-tmux] [--rw] [--osc-notify]');
+  }
+  if (rawUrl.includes("#pair=")) {
+    throw new Error("Refusing owner pairing link (#pair=). Use a room or single-use invite link instead.");
+  }
+  const platform = process.platform;
+  if (platform !== "linux" && platform !== "darwin") {
+    throw new Error(`install-host supports Linux (systemd) and macOS (launchd); got ${platform}`);
+  }
+  if (!await commandExists("python3", ["--version"])) {
+    throw new Error("python3 is required to allocate PTYs for remote terminal sessions.");
+  }
+  const slug = sanitizeHostSlug(name || os.hostname().split(".")[0] || "host");
+  let tmuxSession = null;
+  if (!noTmux) {
+    if (typeof tmux === "string" && tmux.trim()) {
+      tmuxSession = validateTmuxSession(tmux);
+      if (!tmuxSession) {
+        throw new Error('Invalid --tmux session name (must not start with "-" or contain control characters).');
+      }
+      if (!await commandExists("tmux", ["-V"])) {
+        throw new Error("tmux was requested via --tmux but is not installed on PATH.");
+      }
+    } else if (await commandExists("tmux", ["-V"])) {
+      tmuxSession = slug;
+    }
+  }
+  const homeDir = os.homedir();
+  const paths = hostPaths(homeDir, slug, platform);
+  const currentScript = path2.resolve(fileURLToPath(import.meta.url));
+  fs.mkdirSync(path2.dirname(paths.installScript), { recursive: true });
+  if (currentScript !== path2.resolve(paths.installScript)) {
+    fs.copyFileSync(currentScript, paths.installScript);
+  }
+  try {
+    fs.chmodSync(paths.installScript, 493);
+  } catch {
+  }
+  fs.mkdirSync(paths.stateDir, { recursive: true, mode: 448 });
+  const prevStateDir = process.env.COLLAR_STATE_DIR;
+  process.env.COLLAR_STATE_DIR = paths.stateDir;
+  let joined;
+  try {
+    joined = await opJoin(rawUrl, slug);
+  } finally {
+    if (prevStateDir === void 0) delete process.env.COLLAR_STATE_DIR;
+    else process.env.COLLAR_STATE_DIR = prevStateDir;
+  }
+  const hostArgs = buildHostArgs({ rw, tmux: tmuxSession, oscNotify });
+  const serviceBody = platform === "darwin" ? renderLaunchdPlist({
+    label: paths.label,
+    nodePath: process.execPath,
+    scriptPath: paths.installScript,
+    stateDir: paths.stateDir,
+    hostArgs,
+    logPath: paths.logPath
+  }) : renderSystemdUnit({
+    slug: paths.slug,
+    nodePath: process.execPath,
+    scriptPath: paths.installScript,
+    stateDir: paths.stateDir,
+    hostArgs
+  });
+  fs.mkdirSync(path2.dirname(paths.servicePath), { recursive: true });
+  fs.mkdirSync(path2.dirname(paths.logPath), { recursive: true });
+  fs.writeFileSync(paths.servicePath, serviceBody, { mode: 384 });
+  let lingerHint = "";
+  const skipActivate = process.env.COLLAR_HOST_NO_ACTIVATE === "1";
+  if (!skipActivate) {
+    if (platform === "linux") {
+      await execFileAsync("systemctl", ["--user", "daemon-reload"], 1e4);
+      await execFileAsync("systemctl", ["--user", "enable", "--now", paths.serviceName], 15e3);
+      await execFileAsync("systemctl", ["--user", "restart", paths.serviceName], 15e3);
+      try {
+        const user = os.userInfo().username;
+        const { stdout } = await execFileAsync("loginctl", ["show-user", user, "-p", "Linger"], 3e3);
+        if (/Linger=no/i.test(stdout)) {
+          lingerHint = `Run once so the service survives logout/reboot: sudo loginctl enable-linger ${user}`;
+        }
+      } catch {
+      }
+    } else {
+      const domain = `gui/${process.getuid()}`;
+      await execFileAsync("launchctl", ["bootout", domain, paths.servicePath], 5e3).catch(() => {
+      });
+      await execFileAsync("launchctl", ["bootstrap", domain, paths.servicePath], 1e4);
+    }
+  }
+  return {
+    slug: paths.slug,
+    roomId: joined.roomId,
+    tmux: tmuxSession,
+    rw,
+    oscNotify,
+    serviceName: paths.serviceName,
+    servicePath: paths.servicePath,
+    stateDir: paths.stateDir,
+    installScript: paths.installScript,
+    lingerHint
+  };
+}
+async function opUninstallHost({ name } = {}) {
+  const platform = process.platform;
+  if (platform !== "linux" && platform !== "darwin") {
+    throw new Error(`uninstall-host supports Linux (systemd) and macOS (launchd); got ${platform}`);
+  }
+  const slug = sanitizeHostSlug(name || os.hostname().split(".")[0] || "host");
+  const paths = hostPaths(os.homedir(), slug, platform);
+  const skipActivate = process.env.COLLAR_HOST_NO_ACTIVATE === "1";
+  if (!skipActivate) {
+    if (platform === "linux") {
+      await execFileAsync("systemctl", ["--user", "disable", "--now", paths.serviceName], 1e4).catch(() => {
+      });
+    } else {
+      const domain = `gui/${process.getuid()}`;
+      await execFileAsync("launchctl", ["bootout", domain, paths.servicePath], 5e3).catch(() => {
+      });
+    }
+  }
+  try {
+    fs.rmSync(paths.servicePath, { force: true });
+  } catch {
+  }
+  if (!skipActivate && platform === "linux") {
+    await execFileAsync("systemctl", ["--user", "daemon-reload"], 1e4).catch(() => {
+    });
+  }
+  const prevStateDir = process.env.COLLAR_STATE_DIR;
+  process.env.COLLAR_STATE_DIR = paths.stateDir;
+  try {
+    if (fs.existsSync(getStatePath())) {
+      await opLeave("Host uninstalled").catch(() => {
+      });
+    }
+  } finally {
+    if (prevStateDir === void 0) delete process.env.COLLAR_STATE_DIR;
+    else process.env.COLLAR_STATE_DIR = prevStateDir;
+  }
+  try {
+    fs.rmSync(paths.stateDir, { recursive: true, force: true });
+  } catch {
+  }
+  return { slug: paths.slug, serviceName: paths.serviceName, servicePath: paths.servicePath };
 }
 async function opAttach(rawUrl, { ro = false, headless = false } = {}) {
   let state;
@@ -4253,6 +4521,8 @@ Commands:
   attach [room-or-pairing-url] [--ro]               Attach local terminal to a room's E2EE terminal
   screen [--ro | --rw] [--fps 4] [--max-width 1280] Share live E2EE screen in room
   host [--allow-term] [--allow-screen] [--rw] [--osc-notify]       Wait for owner to start/stop term or screen
+  install-host <room-url> [--name <n>] [--tmux <s>] [--rw]         Install persistent headless terminal host service
+  uninstall-host [--name <n>]                                      Stop and remove installed host service
   leave [reason]                                    Announce departure and leave room
   mcp                                               Run as MCP stdio server`);
     process.exit(0);
@@ -4347,6 +4617,24 @@ Commands:
         cmd: typeof flags.cmd === "string" ? flags.cmd : void 0,
         oscNotify: Boolean(flags["osc-notify"])
       });
+    } else if (cmd === "install-host") {
+      const res = await opInstallHost(positionals[0], {
+        name: typeof flags.name === "string" ? flags.name : void 0,
+        tmux: typeof flags.tmux === "string" ? flags.tmux : void 0,
+        noTmux: Boolean(flags["no-tmux"]),
+        rw: Boolean(flags.rw),
+        oscNotify: Boolean(flags["osc-notify"])
+      });
+      console.log(`Installed Collar terminal host "${res.slug}" in room ${res.roomId}`);
+      console.log(`  Service : ${res.serviceName} (${res.servicePath})`);
+      console.log(`  Mode    : ${res.rw ? "interactive (--rw)" : "read-only (--ro)"}${res.tmux ? `, persistent tmux "${res.tmux}"` : ""}${res.oscNotify ? ", OSC push on" : ""}`);
+      if (res.lingerHint) console.log(`  Note    : ${res.lingerHint}`);
+      console.log(`  Remove  : node "${res.installScript}" uninstall-host --name "${res.slug}"`);
+    } else if (cmd === "uninstall-host") {
+      const res = await opUninstallHost({
+        name: typeof flags.name === "string" ? flags.name : positionals[0] || void 0
+      });
+      console.log(`Removed Collar terminal host "${res.slug}" (${res.serviceName}). Existing tmux sessions were left running.`);
     } else if (cmd === "leave") {
       const reason = positionals.join(" ").trim() || void 0;
       const res = await opLeave(reason);
