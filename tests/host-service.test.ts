@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -138,16 +140,167 @@ test('collar.mjs install-host and uninstall-host end-to-end against invite-only 
   const access = await accessRes.json();
   assert.equal(access.members.length, 1);
 
-  // Uninstall removes service file, state dir, and relinquishes membership.
+  // Uninstall removes service file, state dir, contained install dir, and relinquishes membership.
   const removed = await runCli(['uninstall-host', '--name', 'homelab']);
   assert.equal(removed.code, 0, removed.stderr);
   assert.equal(fs.existsSync(expected.servicePath), false);
   assert.equal(fs.existsSync(expected.stateDir), false);
+  assert.equal(fs.existsSync(expected.installDir), false);
 
   const accessAfter = await fetch(`${origin}/api/rooms/${roomId}/access`, {
     headers: { 'X-Collar-Auth': await wc.authToken(owner, roomId) },
   }).then((r) => r.json());
   assert.equal(accessAfter.members.length, 0);
+});
+
+test('install-host.sh serves with matching SHA-256, supports --dry-run, verifies checksums, and cleans up ~/.local/share/collar on final uninstall', async (t) => {
+  const app: CollarApp = createApp({ dbPath: ':memory:' });
+  await new Promise<void>((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const { port } = app.server.address() as AddressInfo;
+  const origin = `http://127.0.0.1:${port}`;
+  t.after(() => app.close());
+
+  // 1. Verify /install-host.sh, /install-host.sh.sha256, and index.html meta tag match.
+  const scriptRes = await fetch(`${origin}/install-host.sh`);
+  assert.equal(scriptRes.status, 200);
+  const scriptText = await scriptRes.text();
+  assert.doesNotMatch(scriptText, /\{\{CLIENT_SHA256\}\}/);
+  const actualScriptHash = crypto.createHash('sha256').update(scriptText, 'utf8').digest('hex');
+
+  const shaRes = await fetch(`${origin}/install-host.sh.sha256`);
+  assert.equal(shaRes.status, 200);
+  assert.equal((await shaRes.text()).trim(), `${actualScriptHash}  install-host.sh`);
+
+  const htmlRes = await fetch(`${origin}/`);
+  assert.equal(htmlRes.status, 200);
+  const html = await htmlRes.text();
+  assert.ok(html.includes(`name="collar-install-host-sha256" content="${actualScriptHash}"`));
+
+  // 2. Build a tiny hermetic mock Node tarball containing a wrapper around process.execPath.
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'collar-bootstrap-'));
+  t.after(() => fs.rmSync(workDir, { recursive: true, force: true }));
+  const scriptPath = path.join(workDir, 'install-host.sh');
+  fs.writeFileSync(scriptPath, scriptText, { mode: 0o755 });
+
+  const mockPkgDir = path.join(workDir, 'node-v22.24.0-mock');
+  fs.mkdirSync(path.join(mockPkgDir, 'bin'), { recursive: true });
+  fs.writeFileSync(
+    path.join(mockPkgDir, 'bin', 'node'),
+    `#!/usr/bin/env sh\nif [ "\${1:-}" = "-v" ]; then echo "v22.24.0"; exit 0; fi\nexec "${process.execPath}" "$@"\n`,
+    { mode: 0o755 }
+  );
+  const tarballPath = path.join(workDir, 'node-mock.tar.gz');
+  await new Promise<void>((resolve, reject) => {
+    execFile('tar', ['-czf', tarballPath, '-C', workDir, 'node-v22.24.0-mock'], (err) =>
+      err ? reject(err) : resolve()
+    );
+  });
+  const tarballBytes = fs.readFileSync(tarballPath);
+  const tarballSha256 = crypto.createHash('sha256').update(tarballBytes).digest('hex');
+
+  let tarballRequests = 0;
+  const distServer = http.createServer((_req, res) => {
+    tarballRequests += 1;
+    res.writeHead(200, { 'Content-Type': 'application/gzip' });
+    res.end(tarballBytes);
+  });
+  await new Promise<void>((resolve) => distServer.listen(0, '127.0.0.1', resolve));
+  const distPort = (distServer.address() as AddressInfo).port;
+  t.after(() => new Promise<void>((resolve) => distServer.close(() => resolve())));
+  const tarballUrl = `http://127.0.0.1:${distPort}/node-mock.tar.gz`;
+
+  // Create an open room to join two host slugs cleanly.
+  const owner = await wc.generateIdentity({ v2: true });
+  const createRes = await fetch(`${origin}/api/rooms`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ownerPubKey: owner.pubKey, ownerPqPub: owner.pqPub, accessMode: 'open' }),
+  });
+  assert.equal(createRes.status, 201);
+  const { id: roomId } = await createRes.json();
+  const roomUrl = `${origin}/r/${roomId}#${wc.randomB64u(32)}.${owner.kid}`;
+
+  const fakeHome = path.join(workDir, 'home');
+  fs.mkdirSync(fakeHome, { recursive: true });
+  const runSh = (args: string[], extraEnv: Record<string, string> = {}) =>
+    new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+      execFile(
+        'sh',
+        [scriptPath, ...args],
+        {
+          env: {
+            ...process.env,
+            HOME: fakeHome,
+            COLLAR_HOST_NO_ACTIVATE: '1',
+            COLLAR_NODE_TARBALL_URL: tarballUrl,
+            COLLAR_NODE_SHA256: tarballSha256,
+            ...extraEnv,
+          },
+        },
+        (err, stdout, stderr) => {
+          resolve({ code: err ? Number((err as any).code || 1) : 0, stdout, stderr });
+        }
+      );
+    });
+
+  // 3. --dry-run exits 0 and writes nothing to fakeHome.
+  const dry = await runSh(['--dry-run', roomUrl, '--name', 'alpha', '--no-tmux']);
+  assert.equal(dry.code, 0, dry.stderr);
+  assert.match(dry.stdout, /\[dry-run\]/);
+  assert.equal(fs.readdirSync(fakeHome).length, 0);
+
+  // 4. Checksum mismatch rejects the Node tarball without writing ~/.local/share/collar/node.
+  const bad = await runSh([roomUrl, '--name', 'alpha', '--no-tmux'], {
+    COLLAR_NODE_SHA256: '0'.repeat(64),
+  });
+  assert.notEqual(bad.code, 0);
+  assert.match(bad.stderr, /checksum mismatch/i);
+  assert.equal(fs.existsSync(path.join(fakeHome, '.local', 'share', 'collar', 'node')), false);
+
+  // 5. Real hermetic install #1: downloads mock Node + collar.mjs, installs service pointing to private Node.
+  tarballRequests = 0;
+  const run1 = await runSh([roomUrl, '--name', 'alpha', '--no-tmux', '--rw']);
+  assert.equal(run1.code, 0, run1.stderr);
+  assert.equal(tarballRequests, 1);
+
+  const alpha = hostPaths(fakeHome, 'alpha', process.platform);
+  const privateNode = path.join(alpha.runtimeDir, 'bin', 'node');
+  assert.equal(fs.existsSync(privateNode), true);
+  assert.equal(fs.existsSync(alpha.installScript), true);
+  assert.equal(fs.existsSync(alpha.servicePath), true);
+  assert.ok(fs.readFileSync(alpha.servicePath, 'utf8').includes(alpha.installScript));
+
+  // 6. Idempotent install #2 for a second host ("beta"): reuses cached private Node (0 extra tarball downloads).
+  const run2 = await runSh([roomUrl, '--name', 'beta', '--no-tmux']);
+  assert.equal(run2.code, 0, run2.stderr);
+  assert.equal(tarballRequests, 1);
+  const beta = hostPaths(fakeHome, 'beta', process.platform);
+  assert.equal(fs.existsSync(beta.servicePath), true);
+
+  // 7. Uninstalling "alpha" keeps ~/.local/share/collar/node alive because "beta" still exists.
+  const runPrivateNode = (args: string[]) =>
+    new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+      execFile(
+        privateNode,
+        [alpha.installScript, ...args],
+        { env: { ...process.env, HOME: fakeHome, COLLAR_HOST_NO_ACTIVATE: '1' } },
+        (err, stdout, stderr) => {
+          resolve({ code: err ? Number((err as any).code || 1) : 0, stdout, stderr });
+        }
+      );
+    });
+
+  const rmAlpha = await runPrivateNode(['uninstall-host', '--name', 'alpha']);
+  assert.equal(rmAlpha.code, 0, rmAlpha.stderr);
+  assert.equal(fs.existsSync(alpha.servicePath), false);
+  assert.equal(fs.existsSync(alpha.stateDir), false);
+  assert.equal(fs.existsSync(privateNode), true, 'private Node stays while another host remains');
+
+  // 8. Uninstalling the final host ("beta") wipes ~/.local/share/collar completely.
+  const rmBeta = await runPrivateNode(['uninstall-host', '--name', 'beta']);
+  assert.equal(rmBeta.code, 0, rmBeta.stderr);
+  assert.equal(fs.existsSync(beta.servicePath), false);
+  assert.equal(fs.existsSync(beta.installDir), false, '~/.local/share/collar removed cleanly when last host uninstalls');
 });
 
 // Regression test: openModal() previously returned undefined, causing showConnectTerminalHostDialog()

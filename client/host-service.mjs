@@ -26,10 +26,13 @@ export function buildHostArgs({ rw = false, tmux = null, oscNotify = false } = {
   return args;
 }
 
-export function hostPaths(homeDir, slug, platform = process.platform) {
+export function hostPaths(homeDir, slug, platform = process.platform, collarHome = '') {
   const safeSlug = sanitizeHostSlug(slug);
-  const installScript = path.join(homeDir, '.local', 'bin', 'collar.mjs');
-  const stateDir = path.join(homeDir, '.collar', 'hosts', safeSlug);
+  const installDir = collarHome || path.join(homeDir, '.local', 'share', 'collar');
+  const runtimeDir = path.join(installDir, 'node');
+  const installScript = path.join(installDir, 'collar.mjs');
+  const hostsDir = path.join(installDir, 'hosts');
+  const stateDir = path.join(hostsDir, safeSlug);
   const logPath =
     platform === 'darwin'
       ? path.join(homeDir, 'Library', 'Logs', `collar-host-${safeSlug}.log`)
@@ -39,6 +42,9 @@ export function hostPaths(homeDir, slug, platform = process.platform) {
     const label = `com.collar.host.${safeSlug}`;
     return {
       slug: safeSlug,
+      installDir,
+      runtimeDir,
+      hostsDir,
       installScript,
       stateDir,
       logPath,
@@ -51,6 +57,9 @@ export function hostPaths(homeDir, slug, platform = process.platform) {
   const unit = `collar-host-${safeSlug}.service`;
   return {
     slug: safeSlug,
+    installDir,
+    runtimeDir,
+    hostsDir,
     installScript,
     stateDir,
     logPath,

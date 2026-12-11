@@ -89,19 +89,19 @@ Open `http://localhost:8787` (use HTTPS via Caddy, Nginx, or Tailscale Serve for
 
 To expose a persistent terminal on a headless Linux server (such as a homelab host or VPS) or headless Mac without a GUI:
 
-1. In the Collar room menu, choose **Connect Terminal Host** to generate a single-use, SHA-256-verified setup command (with optional `--rw`, `--tmux`, and `--osc-notify` flags), or run directly on the host:
+1. In the Collar room menu, choose **Connect Terminal Host** to generate a single-use, SHA-256-verified setup command (with optional `--rw`, `--tmux`, and `--osc-notify` flags), or run directly on the host (no system `node` install required):
    ```sh
-   curl -fsSO https://collar.example.com/collar.mjs
-   curl -fsS https://collar.example.com/collar.mjs.sha256 | shasum -a 256 -c -
-   node collar.mjs install-host "<room-or-invite-link>" --rw --tmux homelab
+   curl -fsSL https://collar.example.com/install-host.sh -o install-host.sh
+   curl -fsS https://collar.example.com/install-host.sh.sha256 | sha256sum -c -
+   sh install-host.sh "<room-or-invite-link>" --rw --tmux homelab
    ```
-2. `install-host` copies `collar.mjs` to `~/.local/bin/collar.mjs`, joins the room using an isolated state directory (`~/.collar/hosts/<name>`), and installs/starts a persistent user service:
+2. `install-host.sh` installs a pinned, SHA-256-verified private Node.js runtime and `collar.mjs` under `~/.local/share/collar/` (zero `apt`/global packages), joins the room using an isolated state directory (`~/.local/share/collar/hosts/<name>`), and installs/starts a persistent user service:
    - **Linux:** `~/.config/systemd/user/collar-host-<name>.service` with `KillMode=process` (so restarting the service or clicking **Stop Term** never kills detached `tmux` sessions). If user lingering is disabled, `install-host` prints the one-time `sudo loginctl enable-linger <user>` command so the host survives logout and reboot.
    - **macOS (headless):** `~/Library/LaunchAgents/com.collar.host.<name>.plist` via `launchctl`.
 3. Open the room from any browser/phone and tap the **Terminal** icon—or attach directly from another terminal with `node collar.mjs attach`. When `tmux` is installed on the host, `install-host` uses a persistent `tmux` session by default (pass `--no-tmux` to disable).
-4. To remove the service and leave the room (leaving any running `tmux` sessions intact):
+4. To remove the service, leave the room, and wipe `~/.local/share/collar/` (when no other hosts remain; existing `tmux` sessions stay alive):
    ```sh
-   node ~/.local/bin/collar.mjs uninstall-host --name homelab
+   ~/.local/share/collar/node/bin/node ~/.local/share/collar/collar.mjs uninstall-host --name homelab
    ```
 
 ## Configuration

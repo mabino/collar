@@ -1479,15 +1479,21 @@ function buildHostArgs({ rw = false, tmux = null, oscNotify = false } = {}) {
   if (oscNotify) args.push("--osc-notify");
   return args;
 }
-function hostPaths(homeDir, slug, platform = process.platform) {
+function hostPaths(homeDir, slug, platform = process.platform, collarHome = "") {
   const safeSlug = sanitizeHostSlug(slug);
-  const installScript = path.join(homeDir, ".local", "bin", "collar.mjs");
-  const stateDir = path.join(homeDir, ".collar", "hosts", safeSlug);
+  const installDir = collarHome || path.join(homeDir, ".local", "share", "collar");
+  const runtimeDir = path.join(installDir, "node");
+  const installScript = path.join(installDir, "collar.mjs");
+  const hostsDir = path.join(installDir, "hosts");
+  const stateDir = path.join(hostsDir, safeSlug);
   const logPath = platform === "darwin" ? path.join(homeDir, "Library", "Logs", `collar-host-${safeSlug}.log`) : path.join(stateDir, "host.log");
   if (platform === "darwin") {
     const label = `com.collar.host.${safeSlug}`;
     return {
       slug: safeSlug,
+      installDir,
+      runtimeDir,
+      hostsDir,
       installScript,
       stateDir,
       logPath,
@@ -1499,6 +1505,9 @@ function hostPaths(homeDir, slug, platform = process.platform) {
   const unit = `collar-host-${safeSlug}.service`;
   return {
     slug: safeSlug,
+    installDir,
+    runtimeDir,
+    hostsDir,
     installScript,
     stateDir,
     logPath,
@@ -3757,7 +3766,7 @@ async function opInstallHost(rawUrl, { name, tmux, noTmux = false, rw = false, o
     }
   }
   const homeDir = os.homedir();
-  const paths = hostPaths(homeDir, slug, platform);
+  const paths = hostPaths(homeDir, slug, platform, process.env.COLLAR_HOME || "");
   const currentScript = path2.resolve(fileURLToPath(import.meta.url));
   fs.mkdirSync(path2.dirname(paths.installScript), { recursive: true });
   if (currentScript !== path2.resolve(paths.installScript)) {
@@ -3826,7 +3835,9 @@ async function opInstallHost(rawUrl, { name, tmux, noTmux = false, rw = false, o
     serviceName: paths.serviceName,
     servicePath: paths.servicePath,
     stateDir: paths.stateDir,
+    installDir: paths.installDir,
     installScript: paths.installScript,
+    nodePath: process.execPath,
     lingerHint
   };
 }
@@ -3836,7 +3847,7 @@ async function opUninstallHost({ name } = {}) {
     throw new Error(`uninstall-host supports Linux (systemd) and macOS (launchd); got ${platform}`);
   }
   const slug = sanitizeHostSlug(name || os.hostname().split(".")[0] || "host");
-  const paths = hostPaths(os.homedir(), slug, platform);
+  const paths = hostPaths(os.homedir(), slug, platform, process.env.COLLAR_HOME || "");
   const skipActivate = process.env.COLLAR_HOST_NO_ACTIVATE === "1";
   if (!skipActivate) {
     if (platform === "linux") {
@@ -3871,7 +3882,25 @@ async function opUninstallHost({ name } = {}) {
     fs.rmSync(paths.stateDir, { recursive: true, force: true });
   } catch {
   }
-  return { slug: paths.slug, serviceName: paths.serviceName, servicePath: paths.servicePath };
+  let cleanedInstallDir = false;
+  try {
+    const remaining = fs.existsSync(paths.hostsDir) ? fs.readdirSync(paths.hostsDir).filter((e) => !e.startsWith(".")) : [];
+    const resolvedInstall = path2.resolve(paths.installDir);
+    const resolvedHome = path2.resolve(os.homedir());
+    const resolvedRoot = path2.parse(resolvedInstall).root;
+    if (remaining.length === 0 && resolvedInstall !== resolvedHome && resolvedInstall !== resolvedRoot && fs.existsSync(resolvedInstall)) {
+      fs.rmSync(resolvedInstall, { recursive: true, force: true });
+      cleanedInstallDir = true;
+    }
+  } catch {
+  }
+  return {
+    slug: paths.slug,
+    serviceName: paths.serviceName,
+    servicePath: paths.servicePath,
+    installDir: paths.installDir,
+    cleanedInstallDir
+  };
 }
 async function opAttach(rawUrl, { ro = false, headless = false } = {}) {
   let state;
@@ -4629,12 +4658,14 @@ Commands:
       console.log(`  Service : ${res.serviceName} (${res.servicePath})`);
       console.log(`  Mode    : ${res.rw ? "interactive (--rw)" : "read-only (--ro)"}${res.tmux ? `, persistent tmux "${res.tmux}"` : ""}${res.oscNotify ? ", OSC push on" : ""}`);
       if (res.lingerHint) console.log(`  Note    : ${res.lingerHint}`);
-      console.log(`  Remove  : node "${res.installScript}" uninstall-host --name "${res.slug}"`);
+      console.log(`  Remove  : "${res.nodePath}" "${res.installScript}" uninstall-host --name "${res.slug}"`);
     } else if (cmd === "uninstall-host") {
       const res = await opUninstallHost({
         name: typeof flags.name === "string" ? flags.name : positionals[0] || void 0
       });
-      console.log(`Removed Collar terminal host "${res.slug}" (${res.serviceName}). Existing tmux sessions were left running.`);
+      console.log(
+        `Removed Collar terminal host "${res.slug}" (${res.serviceName})${res.cleanedInstallDir ? ` and ${res.installDir}` : ""}. Existing tmux sessions were left running.`
+      );
     } else if (cmd === "leave") {
       const reason = positionals.join(" ").trim() || void 0;
       const res = await opLeave(reason);

@@ -239,6 +239,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
   const projectRoot = resolveProjectRoot();
   const webDir = path.join(projectRoot, 'web');
   const clientFile = path.join(projectRoot, 'client', 'collar.mjs');
+  const installHostFile = path.join(projectRoot, 'client', 'install-host.sh');
   const agentsMdFile = path.join(projectRoot, 'docs', 'agents.md');
   // Content hash of everything under web/ (minus vendor-src, the bundler input). The page loads
   // its scripts, styles and icons from /v/<assetVersion>/..., so relative module imports inherit
@@ -314,6 +315,12 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
 
   const clientSha256 = fs.existsSync(clientFile)
     ? createHash('sha256').update(fs.readFileSync(clientFile)).digest('hex')
+    : '';
+  const installHostScript = fs.existsSync(installHostFile)
+    ? fs.readFileSync(installHostFile, 'utf8').replaceAll('{{CLIENT_SHA256}}', clientSha256)
+    : '';
+  const installHostSha256 = installHostScript
+    ? createHash('sha256').update(installHostScript, 'utf8').digest('hex')
     : '';
 
   function getRequestOrigin(req: IncomingMessage): string {
@@ -1084,13 +1091,28 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
         return;
       }
 
+      if (method === 'GET' && pathname === '/install-host.sh') {
+        if (!installHostScript) return sendJson(res, 404, { error: 'install-host.sh not found' });
+        res.writeHead(200, { 'Content-Type': 'text/x-shellscript; charset=utf-8', 'Cache-Control': 'no-cache' });
+        res.end(installHostScript);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/install-host.sh.sha256') {
+        if (!installHostSha256) return sendJson(res, 404, { error: 'install-host.sh not found' });
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-cache' });
+        res.end(`${installHostSha256}  install-host.sh\n`);
+        return;
+      }
+
       if (method === 'GET' && pathname === '/agents.md') {
         if (fs.existsSync(agentsMdFile)) {
           const origin = `${getRequestOrigin(req)}${basePath}`;
           const md = fs
             .readFileSync(agentsMdFile, 'utf8')
             .replaceAll('{{ORIGIN}}', origin)
-            .replaceAll('{{CLIENT_SHA256}}', clientSha256);
+            .replaceAll('{{CLIENT_SHA256}}', clientSha256)
+            .replaceAll('{{INSTALL_HOST_SHA256}}', installHostSha256);
           res.writeHead(200, {
             'Content-Type': 'text/markdown; charset=utf-8',
             'Cache-Control': 'no-cache',
@@ -1143,7 +1165,8 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
             .readFileSync(indexPath, 'utf8')
             .replaceAll('{{BASE_PATH}}', escapeAttr(basePath))
             .replaceAll('{{ASSET_V}}', assetVersion)
-            .replaceAll('{{CLIENT_SHA256}}', clientSha256);
+            .replaceAll('{{CLIENT_SHA256}}', clientSha256)
+            .replaceAll('{{INSTALL_HOST_SHA256}}', installHostSha256);
           res.writeHead(200, {
             'Content-Type': 'text/html; charset=utf-8',
             'Cache-Control': 'no-store, no-cache, must-revalidate',
