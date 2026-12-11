@@ -149,3 +149,12 @@ test('collar.mjs install-host and uninstall-host end-to-end against invite-only 
   }).then((r) => r.json());
   assert.equal(accessAfter.members.length, 0);
 });
+
+// Regression test: openModal() previously returned undefined, causing showConnectTerminalHostDialog()
+// to throw on modal.querySelector(...) before populating #host-install-cmd or wiring #host-copy-cmd.
+test('web/app.js openModal returns its backdrop element for modal callers', () => {
+  const appJs = fs.readFileSync(path.resolve(import.meta.dirname, '../web/app.js'), 'utf8');
+  const m = /function openModal\(title, bodyHtml\)\s*\{([\s\S]*?)\n  \}/.exec(appJs);
+  assert.ok(m, 'openModal definition found in web/app.js');
+  assert.match(m![1], /\breturn\s+backdrop\s*;/, 'openModal must return backdrop so callers can query modal elements');
+});

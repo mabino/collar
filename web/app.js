@@ -2611,6 +2611,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     });
     document.getElementById('close-modal-btn')?.addEventListener('click', closeModal);
     bindStreamEvents(backdrop);
+    return backdrop;
   }
 
   function closeModal() {
@@ -3272,11 +3273,33 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     rwEl.addEventListener('change', updateCmd);
     oscEl.addEventListener('change', updateCmd);
     tmuxEl.addEventListener('input', updateCmd);
-    modal.querySelector('#host-copy-cmd').addEventListener('click', async () => {
+    const copyBtn = modal.querySelector('#host-copy-cmd');
+    copyBtn.addEventListener('click', async () => {
+      const text = cmdEl.textContent || '';
+      let copied = false;
       try {
-        await navigator.clipboard.writeText(cmdEl.textContent || '');
-        showToast('Setup command copied');
+        await navigator.clipboard.writeText(text);
+        copied = true;
       } catch {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          copied = document.execCommand('copy');
+          ta.remove();
+        } catch {
+          copied = false;
+        }
+      }
+      if (copied) {
+        showToast('Setup command copied');
+        copyBtn.textContent = 'Copied!';
+        setTimeout(() => { copyBtn.textContent = 'Copy setup command'; }, 1500);
+      } else {
         showToast('Could not copy automatically — select the command above');
       }
     });
