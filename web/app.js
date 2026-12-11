@@ -78,6 +78,7 @@ function readMeta(name) {
 }
 const BASE = readMeta('collar-base-path').replace(/\/+$/, '');
 const CLIENT_SHA256 = /^[0-9a-f]{64}$/.test(readMeta('collar-client-sha256')) ? readMeta('collar-client-sha256') : '';
+const INSTALL_HOST_SHA256 = /^[0-9a-f]{64}$/.test(readMeta('collar-install-host-sha256')) ? readMeta('collar-install-host-sha256') : '';
 const BASE_ORIGIN = `${window.location.origin}${BASE}`;
 const HOME_HREF = `${BASE}/`;
 
@@ -3228,19 +3229,20 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     }
     const buildCmd = (rw, tmux, oscNotify) => {
       const safeTmux = String(tmux || '').trim().replace(/[^A-Za-z0-9._:@/-]+/g, '').replace(/^-+/, '');
-      const parts = [
-        clientDownloadCommand(),
-        `node collar.mjs install-host '${link}'` +
-          (rw ? ' --rw' : '') +
-          (safeTmux ? ` --tmux '${safeTmux}'` : '') +
-          (oscNotify ? ' --osc-notify' : ''),
-      ];
-      return parts.join(' && ');
+      const args =
+        `'${link}'` +
+        (rw ? ' --rw' : '') +
+        (safeTmux ? ` --tmux '${safeTmux}'` : '') +
+        (oscNotify ? ' --osc-notify' : '');
+      const verifyStep = INSTALL_HOST_SHA256
+        ? ` && ((command -v sha256sum >/dev/null && sha256sum "$f" || shasum -a 256 "$f") | grep -q '^${INSTALL_HOST_SHA256} ' || { echo 'install-host.sh checksum mismatch' >&2; exit 1; })`
+        : '';
+      return `(f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -fsSL ${BASE_ORIGIN}/install-host.sh -o "$f"${verifyStep} && sh "$f" ${args})`;
     };
 
     const modal = openModal(
       'Connect Terminal Host',
-      `<p class="dialog-text">Run this on a Linux server (systemd) or headless Mac (launchd) to register a persistent terminal host for this room. Needs Node 20+ and Python 3; uses <code>tmux</code> automatically when installed.</p>
+      `<p class="dialog-text">Run this on a Linux server (systemd) or headless Mac (launchd) to register a persistent terminal host for this room. Installs a private Node runtime and client under <code>~/.local/share/collar/</code> (no system packages); uses <code>tmux</code> automatically when installed.</p>
        <div style="display:flex;flex-direction:column;gap:8px;margin:10px 0;">
          <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
            <input type="checkbox" id="host-opt-rw" />
@@ -3259,7 +3261,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
        <div style="display:flex;gap:8px;margin-top:10px;">
          <button class="btn btn-primary btn-full" id="host-copy-cmd">Copy setup command</button>
        </div>
-       <p class="dialog-hint" style="margin-top:10px;">${roomMode === 'invite' ? 'Includes a single-use invite valid for 1 day. ' : ''}To remove later, run <code>node ~/.local/bin/collar.mjs uninstall-host</code>.</p>`
+       <p class="dialog-hint" style="margin-top:10px;">${roomMode === 'invite' ? 'Includes a single-use invite valid for 1 day. ' : ''}To remove everything later, run <code>~/.local/share/collar/node/bin/node ~/.local/share/collar/collar.mjs uninstall-host</code>.</p>`
     );
 
     const rwEl = modal.querySelector('#host-opt-rw');
