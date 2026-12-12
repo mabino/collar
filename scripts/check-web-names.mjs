@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 let output = '';
 try {
   execFileSync('npx', ['tsc', '--allowJs', '--checkJs', '--noEmit', '--target', 'es2022', '--module', 'esnext',
-    '--moduleResolution', 'bundler', '--lib', 'es2022,dom,dom.iterable', 'web/app.js', 'web/crypto.js'], { encoding: 'utf8' });
+    '--moduleResolution', 'bundler', '--lib', 'es2022,dom,dom.iterable', 'web/app.js', 'web/crypto.js', 'web/room-name.js'], { encoding: 'utf8' });
 } catch (err) {
   output = String(err.stdout || '');
 }

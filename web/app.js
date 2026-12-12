@@ -12,6 +12,7 @@ import {
   sealOwnerBundle, openOwnerBundle,
 } from './crypto.js';
 import { generateQrSvg } from './qr.js';
+import { MAX_ROOM_NAME_LEN, normalizeRoomName, resolveRoomNameUpdate } from './room-name.js';
 
 const STORAGE_KEY = 'collar.rooms.v1';
 const DEVICE_KEY = 'collar.device.v1';
@@ -675,6 +676,7 @@ async function initRoomView(roomId) {
   let ownerFingerprint = '';
   let pairedIdentity = null;
   let pairedRoomName = '';
+  let pairedRoomNameSeq = 0;
   let pairedOwnerName = '';
   let inviteToken = '';
   let ownerInvite = null;
@@ -730,7 +732,8 @@ async function initRoomView(roomId) {
         : { pubKey: b.pubKey, privSeed: b.privSeed, fingerprint: await computeFingerprint(b.pubKey) };
       if (id.fingerprint !== ownerFingerprint) throw new Error('owner mismatch');
       pairedIdentity = id;
-      pairedRoomName = String(b.roomName || '').slice(0, 64);
+      pairedRoomName = normalizeRoomName(b.roomName);
+      pairedRoomNameSeq = Number.isInteger(b.roomNameSeq) && b.roomNameSeq > 0 ? b.roomNameSeq : 0;
       pairedOwnerName = String(b.ownerName || '').slice(0, 40);
     } catch {
       fail('Owner invite could not be opened', 'The link is incomplete or does not match this room. Ask the owner for a new one.');
@@ -751,6 +754,7 @@ async function initRoomView(roomId) {
     room = {
       roomId,
       roomName: pairedRoomName || room?.roomName || `room-${roomId.slice(0, 6)}`,
+      roomNameSeq: Math.max(pairedRoomNameSeq, Number(room?.roomNameSeq) || 0),
       displayName: resolvedName || 'Owner',
       roomSecret,
       ownerFingerprint,
@@ -2164,6 +2168,40 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || 'Failed to send');
     }
+    return await res.json().catch(() => ({}));
+  }
+
+  function applyRoomName(nextName, nextSeq = 0) {
+    const clean = normalizeRoomName(nextName);
+    if (!clean) return;
+    room.roomName = clean;
+    if (Number.isInteger(nextSeq) && nextSeq > (Number(room.roomNameSeq) || 0)) {
+      room.roomNameSeq = nextSeq;
+    }
+    saveRoomRecord(room);
+    const nameNode = document.querySelector('.room-title')?.firstChild;
+    if (nameNode) nameNode.textContent = `${room.roomName} `;
+    document.title = `${room.roomName} · Collar`;
+    if (document.getElementById('rename-self-form')) {
+      const modalTitle = document.querySelector('#active-modal .modal-header h3');
+      if (modalTitle) modalTitle.textContent = `${room.roomName} (you)`;
+    }
+    const renameInput = document.getElementById('rename-room-input');
+    if (renameInput instanceof HTMLInputElement && document.activeElement !== renameInput) {
+      renameInput.value = room.roomName;
+    }
+  }
+
+  async function renameRoom(rawName) {
+    if (!room.isOwner) return false;
+    const nextName = normalizeRoomName(rawName);
+    if (!nextName) return false;
+    if (nextName === room.roomName) return true;
+    const data = await sendPayload({ kind: 'room_rename', roomName: nextName }, 'control', false);
+    const seq = Number.isInteger(data?.message?.seq) ? data.message.seq : 0;
+    applyRoomName(nextName, seq);
+    showToast(`Room renamed to ${nextName}`);
+    return true;
   }
 
   function rememberName(dec) {
@@ -2208,13 +2246,28 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       }
       return;
     }
-    if (payload.kind === 'device' && senderFingerprint === ownerFingerprint && !room.isOwner &&
-        typeof payload.roomName === 'string' && payload.roomName.trim() && payload.roomName !== room.roomName) {
-      room.roomName = payload.roomName.trim().slice(0, 64);
-      saveRoomRecord(room);
-      const nameNode = document.querySelector('.room-title')?.firstChild;
-      if (nameNode) nameNode.textContent = `${room.roomName} `;
-      document.title = `${room.roomName} · Collar`;
+    if (payload.kind === 'room_rename') {
+      const update = resolveRoomNameUpdate({
+        currentName: room.roomName,
+        currentSeq: room.roomNameSeq,
+        isOwner: room.isOwner,
+        isFromOwner: senderFingerprint === ownerFingerprint,
+        payload,
+        envelopeSeq: envelope.seq,
+      });
+      if (update.changed) applyRoomName(update.roomName, update.roomNameSeq);
+      return;
+    }
+    if (payload.kind === 'device' && senderFingerprint === ownerFingerprint) {
+      const update = resolveRoomNameUpdate({
+        currentName: room.roomName,
+        currentSeq: room.roomNameSeq,
+        isOwner: room.isOwner,
+        isFromOwner: true,
+        payload,
+        envelopeSeq: envelope.seq,
+      });
+      if (update.changed) applyRoomName(update.roomName, update.roomNameSeq);
     }
     if (payload.kind === 'device' && senderFingerprint === ownerFingerprint && payload.device) {
       state.devices[payload.device.deviceId] = {
@@ -2645,16 +2698,70 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     });
   }
 
+  function showRenameRoomModal() {
+    if (!room.isOwner) return;
+    openModal(
+      'Rename room',
+      `
+        <p style="font-size:13px;color:var(--muted);margin:0 0 12px;">
+          Updates the display name for everyone in this room.
+        </p>
+        <form id="rename-room-modal-form" style="display:flex;flex-direction:column;gap:10px;">
+          <input id="rename-room-modal-input" class="input" type="text" value="${escapeHtml(room.roomName || '')}" placeholder="Room display name" maxlength="${MAX_ROOM_NAME_LEN}" autocomplete="off" required />
+          <div style="display:flex;gap:8px;justify-content:flex-end;">
+            <button class="btn btn-secondary" type="button" id="cancel-rename-room-btn">Cancel</button>
+            <button class="btn btn-primary" type="submit" id="save-rename-room-btn">Save</button>
+          </div>
+        </form>
+      `
+    );
+    const input = document.getElementById('rename-room-modal-input');
+    if (input instanceof HTMLInputElement) {
+      input.focus();
+      input.select();
+    }
+    document.getElementById('cancel-rename-room-btn')?.addEventListener('click', closeModal);
+    document.getElementById('rename-room-modal-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!(input instanceof HTMLInputElement)) return;
+      const val = normalizeRoomName(input.value);
+      if (!val) return;
+      const btn = document.getElementById('save-rename-room-btn');
+      if (btn instanceof HTMLButtonElement) btn.disabled = true;
+      try {
+        await renameRoom(val);
+        closeModal();
+      } catch (err) {
+        showToast(err.message || 'Could not rename room');
+        if (btn instanceof HTMLButtonElement) btn.disabled = false;
+      }
+    });
+  }
+
   function showDetailsModal() {
     openModal(
       `${room.roomName} (you)`,
       `
         <div style="display:flex;flex-direction:column;gap:12px;">
           <div><span class="badge ${canOperate() ? 'badge-ok' : 'badge-guest'}">${myRole()}</span></div>
-          <form id="rename-self-form" style="display:flex;gap:8px;align-items:center;">
-            <input id="rename-self-input" class="input" style="padding:8px 10px;" type="text" value="${escapeHtml(room.displayName || '')}" placeholder="Your display name" maxlength="40" required />
-            <button class="btn btn-secondary" type="submit" style="padding:8px 12px;">Save</button>
-          </form>
+          ${
+            room.isOwner
+              ? `<div>
+                  <label class="field-label" for="rename-room-input">Room name</label>
+                  <form id="rename-room-form" style="display:flex;gap:8px;align-items:center;">
+                    <input id="rename-room-input" class="input" style="padding:8px 10px;" type="text" value="${escapeHtml(room.roomName || '')}" placeholder="Room display name" maxlength="${MAX_ROOM_NAME_LEN}" autocomplete="off" required />
+                    <button class="btn btn-secondary" type="submit" id="rename-room-save-btn" style="padding:8px 12px;">Save</button>
+                  </form>
+                </div>`
+              : ''
+          }
+          <div>
+            <label class="field-label" for="rename-self-input">Your display name</label>
+            <form id="rename-self-form" style="display:flex;gap:8px;align-items:center;">
+              <input id="rename-self-input" class="input" style="padding:8px 10px;" type="text" value="${escapeHtml(room.displayName || '')}" placeholder="Your display name" maxlength="40" required />
+              <button class="btn btn-secondary" type="submit" style="padding:8px 12px;">Save</button>
+            </form>
+          </div>
           <div>
             <div class="field-label">Your device fingerprint</div>
             <div class="fingerprint">${escapeHtml(formatFingerprint(room.identity.fingerprint))}</div>
@@ -2673,6 +2780,22 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         </div>
       `
     );
+    document.getElementById('rename-room-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const input = document.getElementById('rename-room-input');
+      if (!(input instanceof HTMLInputElement)) return;
+      const val = normalizeRoomName(input.value);
+      if (!val) return;
+      const btn = document.getElementById('rename-room-save-btn');
+      if (btn instanceof HTMLButtonElement) btn.disabled = true;
+      try {
+        await renameRoom(val);
+      } catch (err) {
+        showToast(err.message || 'Could not rename room');
+      } finally {
+        if (btn instanceof HTMLButtonElement) btn.disabled = false;
+      }
+    });
     document.getElementById('rename-self-form')?.addEventListener('submit', (e) => {
       e.preventDefault();
       const val = document.getElementById('rename-self-input').value.trim();
@@ -2811,6 +2934,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         privSeed: room.identity.privSeed,
         pqSeed: room.identity.pqSeed || null,
         roomName: room.roomName,
+        roomNameSeq: room.roomNameSeq || 0,
         ownerName: room.displayName && room.displayName !== 'Owner' ? room.displayName : '',
       });
       req.body.ownerBundle = sealed.bundle;
@@ -3757,6 +3881,9 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       items.push('<button class="menu-item" data-menu="invite" title="Anyone with this link can chat and watch shared sessions, but cannot start or control Terminal or Screen">Share guest link</button>');
     }
     items.push(`<button class="menu-item" data-menu="devices">${devicesMenuLabel()}</button>`);
+    if (room.isOwner) {
+      items.push('<button class="menu-item" data-menu="rename-room">Rename room</button>');
+    }
     items.push('<div class="menu-sep"></div>');
     if (canManageRoom()) {
       // Removing the owner key from the only browser that holds it would orphan the room,
@@ -3795,6 +3922,8 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         await showConnectTerminalHostDialog();
       } else if (action === 'devices') {
         showDevicesModal();
+      } else if (action === 'rename-room') {
+        showRenameRoomModal();
       } else if (action === 'forget') {
         const forget = await confirmDialog({
           title: 'Remove this room from this browser?',
@@ -3963,7 +4092,12 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         // Announce this device in encrypted roster
         try {
           // The room name rides along (encrypted) so guests who joined by invite see it.
-          await sendPayload({ kind: 'device', device: getDeviceInfo(), roomName: room.roomName }, 'control', false);
+          await sendPayload({
+            kind: 'device',
+            device: getDeviceInfo(),
+            roomName: room.roomName,
+            roomNameSeq: room.roomNameSeq || 0,
+          }, 'control', false);
         } catch {
           // ignore
         }
