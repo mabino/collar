@@ -3351,13 +3351,15 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       if (!inv) { showToast('Could not create an invite for this host. Try again.'); return; }
       link = inv.link;
     }
-    const buildCmd = (rw, tmux, oscNotify) => {
+    let agentLink = '';
+    const buildCmd = (rw, tmux, oscNotify, agent) => {
       const safeTmux = String(tmux || '').trim().replace(/[^A-Za-z0-9._:@/-]+/g, '').replace(/^-+/, '');
       const args =
         `'${link}'` +
         (rw ? ' --rw' : '') +
         (safeTmux ? ` --tmux '${safeTmux}'` : '') +
-        (oscNotify ? ' --osc-notify' : '');
+        (oscNotify ? ' --osc-notify' : '') +
+        (agent ? ' --agent' + (agentLink ? ` '${agentLink}'` : '') : '');
       const verifyStep = INSTALL_HOST_SHA256
         ? ` && ((command -v sha256sum >/dev/null && sha256sum "$f" || shasum -a 256 "$f") | grep -q '^${INSTALL_HOST_SHA256} ' || { echo 'install-host.sh checksum mismatch' >&2; exit 1; })`
         : '';
@@ -3377,6 +3379,11 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
            <span>Push OSC terminal alerts (<code>--osc-notify</code>)</span>
          </label>
          <label style="display:flex;align-items:center;gap:8px;font-size:13px;">
+           <input type="checkbox" id="host-opt-agent" />
+           <span>Start an agent on this host and join it to the room</span>
+         </label>
+         <p class="dialog-hint" style="margin:0 0 0 24px">Uses the first CLI on PATH in this order: agy, claude, codex, opencode. Starts in the current directory in tmux or this terminal. Check the CLI for sign-in and approval prompts.${roomMode === 'invite' ? ' Creates a separate one-day agent invite.' : ''}</p>
+         <label style="display:flex;align-items:center;gap:8px;font-size:13px;">
            <span style="white-space:nowrap;">tmux session (optional):</span>
            <input class="input" id="host-opt-tmux" type="text" placeholder="defaults to hostname" style="flex:1;padding:6px 8px;font-size:13px;" />
          </label>
@@ -3385,21 +3392,38 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
        <div style="display:flex;gap:8px;margin-top:10px;">
          <button class="btn btn-primary btn-full" id="host-copy-cmd">Copy setup command</button>
        </div>
-       <p class="dialog-hint" style="margin-top:10px;">${roomMode === 'invite' ? 'Includes a single-use invite valid for 1 day. ' : ''}To remove everything later, run <code>~/.local/share/collar/node/bin/node ~/.local/share/collar/collar.mjs uninstall-host</code>.</p>`
+       <p class="dialog-hint" style="margin-top:10px;">${roomMode === 'invite' ? 'Includes a single-use invite valid for 1 day. ' : ''}To uninstall the host, run <code>~/.local/share/collar/node/bin/node ~/.local/share/collar/collar.mjs uninstall-host</code>.</p>`
     );
 
     const rwEl = modal.querySelector('#host-opt-rw');
     const oscEl = modal.querySelector('#host-opt-osc');
     const tmuxEl = modal.querySelector('#host-opt-tmux');
+    const agentEl = modal.querySelector('#host-opt-agent');
+    const copyBtn = modal.querySelector('#host-copy-cmd');
     const cmdEl = modal.querySelector('#host-install-cmd');
     const updateCmd = () => {
-      cmdEl.textContent = buildCmd(rwEl.checked, tmuxEl.value, oscEl.checked);
+      const pending = agentEl.checked && roomMode === 'invite' && !agentLink;
+      copyBtn.disabled = pending;
+      cmdEl.textContent = pending ? 'Creating agent invite…' :
+        buildCmd(rwEl.checked, tmuxEl.value, oscEl.checked, agentEl.checked);
     };
     updateCmd();
     rwEl.addEventListener('change', updateCmd);
     oscEl.addEventListener('change', updateCmd);
     tmuxEl.addEventListener('input', updateCmd);
-    const copyBtn = modal.querySelector('#host-copy-cmd');
+    agentEl.addEventListener('change', async () => {
+      updateCmd();
+      if (!agentEl.checked || roomMode !== 'invite' || agentLink) return;
+      agentEl.disabled = true;
+      const invite = await createInvite('Terminal agent', 86400000, 'agent').catch(() => null);
+      agentEl.disabled = false;
+      if (invite) agentLink = invite.link;
+      else {
+        agentEl.checked = false;
+        showToast('Could not create an agent invite. The command installs the host only.');
+      }
+      updateCmd();
+    });
     copyBtn.addEventListener('click', async () => {
       const text = cmdEl.textContent || '';
       let copied = false;

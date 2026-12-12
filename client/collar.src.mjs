@@ -42,6 +42,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { findHostAgent, launchHostAgent } from './host-agent.mjs';
 
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
@@ -2027,7 +2028,7 @@ async function commandExists(bin, args = ['--version']) {
 
 async function opInstallHost(rawUrl, { name, tmux, noTmux = false, rw = false, oscNotify = false } = {}) {
   if (!rawUrl) {
-    throw new Error('Usage: node collar.mjs install-host "<room-or-invite-link>" [--name <name>] [--tmux <session> | --no-tmux] [--rw] [--osc-notify]');
+    throw new Error('Usage: node collar.mjs install-host "<room-or-invite-link>" [--name <name>] [--tmux <session> | --no-tmux] [--rw] [--osc-notify] [--agent [<agent-invite-link>]]');
   }
   if (rawUrl.includes('#pair=')) {
     throw new Error('Refusing owner pairing link (#pair=). Use a room or single-use invite link instead.');
@@ -2142,6 +2143,31 @@ async function opInstallHost(rawUrl, { name, tmux, noTmux = false, rw = false, o
   };
 }
 
+async function startInstalledAgent(host, hostLink, option) {
+  const agent = findHostAgent();
+  if (!agent) {
+    console.warn('  Agent   : no agy, claude, codex or opencode executable on PATH. Host installed without an agent.');
+    return;
+  }
+  const room = parseRoomUrl(hostLink);
+  const link = option === true ? room.canonicalUrl : option;
+  if (parseRoomUrl(link).canonicalUrl !== room.canonicalUrl || link.includes('#pair=') ||
+      new URL(link).hash.split('.').length > 3) {
+    throw new Error('Expected a separate guest invite for this room');
+  }
+  const stateDir = path.join(host.stateDir, 'agent');
+  const previous = process.env.COLLAR_STATE_DIR;
+  process.env.COLLAR_STATE_DIR = stateDir;
+  try {
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    await opJoin(link, agent.name + ' (' + host.slug + ')');
+  } finally {
+    if (previous === undefined) delete process.env.COLLAR_STATE_DIR;
+    else process.env.COLLAR_STATE_DIR = previous;
+  }
+  await launchHostAgent(agent, host, stateDir, execFileAsync);
+}
+
 async function opUninstallHost({ name } = {}) {
   const platform = process.platform;
   if (platform !== 'linux' && platform !== 'darwin') {
@@ -2169,10 +2195,10 @@ async function opUninstallHost({ name } = {}) {
   }
 
   const prevStateDir = process.env.COLLAR_STATE_DIR;
-  process.env.COLLAR_STATE_DIR = paths.stateDir;
   try {
-    if (fs.existsSync(getStatePath())) {
-      await opLeave('Host uninstalled').catch(() => {});
+    for (const dir of [path.join(paths.stateDir, 'agent'), paths.stateDir]) {
+      process.env.COLLAR_STATE_DIR = dir;
+      if (fs.existsSync(getStatePath())) await opLeave('Host uninstalled').catch(() => {});
     }
   } finally {
     if (prevStateDir === undefined) delete process.env.COLLAR_STATE_DIR;
@@ -2933,6 +2959,7 @@ Commands:
   screen [--ro | --rw] [--fps 4] [--max-width 1280] Share live E2EE screen in room
   host [--allow-term] [--allow-screen] [--rw] [--osc-notify]       Wait for owner to start/stop term or screen
   install-host <room-url> [--name <n>] [--tmux <s>] [--rw]         Install persistent headless terminal host service
+    --agent [<agent-invite-link>]                                  Join and start the first available local agent
   uninstall-host [--name <n>]                                      Stop and remove installed host service
   leave [reason]                                    Announce departure and leave room
   mcp                                               Run as MCP stdio server`);
@@ -3045,6 +3072,14 @@ Commands:
       console.log(`  Mode    : ${res.rw ? 'interactive (--rw)' : 'read-only (--ro)'}${res.tmux ? `, persistent tmux "${res.tmux}"` : ''}${res.oscNotify ? ', OSC push on' : ''}`);
       if (res.lingerHint) console.log(`  Note    : ${res.lingerHint}`);
       console.log(`  Remove  : "${res.nodePath}" "${res.installScript}" uninstall-host --name "${res.slug}"`);
+      if (flags.agent) {
+        try {
+          await startInstalledAgent(res, positionals[0], flags.agent);
+        } catch {
+          // Child-process errors can contain complete command lines. Keep invites private.
+          console.warn('  Agent   : could not join or start. Check the separate agent invite, CLI and terminal. Host installation succeeded.');
+        }
+      }
     } else if (cmd === 'uninstall-host') {
       const res = await opUninstallHost({
         name: typeof flags.name === 'string' ? flags.name : positionals[0] || undefined,

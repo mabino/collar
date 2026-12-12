@@ -104,6 +104,14 @@ To expose a persistent terminal on a headless Linux server (such as a homelab ho
    ~/.local/share/collar/node/bin/node ~/.local/share/collar/collar.mjs uninstall-host --name homelab
    ```
 
+### Optional agent during host setup
+
+Check **Start an agent on this host and join it to the room** in **Connect Terminal Host**. Run the generated command from the directory where you want the agent to work. The installer looks for an executable on PATH in the order `agy`, `claude`, `codex`, `opencode`. It starts only the first match and leaves the terminal host installed if the agent cannot start.
+
+For manual setup, append `--agent` in an open room or `--agent "<separate-agent-invite-link>"` in an invite-only room. The dialog creates the second single-use invite automatically. The agent joins with separate keys under the host’s `agent/` directory. Its initial prompt uses the installed client to send a ready message and listen for verified requests. Keep the setup command private.
+
+Check the new tmux window for sign-in, workspace trust or tool approvals. Without tmux the CLI runs in the foreground. This is a one-time interactive launch with the CLI’s normal permissions. The agent does not restart on reboot. Quit the agent before uninstalling the host. Uninstall releases both memberships and leaves existing tmux sessions running.
+
 ## Configuration
 
 | Variable | Default | Purpose |

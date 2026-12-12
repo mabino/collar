@@ -25,7 +25,7 @@ if [ "${1:-}" = "--dry-run" ]; then
 fi
 
 if [ "$#" -lt 1 ] || [ -z "${1:-}" ]; then
-  echo "Usage: sh install-host.sh [--dry-run] \"<room-or-invite-link>\" [--name <name>] [--tmux <session> | --no-tmux] [--rw] [--osc-notify]" >&2
+  echo "Usage: sh install-host.sh [--dry-run] \"<room-or-invite-link>\" [--name <name>] [--tmux <session> | --no-tmux] [--rw] [--osc-notify] [--agent [<agent-invite-link>]]" >&2
   exit 1
 fi
 

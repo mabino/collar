@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { findHostAgent, launchHostAgent } from '../client/host-agent.mjs';
 import { execFile } from 'node:child_process';
 import type { AddressInfo } from 'node:net';
 import { createApp, type CollarApp } from '../server/app.js';
@@ -93,12 +94,12 @@ test('collar.mjs install-host and uninstall-host end-to-end against invite-only 
   assert.equal(invRes.status, 201);
   const inviteLink = `${origin}/r/${roomId}#${roomSecret}.${owner.kid}.${inv.token}`;
 
-  const runCli = (args: string[]) =>
+  const runCli = (args: string[], env = {}) =>
     new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
       execFile(
         process.execPath,
         [CLIENT_PATH, ...args],
-        { env: { ...process.env, HOME: fakeHome, COLLAR_HOST_NO_ACTIVATE: '1' } },
+        { env: { ...process.env, HOME: fakeHome, COLLAR_HOST_NO_ACTIVATE: '1', ...env } },
         (err, stdout, stderr) => {
           resolve({ code: err ? Number((err as any).code || 1) : 0, stdout, stderr });
         }
@@ -139,6 +140,51 @@ test('collar.mjs install-host and uninstall-host end-to-end against invite-only 
   assert.equal(accessRes.status, 200);
   const access = await accessRes.json();
   assert.equal(access.members.length, 1);
+
+  // Join a second identity without reusing the single-use host invite.
+  const agentInvite = await wc.createInviteRequest(owner, roomId, 3600_000);
+  const created = await fetch(`${origin}/api/rooms/${roomId}/invites`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(agentInvite.body),
+  });
+  assert.equal(created.status, 201);
+  const canonical = inviteLink.slice(0, inviteLink.lastIndexOf('.'));
+  const agentUrl = canonical + '.' + agentInvite.token;
+  const bin = path.join(fakeHome, 'bin');
+  fs.mkdirSync(bin);
+  const base = ['install-host', canonical, '--name', 'homelab', '--no-tmux'];
+  // With no agent installed, the host must survive and the second invite must remain usable.
+  fs.writeFileSync(path.join(bin, 'python3'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const missing = await runCli([...base, '--agent', agentUrl], { PATH: bin });
+  assert.equal(missing.code, 0, missing.stderr);
+  assert.match(missing.stderr, /Host installed without an agent/);
+  assert.ok(!fs.existsSync(path.join(expected.stateDir, 'agent')));
+  fs.writeFileSync(path.join(bin, 'agy'), [
+    '#!/bin/sh',
+    'printf "%s\\n" "$@" > "$HOME/args"',
+    'printf "%s" "$COLLAR_STATE_DIR" > "$HOME/agent-dir"',
+    '"$COLLAR_NODE" "$COLLAR_CLIENT" say Ready',
+  ].join('\n'), { mode: 0o755 });
+  const extra = { PATH: bin + ':' + process.env.PATH };
+  const invalid = await runCli([...base, '--agent', agentUrl.replace(roomId, 'wrongroom12345')], extra);
+  assert.equal(invalid.code, 0);
+  assert.match(invalid.stderr, /could not join or start/);
+  assert.ok(!fs.existsSync(path.join(fakeHome, 'args')));
+  const paired = await runCli([...base, '--agent', agentUrl], extra);
+  assert.equal(paired.code, 0, paired.stderr);
+  const agentDir = path.join(expected.stateDir, 'agent');
+  assert.equal(fs.readFileSync(path.join(fakeHome, 'agent-dir'), 'utf8'), agentDir);
+  const args = fs.readFileSync(path.join(fakeHome, 'args'), 'utf8');
+  assert.match(args, /^--prompt-interactive/);
+  assert.ok(!args.includes(roomSecret) && !args.includes(agentInvite.token));
+  const agent = JSON.parse(fs.readFileSync(path.join(agentDir, 'state.json'), 'utf8'));
+  const host = JSON.parse(fs.readFileSync(path.join(expected.stateDir, 'state.json'), 'utf8'));
+  assert.notEqual(agent.identity.kid, host.identity.kid);
+  assert.equal(agent.roomId, host.roomId);
+  const pairedAccess = await fetch(`${origin}/api/rooms/${roomId}/access`, {
+    headers: { 'X-Collar-Auth': await wc.authToken(owner, roomId) },
+  });
+  assert.equal((await pairedAccess.json()).members.length, 2);
 
   // Uninstall removes service file, state dir, contained install dir, and relinquishes membership.
   const removed = await runCli(['uninstall-host', '--name', 'homelab']);
@@ -310,4 +356,28 @@ test('web/app.js openModal returns its backdrop element for modal callers', () =
   const m = /function openModal\(title, bodyHtml\)\s*\{([\s\S]*?)\n  \}/.exec(appJs);
   assert.ok(m, 'openModal definition found in web/app.js');
   assert.match(m![1], /\breturn\s+backdrop\s*;/, 'openModal must return backdrop so callers can query modal elements');
+});
+
+test('host agent prioritizes executable CLIs and launches a new tmux window without typing into existing panes', async t => {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'collar agent '));
+  t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
+  assert.equal(findHostAgent(bin), null);
+  const host = { slug: 'lab', tmux: 'my session', nodePath: '/node', installScript: '/collar.mjs' };
+  for (const name of ['opencode', 'codex', 'claude', 'agy']) {
+    fs.writeFileSync(path.join(bin, name), '', { mode: 0o755 });
+    const agent = findHostAgent(bin)!;
+    assert.equal(agent.name, name);
+    assert.equal(agent.args.length, ['agy', 'opencode'].includes(name) ? 2 : 1);
+    if (name === 'opencode') assert.equal(agent.args[0], '--prompt');
+    const calls: string[][] = [];
+    await launchHostAgent(agent, host, '/isolated/state', async (cmd: string, args: string[]) => {
+      assert.equal(cmd, 'tmux');
+      calls.push(args);
+      return { stdout: 'shell\n' };
+    });
+    assert.equal(calls[1][0], 'new-window');
+    assert.ok(calls[1].includes('COLLAR_STATE_DIR=/isolated/state'));
+    assert.ok(calls[1].includes(path.join(bin, name)));
+    assert.ok(!calls.flat().includes('send-keys'));
+  }
 });
