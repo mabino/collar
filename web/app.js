@@ -21,7 +21,7 @@ const PROFILE_NAME_KEY = 'collar.profileName.v1';
 // Download collar.mjs and refuse to continue unless it matches the SHA-256 this page was served with.
 function clientDownloadCommand() {
   const fetchCmd = `curl -fsSO ${BASE_ORIGIN}/collar.mjs`;
-  if (!CLIENT_SHA256) return fetchCmd;
+  if (!CLIENT_SHA256) throw new Error('Client checksum unavailable');
   return `${fetchCmd} && node -e 'const h=require("crypto").createHash("sha256").update(require("fs").readFileSync("collar.mjs")).digest("hex");if(h!=="${CLIENT_SHA256}"){console.error("collar.mjs checksum mismatch: "+h);process.exit(1)}'`;
 }
 
@@ -2112,6 +2112,9 @@ Then do what it prints to stay reachable without tying up this session, and act 
   }
 
   function renderOnboardingCard(inline = true) {
+    if (!CLIENT_SHA256) {
+      return '<p class="dialog-hint">Agent setup is unavailable until this relay provides a client checksum.</p>';
+    }
     if (roomMode === 'invite' && !canManageRoom()) {
       return `<div class="${inline ? 'onboarding' : ''}" id="${inline ? 'inline-onboarding' : 'modal-onboarding'}">
         ${inline ? '<h2>Bring in an agent</h2>' : ''}
@@ -2134,7 +2137,7 @@ Then do what it prints to stay reachable without tying up this session, and act 
         <details class="mcp-details">
           <summary>Prefer MCP?</summary>
           <p style="font-size: 13px; color: var(--muted); margin: 10px 0 8px;">Save the client, then add it:</p>
-          <div class="prompt-box">${escapeHtml(clientDownloadCommand())}
+          <div class="prompt-box">${escapeHtml(clientDownloadCommand())} &amp;&amp;
 claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
           <p style="font-size: 13px; color: var(--muted); margin: 0;">Then ask your agent to call <code>collar_join</code> with this room's link.</p>
         </details>
@@ -3345,6 +3348,10 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
   }
 
   async function showConnectTerminalHostDialog() {
+    if (!INSTALL_HOST_SHA256 || !CLIENT_SHA256) {
+      showToast('The terminal host installer is unavailable on this relay.');
+      return;
+    }
     let link = canonicalUrl;
     if (roomMode === 'invite') {
       const inv = await createInvite('Terminal host', 86400000, 'host').catch(() => null);
@@ -3360,9 +3367,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
         (safeTmux ? ` --tmux '${safeTmux}'` : '') +
         (oscNotify ? ' --osc-notify' : '') +
         (agent ? ' --agent' + (agentLink ? ` '${agentLink}'` : '') : '');
-      const verifyStep = INSTALL_HOST_SHA256
-        ? ` && ((command -v sha256sum >/dev/null && sha256sum "$f" || shasum -a 256 "$f") | grep -q '^${INSTALL_HOST_SHA256} ' || { echo 'install-host.sh checksum mismatch' >&2; exit 1; })`
-        : '';
+      const verifyStep = ` && ((command -v sha256sum >/dev/null && sha256sum "$f" || shasum -a 256 "$f") | grep -q '^${INSTALL_HOST_SHA256} ' || { echo 'install-host.sh checksum mismatch' >&2; exit 1; })`;
       return `(f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -fsSL ${BASE_ORIGIN}/install-host.sh -o "$f"${verifyStep} && sh "$f" ${args})`;
     };
 

@@ -16,7 +16,7 @@ EMBEDDED_CLIENT_SHA256="{{CLIENT_SHA256}}"
 case "$EMBEDDED_CLIENT_SHA256" in
   "{{"*"}}") EMBEDDED_CLIENT_SHA256="" ;;
 esac
-EXPECTED_CLIENT_SHA256="${COLLAR_CLIENT_SHA256:-$EMBEDDED_CLIENT_SHA256}"
+EXPECTED_CLIENT_SHA256="${COLLAR_CLIENT_SHA256-$EMBEDDED_CLIENT_SHA256}"
 
 DRY_RUN=0
 if [ "${1:-}" = "--dry-run" ]; then
@@ -26,6 +26,18 @@ fi
 
 if [ "$#" -lt 1 ] || [ -z "${1:-}" ]; then
   echo "Usage: sh install-host.sh [--dry-run] \"<room-or-invite-link>\" [--name <name>] [--tmux <session> | --no-tmux] [--rw] [--osc-notify] [--agent [<agent-invite-link>]]" >&2
+  exit 1
+fi
+
+# An unrendered source installer requires an independently supplied pin.
+case "$EXPECTED_CLIENT_SHA256" in
+  *[!0-9a-f]*)
+    echo "Error: COLLAR_CLIENT_SHA256 must be lowercase hexadecimal." >&2
+    exit 1
+    ;;
+esac
+if [ "${#EXPECTED_CLIENT_SHA256}" -ne 64 ]; then
+  echo "Error: supply COLLAR_CLIENT_SHA256 or use a verified installer with an embedded client digest." >&2
   exit 1
 fi
 
@@ -106,7 +118,7 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "[dry-run] COLLAR_HOME=$COLLAR_HOME"
   echo "[dry-run] Platform=${OS_TAG}-${ARCH_TAG} Node=${NODE_VERSION}"
   echo "[dry-run] Node tarball: $NODE_TARBALL_URL (sha256=$NODE_EXPECTED_SHA256)"
-  echo "[dry-run] Client URL: ${ORIGIN}/collar.mjs (sha256=${EXPECTED_CLIENT_SHA256:-unverified})"
+  echo "[dry-run] Client URL: ${ORIGIN}/collar.mjs (sha256=$EXPECTED_CLIENT_SHA256)"
   echo "[dry-run] Would run: $NODE_BIN $CLIENT_PATH install-host <room-url> (plus $(( $# - 1 )) extra arg(s))"
   exit 0
 fi
@@ -159,9 +171,7 @@ fi
 # 2. Download and verify collar.mjs into $COLLAR_HOME/collar.mjs.
 CLIENT_TMP="$TMP_DIR/collar.mjs"
 curl -fsSL "${ORIGIN}/collar.mjs" -o "$CLIENT_TMP"
-if [ -n "$EXPECTED_CLIENT_SHA256" ]; then
-  verify_sha256 "$CLIENT_TMP" "$EXPECTED_CLIENT_SHA256" "collar.mjs"
-fi
+verify_sha256 "$CLIENT_TMP" "$EXPECTED_CLIENT_SHA256" "collar.mjs"
 chmod 0755 "$CLIENT_TMP"
 mv "$CLIENT_TMP" "$CLIENT_PATH"
 

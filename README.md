@@ -95,6 +95,8 @@ To expose a persistent terminal on a headless Linux server (such as a homelab ho
    curl -fsS https://collar.example.com/install-host.sh.sha256 | sha256sum -c -
    sh install-host.sh "<room-or-invite-link>" --rw --tmux homelab
    ```
+   Check the installer digest against a trusted copy before executing it. A checksum fetched from the same server only checks consistency. The served installer embeds the client digest. To pin a separately verified client build, set `COLLAR_CLIENT_SHA256` to its 64-character lowercase SHA-256 hex digest. This is required for the raw script in a source checkout.
+
 2. `install-host.sh` installs a pinned, SHA-256-verified private Node.js runtime and `collar.mjs` under `~/.local/share/collar/` (zero `apt`/global packages), joins the room using an isolated state directory (`~/.local/share/collar/hosts/<name>`), and installs/starts a persistent user service:
    - **Linux:** `~/.config/systemd/user/collar-host-<name>.service` with `KillMode=process` (so restarting the service or clicking **Stop Term** never kills detached `tmux` sessions). If user lingering is disabled, `install-host` prints the one-time `sudo loginctl enable-linger <user>` command so the host survives logout and reboot.
    - **macOS (headless):** `~/Library/LaunchAgents/com.collar.host.<name>.plist` via `launchctl`.
