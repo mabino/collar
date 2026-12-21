@@ -42,6 +42,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { chooseHostRuntime, containerSession } from './host-runtime.mjs';
 import { findHostAgent, launchHostAgent } from './host-agent.mjs';
 
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
@@ -1112,7 +1113,7 @@ async function captureTmuxSnapshot(sessionName) {
   }
 }
 
-async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = false, oscNotify = false }) {
+async function opTerm({ mode = 'ro', runtime = 'native', cmd, tmux, cols, rows, title, headless = false, oscNotify = false }) {
   const state = loadState();
   const sessionId = b64uEncode(randomBytes(8));
   const initCols = Number(cols) || (!headless && process.stdout.columns) || 100;
@@ -1121,7 +1122,10 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
 
   let tmuxTarget = null;
   let argv;
-  if (tmux) {
+  const session = runtime === 'native' ? null : containerSession(runtime);
+  if (session) {
+    argv = session.argv;
+  } else if (tmux) {
     tmuxTarget = safeTmuxTarget(tmux);
     if (!tmuxTarget) throw new Error('Invalid --tmux session name (must not start with "-" or contain control characters)');
     argv = ['tmux', 'new-session', '-A', '-s', tmuxTarget];
@@ -1503,6 +1507,7 @@ async function opTerm({ mode = 'ro', cmd, tmux, cols, rows, title, headless = fa
   process.on('SIGTERM', onSig);
 
   await pyDone;
+  if (session) await session.close(execFileAsync);
   clearInterval(heartbeat);
   sseAc.abort();
   await flushOut();
@@ -1862,12 +1867,15 @@ async function opHost({
   maxWidth = 1280,
   tmux,
   cmd,
+  runtime,
   oscNotify = false,
 }) {
   const state = loadState();
   const scriptPath = path.resolve(fileURLToPath(import.meta.url));
   const hostId = state.identity.fingerprint;
-  const hostName = `${state.agentName} (${os.hostname()})`;
+  const engine = allowTerm ? await chooseHostRuntime({ runtime, tmux, cmd }, execFileAsync) : null;
+  const hostName = `${state.agentName} (${os.hostname()})${engine ? ' · ' + engine : ''}`;
+  if (engine) console.log(`Terminal runtime: ${engine}`);
 
   let termChild = null;
   let screenChild = null;
@@ -1907,6 +1915,7 @@ async function opHost({
     if (!allowTerm) return;
     if (termChild && termChild.exitCode === null) return;
     const args = [scriptPath, 'term', '--headless', rw ? '--rw' : '--ro'];
+    args.push('--runtime', engine);
     if (tmux) args.push('--tmux', String(tmux));
     if (cmd) args.push('--cmd', String(cmd));
     if (oscNotify) args.push('--osc-notify');
@@ -2026,7 +2035,7 @@ async function commandExists(bin, args = ['--version']) {
   }
 }
 
-async function opInstallHost(rawUrl, { name, tmux, noTmux = false, rw = false, oscNotify = false } = {}) {
+async function opInstallHost(rawUrl, { name, tmux, runtime, agent, noTmux = false, rw = false, oscNotify = false } = {}) {
   if (!rawUrl) {
     throw new Error('Usage: node collar.mjs install-host "<room-or-invite-link>" [--name <name>] [--tmux <session> | --no-tmux] [--rw] [--osc-notify] [--agent [<agent-invite-link>]]');
   }
@@ -2042,8 +2051,10 @@ async function opInstallHost(rawUrl, { name, tmux, noTmux = false, rw = false, o
   }
 
   const slug = sanitizeHostSlug(name || os.hostname().split('.')[0] || 'host');
+  // Resolve before consuming an invite. Pin the result for service restarts.
+  const engine = await chooseHostRuntime({ runtime, tmux, agent }, execFileAsync);
   let tmuxSession = null;
-  if (!noTmux) {
+  if (engine === 'native' && !noTmux) {
     if (typeof tmux === 'string' && tmux.trim()) {
       tmuxSession = validateTmuxSession(tmux);
       if (!tmuxSession) {
@@ -2081,7 +2092,7 @@ async function opInstallHost(rawUrl, { name, tmux, noTmux = false, rw = false, o
     else process.env.COLLAR_STATE_DIR = prevStateDir;
   }
 
-  const hostArgs = buildHostArgs({ rw, tmux: tmuxSession, oscNotify });
+  const hostArgs = buildHostArgs({ rw, tmux: tmuxSession, oscNotify, runtime: engine });
   const serviceBody =
     platform === 'darwin'
       ? renderLaunchdPlist({
@@ -2130,6 +2141,7 @@ async function opInstallHost(rawUrl, { name, tmux, noTmux = false, rw = false, o
   return {
     slug: paths.slug,
     roomId: joined.roomId,
+    runtime: engine,
     tmux: tmuxSession,
     rw,
     oscNotify,
@@ -2959,6 +2971,7 @@ Commands:
   screen [--ro | --rw] [--fps 4] [--max-width 1280] Share live E2EE screen in room
   host [--allow-term] [--allow-screen] [--rw] [--osc-notify]       Wait for owner to start/stop term or screen
   install-host <room-url> [--name <n>] [--tmux <s>] [--rw]         Install persistent headless terminal host service
+    --runtime auto|container|apptainer|docker|podman|native|menu             Host shell selection (host and install-host)
     --agent [<agent-invite-link>]                                  Join and start the first available local agent
   uninstall-host [--name <n>]                                      Stop and remove installed host service
   leave [reason]                                    Announce departure and leave room
@@ -3024,6 +3037,7 @@ Commands:
       const mode = flags.rw ? 'rw' : 'ro';
       const res = await opTerm({
         mode,
+        runtime: flags.runtime,
         cmd: typeof flags.cmd === 'string' ? flags.cmd : positionals.join(' ').trim() || undefined,
         tmux: typeof flags.tmux === 'string' ? flags.tmux : undefined,
         cols: flags.cols,
@@ -3050,6 +3064,7 @@ Commands:
     } else if (cmd === 'host') {
       const hasExplicit = Boolean(flags['allow-term'] || flags['allow-screen']);
       await opHost({
+        runtime: flags.runtime,
         allowTerm: hasExplicit ? Boolean(flags['allow-term']) : true,
         allowScreen: hasExplicit ? Boolean(flags['allow-screen']) : true,
         rw: Boolean(flags.rw),
@@ -3061,6 +3076,8 @@ Commands:
       });
     } else if (cmd === 'install-host') {
       const res = await opInstallHost(positionals[0], {
+        runtime: flags.runtime,
+        agent: flags.agent,
         name: typeof flags.name === 'string' ? flags.name : undefined,
         tmux: typeof flags.tmux === 'string' ? flags.tmux : undefined,
         noTmux: Boolean(flags['no-tmux']),
@@ -3069,6 +3086,7 @@ Commands:
       });
       console.log(`Installed Collar terminal host "${res.slug}" in room ${res.roomId}`);
       console.log(`  Service : ${res.serviceName} (${res.servicePath})`);
+      console.log(`  Runtime : ${res.runtime}`);
       console.log(`  Mode    : ${res.rw ? 'interactive (--rw)' : 'read-only (--ro)'}${res.tmux ? `, persistent tmux "${res.tmux}"` : ''}${res.oscNotify ? ', OSC push on' : ''}`);
       if (res.lingerHint) console.log(`  Note    : ${res.lingerHint}`);
       console.log(`  Remove  : "${res.nodePath}" "${res.installScript}" uninstall-host --name "${res.slug}"`);

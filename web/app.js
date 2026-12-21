@@ -3345,6 +3345,10 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
   }
 
   async function showConnectTerminalHostDialog() {
+    if (!INSTALL_HOST_SHA256 || !CLIENT_SHA256) {
+      showToast('The terminal host installer is unavailable on this relay.');
+      return;
+    }
     let link = canonicalUrl;
     if (roomMode === 'invite') {
       const inv = await createInvite('Terminal host', 86400000, 'host').catch(() => null);
@@ -3352,23 +3356,33 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       link = inv.link;
     }
     let agentLink = '';
-    const buildCmd = (rw, tmux, oscNotify, agent) => {
+    const buildCmd = (rw, tmux, oscNotify, agent, runtime) => {
+      if (!['auto', 'container', 'apptainer', 'docker', 'podman', 'native', 'menu'].includes(runtime)) return '';
       const safeTmux = String(tmux || '').trim().replace(/[^A-Za-z0-9._:@/-]+/g, '').replace(/^-+/, '');
       const args =
-        `'${link}'` +
+        `'${link}' --runtime ${runtime}` +
         (rw ? ' --rw' : '') +
         (safeTmux ? ` --tmux '${safeTmux}'` : '') +
         (oscNotify ? ' --osc-notify' : '') +
         (agent ? ' --agent' + (agentLink ? ` '${agentLink}'` : '') : '');
-      const verifyStep = INSTALL_HOST_SHA256
-        ? ` && ((command -v sha256sum >/dev/null && sha256sum "$f" || shasum -a 256 "$f") | grep -q '^${INSTALL_HOST_SHA256} ' || { echo 'install-host.sh checksum mismatch' >&2; exit 1; })`
-        : '';
+      const verifyStep = ` && ((command -v sha256sum >/dev/null && sha256sum "$f" || shasum -a 256 "$f") | grep -q '^${INSTALL_HOST_SHA256} ' || { echo 'install-host.sh checksum mismatch' >&2; exit 1; })`;
       return `(f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -fsSL ${BASE_ORIGIN}/install-host.sh -o "$f"${verifyStep} && sh "$f" ${args})`;
     };
 
     const modal = openModal(
       'Connect Terminal Host',
-      `<p class="dialog-text">Run this on a Linux server (systemd) or headless Mac (launchd) to register a persistent terminal host for this room. Installs a private Node runtime and client under <code>~/.local/share/collar/</code> (no system packages); uses <code>tmux</code> automatically when installed.</p>
+      `<p class="dialog-text">Run the setup command on the Mac or Linux machine you want to join. It installs a local user service with a private Node client. Python 3 is required.</p>
+       <label class="field-label" for="host-runtime">Terminal shell</label>
+       <select class="input" id="host-runtime" aria-describedby="host-runtime-hint">
+         <option value="auto">Automatic</option>
+         <option value="container">Containers only</option>
+         <option value="apptainer">Apptainer only</option>
+         <option value="docker">Docker only</option>
+         <option value="podman">Podman only</option>
+         <option value="native">Native account shell</option>
+         <option value="menu">Choose on the host during setup</option>
+       </select>
+       <p class="dialog-hint" id="host-runtime-hint" aria-live="polite"></p>
        <div style="display:flex;flex-direction:column;gap:8px;margin:10px 0;">
          <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
            <input type="checkbox" id="host-opt-rw" />
@@ -3382,7 +3396,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
            <input type="checkbox" id="host-opt-agent" />
            <span>Start an agent on this host and join it to the room</span>
          </label>
-         <p class="dialog-hint" style="margin:0 0 0 24px">Uses the first CLI on PATH in this order: agy, claude, codex, opencode. Starts in the current directory in tmux or this terminal. Check the CLI for sign-in and approval prompts.${roomMode === 'invite' ? ' Creates a separate one-day agent invite.' : ''}</p>
+         <p class="dialog-hint" id="host-agent-hint" style="margin:0 0 0 24px">Uses the first CLI on PATH in this order: agy, claude, codex, opencode. Starts in the current directory in tmux or this terminal. Check the CLI for sign-in and approval prompts.${roomMode === 'invite' ? ' Creates a separate one-day agent invite.' : ''}</p>
          <label style="display:flex;align-items:center;gap:8px;font-size:13px;">
            <span style="white-space:nowrap;">tmux session (optional):</span>
            <input class="input" id="host-opt-tmux" type="text" placeholder="defaults to hostname" style="flex:1;padding:6px 8px;font-size:13px;" />
@@ -3395,6 +3409,8 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
        <p class="dialog-hint" style="margin-top:10px;">${roomMode === 'invite' ? 'Includes a single-use invite valid for 1 day. ' : ''}To uninstall the host, run <code>~/.local/share/collar/node/bin/node ~/.local/share/collar/collar.mjs uninstall-host</code>.</p>`
     );
 
+    const runtimeEl = modal.querySelector('#host-runtime');
+    const runtimeHint = modal.querySelector('#host-runtime-hint');
     const rwEl = modal.querySelector('#host-opt-rw');
     const oscEl = modal.querySelector('#host-opt-osc');
     const tmuxEl = modal.querySelector('#host-opt-tmux');
@@ -3402,11 +3418,27 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     const copyBtn = modal.querySelector('#host-copy-cmd');
     const cmdEl = modal.querySelector('#host-install-cmd');
     const updateCmd = () => {
+      const runtime = runtimeEl.value;
+      const native = runtime === 'native';
       const pending = agentEl.checked && roomMode === 'invite' && !agentLink;
-      copyBtn.disabled = pending;
-      cmdEl.textContent = pending ? 'Creating agent invite…' :
-        buildCmd(rwEl.checked, tmuxEl.value, oscEl.checked, agentEl.checked);
+      runtimeEl.disabled = pending;
+      tmuxEl.closest('label').style.display = native ? 'flex' : 'none';
+      agentEl.closest('label').style.display = native ? 'flex' : 'none';
+      modal.querySelector('#host-agent-hint').hidden = !native;
+      runtimeHint.textContent = runtime === 'auto'
+        ? 'Tries a temporary Alpine shell with Apptainer, Docker, then Podman. If all fail, setup uses your native account and its files.'
+        : runtime === 'container' ? 'Tries Apptainer, Docker, then Podman. Setup stops if none can start the shell.'
+        : native ? 'Uses this account and its files. Uses tmux when available.'
+        : runtime === 'menu' ? 'Select a runtime in an interactive terminal during installation.'
+        : 'Temporary Alpine shell without a shared home directory. Setup stops if this engine is unavailable.';
+      const command = buildCmd(rwEl.checked, native ? tmuxEl.value : '', oscEl.checked, native && agentEl.checked, runtime);
+      copyBtn.disabled = pending || !command;
+      cmdEl.textContent = pending ? 'Creating agent invite…' : command;
     };
+    runtimeEl.addEventListener('change', () => {
+      agentEl.checked = false;
+      updateCmd();
+    });
     updateCmd();
     rwEl.addEventListener('change', updateCmd);
     oscEl.addEventListener('change', updateCmd);

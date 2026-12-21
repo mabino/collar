@@ -18,8 +18,9 @@ export function validateTmuxSession(raw) {
   return s;
 }
 
-export function buildHostArgs({ rw = false, tmux = null, oscNotify = false } = {}) {
+export function buildHostArgs({ rw = false, tmux = null, oscNotify = false, runtime } = {}) {
   const args = ['host', '--allow-term'];
+  if (runtime) args.push('--runtime', runtime);
   if (rw) args.push('--rw');
   if (tmux) args.push('--tmux', String(tmux));
   if (oscNotify) args.push('--osc-notify');

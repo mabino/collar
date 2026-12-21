@@ -1472,8 +1472,9 @@ function validateTmuxSession(raw) {
   if (!s || s.startsWith("-") || /[\x00-\x1f\x7f]/.test(s)) return null;
   return s;
 }
-function buildHostArgs({ rw = false, tmux = null, oscNotify = false } = {}) {
+function buildHostArgs({ rw = false, tmux = null, oscNotify = false, runtime } = {}) {
   const args = ["host", "--allow-term"];
+  if (runtime) args.push("--runtime", runtime);
   if (rw) args.push("--rw");
   if (tmux) args.push("--tmux", String(tmux));
   if (oscNotify) args.push("--osc-notify");
@@ -2029,6 +2030,133 @@ import os from "node:os";
 import path3 from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
+
+// client/host-runtime.mjs
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+var engines = ["apptainer", "docker", "podman"];
+var image = "docker.io/library/alpine@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2";
+function containerArgs(engine, { probe = false, cidfile } = {}) {
+  const command = probe ? ["/bin/true"] : ["/bin/sh", "-i"];
+  if (engine === "apptainer") {
+    return [
+      "exec",
+      "--containall",
+      "--cleanenv",
+      "--no-mount",
+      "cwd,bind-paths",
+      "--net",
+      "--network",
+      "none",
+      "--cwd",
+      "/tmp",
+      "docker://" + image,
+      ...command
+    ];
+  }
+  if (engine !== "docker" && engine !== "podman") throw new Error("Invalid container runtime");
+  return [
+    "run",
+    "--rm",
+    "--network",
+    "none",
+    "--read-only",
+    "--cap-drop",
+    "ALL",
+    "--security-opt",
+    "no-new-privileges",
+    "--user",
+    "65534:65534",
+    "--tmpfs",
+    "/tmp:rw,nosuid,nodev,size=64m,mode=1777",
+    "-w",
+    "/tmp",
+    ...cidfile ? ["--cidfile", cidfile] : [],
+    ...probe ? [] : ["-it"],
+    image,
+    ...command
+  ];
+}
+async function selectRuntime(request, run) {
+  if (request === "native") return request;
+  const probeAll = request === "auto" || request === "container";
+  if (!probeAll && !engines.includes(request)) {
+    throw new Error("Invalid --runtime. Choose auto, container, apptainer, docker, podman, native or menu.");
+  }
+  for (const engine of probeAll ? engines : [request]) {
+    try {
+      await run(engine, containerArgs(engine, { probe: true }), 6e4);
+      return engine;
+    } catch {
+      if (!probeAll) throw new Error(`Cannot start the pinned shell with ${engine}. Check engine access and image availability.`);
+    }
+  }
+  if (request === "container") throw new Error("No container runtime passed the probe. Native fallback disabled.");
+  return "native";
+}
+async function chooseHostRuntime({ runtime, tmux, cmd, agent }, run) {
+  const needsNative = tmux || cmd || agent;
+  let requested = runtime ?? (needsNative ? "native" : "auto");
+  if (requested === "menu") requested = await runtimeMenu();
+  if (needsNative && requested !== "native") {
+    throw new Error("Select --runtime native for --tmux, --cmd or --agent.");
+  }
+  const selected = await selectRuntime(requested, run);
+  if (requested === "auto" && selected === "native") {
+    console.warn("No container runtime passed the probe. Using the native account shell.");
+  }
+  return selected;
+}
+function containerSession(engine) {
+  if (!engines.includes(engine)) throw new Error("Invalid container runtime");
+  const dir = engine === "apptainer" ? null : mkdtempSync(join(tmpdir(), "collar-pty-"));
+  const cidfile = dir && join(dir, "cid");
+  return {
+    argv: [engine, ...containerArgs(engine, { cidfile })],
+    async close(run) {
+      if (!dir) return;
+      try {
+        if (existsSync(cidfile)) {
+          const id2 = readFileSync(cidfile, "utf8").trim();
+          if (/^[a-f0-9]{64}$/.test(id2)) await run(engine, ["stop", "--time", "1", id2], 5e3);
+        }
+      } catch {
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  };
+}
+async function runtimeMenu() {
+  const input = process.stdin;
+  const out = process.stderr;
+  if (!input.isTTY || !out.isTTY) throw new Error("--runtime menu requires a terminal. Specify a runtime instead.");
+  const options = ["auto", ...engines, "native", "container"];
+  const color = (code, text) => process.env.NO_COLOR !== void 0 || process.env.TERM === "dumb" ? text : `\x1B[${code}m${text}\x1B[0m`;
+  const prompt2 = createInterface({ input, output: out });
+  try {
+    out.write(color("1;36", "\nCollar  /  Terminal Host\n"));
+    out.write("Choose the shell for this host. Containers use a temporary Linux filesystem.\n");
+    for (const [i, name] of options.entries()) {
+      const hint = name === "auto" ? "  Apptainer \u2192 Docker \u2192 Podman \u2192 native" : name === "container" ? "  Apptainer \u2192 Docker \u2192 Podman only" : name === "native" ? "  This account and its files" : "  Require this engine";
+      out.write(`  ${color("1;33", i + 1)}  ${color("1", name.padEnd(10))}${hint}
+`);
+    }
+    out.write("Select 1\u20136 or a name, q to cancel  \u203A ");
+    for await (const line of prompt2) {
+      const key = line.trim().toLowerCase();
+      if (key === "q") break;
+      if (options.includes(key)) return key;
+      if (/^[1-6]$/.test(key)) return options[Number(key) - 1];
+      out.write("Choose 1\u20136 or q  \u203A ");
+    }
+    throw new Error("Cancelled.");
+  } finally {
+    prompt2.close();
+  }
+}
 
 // client/host-agent.mjs
 import fs from "node:fs";
@@ -2967,7 +3095,7 @@ async function captureTmuxSnapshot(sessionName) {
     return null;
   }
 }
-async function opTerm({ mode = "ro", cmd, tmux, cols, rows, title, headless = false, oscNotify = false }) {
+async function opTerm({ mode = "ro", runtime = "native", cmd, tmux, cols, rows, title, headless = false, oscNotify = false }) {
   const state = loadState();
   const sessionId = b64uEncode(randomBytes3(8));
   const initCols = Number(cols) || !headless && process.stdout.columns || 100;
@@ -2975,7 +3103,10 @@ async function opTerm({ mode = "ro", cmd, tmux, cols, rows, title, headless = fa
   const interactive = !headless && process.stdin.isTTY && process.stdout.isTTY;
   let tmuxTarget = null;
   let argv;
-  if (tmux) {
+  const session = runtime === "native" ? null : containerSession(runtime);
+  if (session) {
+    argv = session.argv;
+  } else if (tmux) {
     tmuxTarget = safeTmuxTarget(tmux);
     if (!tmuxTarget) throw new Error('Invalid --tmux session name (must not start with "-" or contain control characters)');
     argv = ["tmux", "new-session", "-A", "-s", tmuxTarget];
@@ -3315,6 +3446,7 @@ async function opTerm({ mode = "ro", cmd, tmux, cols, rows, title, headless = fa
   process.on("SIGINT", onSig);
   process.on("SIGTERM", onSig);
   await pyDone;
+  if (session) await session.close(execFileAsync);
   clearInterval(heartbeat);
   sseAc.abort();
   await flushOut();
@@ -3652,12 +3784,15 @@ async function opHost({
   maxWidth = 1280,
   tmux,
   cmd,
+  runtime,
   oscNotify = false
 }) {
   const state = loadState();
   const scriptPath = path3.resolve(fileURLToPath(import.meta.url));
   const hostId = state.identity.fingerprint;
-  const hostName = `${state.agentName} (${os.hostname()})`;
+  const engine = allowTerm ? await chooseHostRuntime({ runtime, tmux, cmd }, execFileAsync) : null;
+  const hostName = `${state.agentName} (${os.hostname()})${engine ? " \xB7 " + engine : ""}`;
+  if (engine) console.log(`Terminal runtime: ${engine}`);
   let termChild = null;
   let screenChild = null;
   let running = true;
@@ -3692,6 +3827,7 @@ async function opHost({
     if (!allowTerm) return;
     if (termChild && termChild.exitCode === null) return;
     const args = [scriptPath, "term", "--headless", rw ? "--rw" : "--ro"];
+    args.push("--runtime", engine);
     if (tmux) args.push("--tmux", String(tmux));
     if (cmd) args.push("--cmd", String(cmd));
     if (oscNotify) args.push("--osc-notify");
@@ -3795,7 +3931,7 @@ async function commandExists(bin, args = ["--version"]) {
     return false;
   }
 }
-async function opInstallHost(rawUrl, { name, tmux, noTmux = false, rw = false, oscNotify = false } = {}) {
+async function opInstallHost(rawUrl, { name, tmux, runtime, agent, noTmux = false, rw = false, oscNotify = false } = {}) {
   if (!rawUrl) {
     throw new Error('Usage: node collar.mjs install-host "<room-or-invite-link>" [--name <name>] [--tmux <session> | --no-tmux] [--rw] [--osc-notify] [--agent [<agent-invite-link>]]');
   }
@@ -3810,8 +3946,9 @@ async function opInstallHost(rawUrl, { name, tmux, noTmux = false, rw = false, o
     throw new Error("python3 is required to allocate PTYs for remote terminal sessions.");
   }
   const slug = sanitizeHostSlug(name || os.hostname().split(".")[0] || "host");
+  const engine = await chooseHostRuntime({ runtime, tmux, agent }, execFileAsync);
   let tmuxSession = null;
-  if (!noTmux) {
+  if (engine === "native" && !noTmux) {
     if (typeof tmux === "string" && tmux.trim()) {
       tmuxSession = validateTmuxSession(tmux);
       if (!tmuxSession) {
@@ -3845,7 +3982,7 @@ async function opInstallHost(rawUrl, { name, tmux, noTmux = false, rw = false, o
     if (prevStateDir === void 0) delete process.env.COLLAR_STATE_DIR;
     else process.env.COLLAR_STATE_DIR = prevStateDir;
   }
-  const hostArgs = buildHostArgs({ rw, tmux: tmuxSession, oscNotify });
+  const hostArgs = buildHostArgs({ rw, tmux: tmuxSession, oscNotify, runtime: engine });
   const serviceBody = platform === "darwin" ? renderLaunchdPlist({
     label: paths.label,
     nodePath: process.execPath,
@@ -3888,6 +4025,7 @@ async function opInstallHost(rawUrl, { name, tmux, noTmux = false, rw = false, o
   return {
     slug: paths.slug,
     roomId: joined.roomId,
+    runtime: engine,
     tmux: tmuxSession,
     rw,
     oscNotify,
@@ -4633,6 +4771,7 @@ Commands:
   screen [--ro | --rw] [--fps 4] [--max-width 1280] Share live E2EE screen in room
   host [--allow-term] [--allow-screen] [--rw] [--osc-notify]       Wait for owner to start/stop term or screen
   install-host <room-url> [--name <n>] [--tmux <s>] [--rw]         Install persistent headless terminal host service
+    --runtime auto|container|apptainer|docker|podman|native|menu             Host shell selection (host and install-host)
     --agent [<agent-invite-link>]                                  Join and start the first available local agent
   uninstall-host [--name <n>]                                      Stop and remove installed host service
   leave [reason]                                    Announce departure and leave room
@@ -4694,6 +4833,7 @@ Commands:
       const mode = flags.rw ? "rw" : "ro";
       const res = await opTerm({
         mode,
+        runtime: flags.runtime,
         cmd: typeof flags.cmd === "string" ? flags.cmd : positionals.join(" ").trim() || void 0,
         tmux: typeof flags.tmux === "string" ? flags.tmux : void 0,
         cols: flags.cols,
@@ -4720,6 +4860,7 @@ Commands:
     } else if (cmd === "host") {
       const hasExplicit = Boolean(flags["allow-term"] || flags["allow-screen"]);
       await opHost({
+        runtime: flags.runtime,
         allowTerm: hasExplicit ? Boolean(flags["allow-term"]) : true,
         allowScreen: hasExplicit ? Boolean(flags["allow-screen"]) : true,
         rw: Boolean(flags.rw),
@@ -4731,6 +4872,8 @@ Commands:
       });
     } else if (cmd === "install-host") {
       const res = await opInstallHost(positionals[0], {
+        runtime: flags.runtime,
+        agent: flags.agent,
         name: typeof flags.name === "string" ? flags.name : void 0,
         tmux: typeof flags.tmux === "string" ? flags.tmux : void 0,
         noTmux: Boolean(flags["no-tmux"]),
@@ -4739,6 +4882,7 @@ Commands:
       });
       console.log(`Installed Collar terminal host "${res.slug}" in room ${res.roomId}`);
       console.log(`  Service : ${res.serviceName} (${res.servicePath})`);
+      console.log(`  Runtime : ${res.runtime}`);
       console.log(`  Mode    : ${res.rw ? "interactive (--rw)" : "read-only (--ro)"}${res.tmux ? `, persistent tmux "${res.tmux}"` : ""}${res.oscNotify ? ", OSC push on" : ""}`);
       if (res.lingerHint) console.log(`  Note    : ${res.lingerHint}`);
       console.log(`  Remove  : "${res.nodePath}" "${res.installScript}" uninstall-host --name "${res.slug}"`);
