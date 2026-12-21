@@ -89,16 +89,27 @@ Open `http://localhost:8787` (use HTTPS via Caddy, Nginx, or Tailscale Serve for
 
 To expose a persistent terminal on a headless Linux server (such as a homelab host or VPS) or headless Mac without a GUI:
 
+The relay serves the installer. Run it on each machine you want to join. Even if that machine also runs the relay, start setup in a separate native terminal. The local client requires Python 3 and handles the connection and PTY.
+
+Choose **Terminal shell** in the dialog or pass `--runtime` to `install-host` or `host --allow-term`.
+
+- **Automatic** (`auto`, default) tries Apptainer, Docker, then Podman by running a short command in the pinned Alpine image. **If all fail, including on download failure, the terminal uses your native account.** The first run may download an image.
+- **Apptainer**, **Docker** or **Podman** requires that engine. Use one of these to prevent native fallback. Each terminal opens a temporary Alpine shell. The client requests no network and does not share your home directory. Check your engine's local mount and isolation policies. The service user must have access to the engine, its image and any required daemon.
+- **Native account shell** (`native`) gives access to the machine's own tools and files. Explicit `--tmux`, `--cmd` or `--agent` options imply native when the runtime is omitted.
+- **Choose on the host** (`menu`) prompts in the setup terminal. Set `NO_COLOR` for plain text.
+
+Installation saves the selected engine in the user service. A later engine failure cannot switch the installed service to native. The runtime only affects Terminal Host sessions. Standalone `term` and screen sharing retain their defaults.
+
 1. In the Collar room menu, choose **Connect Terminal Host** to generate a single-use, SHA-256-verified setup command (with optional `--rw`, `--tmux`, and `--osc-notify` flags), or run directly on the host (no system `node` install required):
    ```sh
    curl -fsSL https://collar.example.com/install-host.sh -o install-host.sh
    curl -fsS https://collar.example.com/install-host.sh.sha256 | sha256sum -c -
-   sh install-host.sh "<room-or-invite-link>" --rw --tmux homelab
+   sh install-host.sh "<room-or-invite-link>" --runtime menu --name homelab --rw
    ```
 2. `install-host.sh` installs a pinned, SHA-256-verified private Node.js runtime and `collar.mjs` under `~/.local/share/collar/` (zero `apt`/global packages), joins the room using an isolated state directory (`~/.local/share/collar/hosts/<name>`), and installs/starts a persistent user service:
    - **Linux:** `~/.config/systemd/user/collar-host-<name>.service` with `KillMode=process` (so restarting the service or clicking **Stop Term** never kills detached `tmux` sessions). If user lingering is disabled, `install-host` prints the one-time `sudo loginctl enable-linger <user>` command so the host survives logout and reboot.
    - **macOS (headless):** `~/Library/LaunchAgents/com.collar.host.<name>.plist` via `launchctl`.
-3. Open the room from any browser/phone and tap the **Terminal** icon—or attach directly from another terminal with `node collar.mjs attach`. When `tmux` is installed on the host, `install-host` uses a persistent `tmux` session by default (pass `--no-tmux` to disable).
+3. Open the room from any browser/phone and tap the **Terminal** icon—or attach directly from another terminal with `node collar.mjs attach`. When using the native shell with `tmux` installed on the host, `install-host` uses a persistent `tmux` session by default (pass `--no-tmux` to disable).
 4. To remove the service, leave the room, and wipe `~/.local/share/collar/` (when no other hosts remain; existing `tmux` sessions stay alive):
    ```sh
    ~/.local/share/collar/node/bin/node ~/.local/share/collar/collar.mjs uninstall-host --name homelab
@@ -106,7 +117,7 @@ To expose a persistent terminal on a headless Linux server (such as a homelab ho
 
 ### Optional agent during host setup
 
-Check **Start an agent on this host and join it to the room** in **Connect Terminal Host**. Run the generated command from the directory where you want the agent to work. The installer looks for an executable on PATH in the order `agy`, `claude`, `codex`, `opencode`. It starts only the first match and leaves the terminal host installed if the agent cannot start.
+Select **Native account shell** and check **Start an agent on this host and join it to the room** in **Connect Terminal Host**. Run the generated command from the directory where you want the agent to work. The installer looks for an executable on PATH in the order `agy`, `claude`, `codex`, `opencode`. It starts only the first match and leaves the terminal host installed if the agent cannot start.
 
 For manual setup, append `--agent` in an open room or `--agent "<separate-agent-invite-link>"` in an invite-only room. The dialog creates the second single-use invite automatically. The agent joins with separate keys under the host’s `agent/` directory. Its initial prompt uses the installed client to send a ready message and listen for verified requests. Keep the setup command private.
 

@@ -111,7 +111,17 @@ test('collar.mjs install-host and uninstall-host end-to-end against invite-only 
   assert.notEqual(refused.code, 0);
   assert.match(refused.stderr, /Refusing owner pairing link/);
 
-  // Install into isolated fakeHome with --no-tmux (so test works regardless of whether tmux is installed).
+  // Simulate a stopped Docker daemon, then a usable Podman. A forced engine
+  // must fail before redeeming the invite, and auto must pin the working engine.
+  const engines = path.join(fakeHome, 'engines');
+  fs.mkdirSync(engines);
+  for (const engine of ['apptainer', 'docker', 'podman']) {
+    fs.writeFileSync(path.join(engines, engine), '#!/bin/sh\nexit ' + (engine === 'podman' ? 0 : 1), { mode: 0o755 });
+  }
+  const engineEnv = { PATH: engines + ':' + process.env.PATH };
+  const failed = await runCli(['install-host', inviteLink, '--runtime', 'docker'], engineEnv);
+  assert.notEqual(failed.code, 0);
+  assert.ok(!failed.stderr.includes(roomSecret));
   const installed = await runCli([
     'install-host',
     inviteLink,
@@ -120,7 +130,7 @@ test('collar.mjs install-host and uninstall-host end-to-end against invite-only 
     '--no-tmux',
     '--rw',
     '--osc-notify',
-  ]);
+  ], engineEnv);
   assert.equal(installed.code, 0, installed.stderr);
   assert.match(installed.stdout, /Installed Collar terminal host "homelab"/);
 
@@ -130,6 +140,7 @@ test('collar.mjs install-host and uninstall-host end-to-end against invite-only 
   assert.equal(fs.existsSync(expected.servicePath), true);
   const serviceText = fs.readFileSync(expected.servicePath, 'utf8');
   assert.match(serviceText, /--allow-term/);
+  assert.match(serviceText, /--runtime[\s\S]*podman/);
   assert.match(serviceText, /--rw/);
   assert.match(serviceText, /--osc-notify/);
 
@@ -152,7 +163,7 @@ test('collar.mjs install-host and uninstall-host end-to-end against invite-only 
   const agentUrl = canonical + '.' + agentInvite.token;
   const bin = path.join(fakeHome, 'bin');
   fs.mkdirSync(bin);
-  const base = ['install-host', canonical, '--name', 'homelab', '--no-tmux'];
+  const base = ['install-host', canonical, '--name', 'homelab', '--no-tmux', '--runtime', 'native'];
   // With no agent installed, the host must survive and the second invite must remain usable.
   fs.writeFileSync(path.join(bin, 'python3'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   const missing = await runCli([...base, '--agent', agentUrl], { PATH: bin });
@@ -296,7 +307,7 @@ test('install-host.sh serves with matching SHA-256, supports --dry-run, verifies
   assert.equal(fs.readdirSync(fakeHome).length, 0);
 
   // 4. Checksum mismatch rejects the Node tarball without writing ~/.local/share/collar/node.
-  const bad = await runSh([roomUrl, '--name', 'alpha', '--no-tmux'], {
+  const bad = await runSh([roomUrl, '--runtime', 'native', '--name', 'alpha', '--no-tmux'], {
     COLLAR_NODE_SHA256: '0'.repeat(64),
   });
   assert.notEqual(bad.code, 0);
@@ -305,7 +316,7 @@ test('install-host.sh serves with matching SHA-256, supports --dry-run, verifies
 
   // 5. Real hermetic install #1: downloads mock Node + collar.mjs, installs service pointing to private Node.
   tarballRequests = 0;
-  const run1 = await runSh([roomUrl, '--name', 'alpha', '--no-tmux', '--rw']);
+  const run1 = await runSh([roomUrl, '--runtime', 'native', '--name', 'alpha', '--no-tmux', '--rw']);
   assert.equal(run1.code, 0, run1.stderr);
   assert.equal(tarballRequests, 1);
 
@@ -317,7 +328,7 @@ test('install-host.sh serves with matching SHA-256, supports --dry-run, verifies
   assert.ok(fs.readFileSync(alpha.servicePath, 'utf8').includes(alpha.installScript));
 
   // 6. Idempotent install #2 for a second host ("beta"): reuses cached private Node (0 extra tarball downloads).
-  const run2 = await runSh([roomUrl, '--name', 'beta', '--no-tmux']);
+  const run2 = await runSh([roomUrl, '--runtime', 'native', '--name', 'beta', '--no-tmux']);
   assert.equal(run2.code, 0, run2.stderr);
   assert.equal(tarballRequests, 1);
   const beta = hostPaths(fakeHome, 'beta', process.platform);
