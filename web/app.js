@@ -12,6 +12,7 @@ import {
   sealOwnerBundle, openOwnerBundle,
 } from './crypto.js';
 import { notificationRecord } from './notification-record.js';
+import { watchFirstFrame } from './screen-start.js';
 import { generateQrSvg } from './qr.js';
 import { MAX_ROOM_NAME_LEN, normalizeRoomName, resolveRoomNameUpdate } from './room-name.js';
 
@@ -978,7 +979,7 @@ async function initRoomView(roomId) {
         const t = state.terminals.get(state.openTermId);
         if (t) sendTermSyncRequest(t, 'reconnect');
       }
-      if (state.openScreenId) void sendScreenFrame({ kind: 'screen_sync', sessionId: state.openScreenId, formats: screenFormats });
+      if (state.openScreenId) syncScreen(state.screens.get(state.openScreenId));
     } else if (document.visibilityState === 'hidden' && state.openTermId) {
       const t = state.terminals.get(state.openTermId);
       if (t && t.viewerId && canControlSession(t) && t.mode === 'rw') {
@@ -1248,7 +1249,10 @@ async function initRoomView(roomId) {
     let changed = false;
     for (const sess of map.values()) {
       if (sess.active && (!hostId || sess.hostId === hostId)) {
-        if (kind === 'screen') closeScreenVideo(sess);
+        if (kind === 'screen') {
+          if (sess.open) closeScreenDrawer();
+          else closeScreenVideo(sess);
+        }
         sess.active = false;
         changed = true;
       }
@@ -1691,11 +1695,54 @@ async function initRoomView(roomId) {
     }
   }
 
+  function cancelScreenWait(s) {
+    s.cancelWait?.();
+    s.cancelWait = null;
+  }
+
+  function screenStatus(s, message, retry = false) {
+    if (!s.open || state.openScreenId !== s.sessionId) return;
+    const ph = document.getElementById('screen-placeholder');
+    if (!ph) return;
+    ph.querySelector('[role="status"]').textContent = message;
+    ph.querySelector('button').classList.toggle('hidden', !retry);
+    document.getElementById('screen-img')?.classList.add('hidden');
+    document.getElementById('screen-canvas')?.classList.add('hidden');
+    ph.classList.remove('hidden');
+  }
+
+  function syncScreen(s) {
+    if (!s?.open || !s.active || document.visibilityState === 'hidden') return;
+    cancelScreenWait(s);
+    const ph = document.getElementById('screen-placeholder');
+    const watching = () => s.open && s.active && state.openScreenId === s.sessionId &&
+      document.visibilityState !== 'hidden' && ph?.isConnected && !ph.classList.contains('hidden');
+    const request = () => sendScreenFrame({
+      kind: 'screen_sync', sessionId: s.sessionId, formats: s.jpegOnly ? ['jpeg'] : screenFormats, key: true,
+    }).catch(() => { /* A reconnect requests a fresh picture. */ });
+    if (watching() && !s.error) {
+      screenStatus(s, 'Waiting for first screen frame…');
+      s.cancelWait = watchFirstFrame({
+        watching,
+        retryJpeg() {
+          s.jpegOnly = true;
+          screenStatus(s, 'Still waiting. Requesting a JPEG frame…');
+          void request();
+        },
+        timedOut() {
+          screenStatus(s, 'No picture received. Check that the host is awake, unlocked and allowed to record the screen. Then retry or restart the share.', true);
+        },
+      });
+    }
+    void request();
+  }
+
   // ─── H.264 screen frames (WebCodecs) ─────────────────────────────────────────
   // Hosts send H.264 only when every viewer's screen_sync lists it. Frames carry `seq`; a gap
   // (the relay drops live frames for a viewer that falls behind) or a decoder error means the
   // picture is broken until the next keyframe, so drop deltas and ask the host for one.
   function closeScreenVideo(s) {
+    cancelScreenWait(s);
     const v = s.video;
     s.video = null;
     if (v?.decoder && v.decoder.state !== 'closed') {
@@ -1705,7 +1752,7 @@ async function initRoomView(roomId) {
 
   function requestScreenKeyframe(s) {
     const v = s.video;
-    if (!v || Date.now() - v.lastKeyRequest < 1000) return;
+    if (s.jpegOnly || !v || Date.now() - v.lastKeyRequest < 1000) return;
     v.lastKeyRequest = Date.now();
     void sendScreenFrame({ kind: 'screen_sync', sessionId: s.sessionId, formats: screenFormats, key: true });
   }
@@ -1729,17 +1776,19 @@ async function initRoomView(roomId) {
         }
         v.decoder = new VideoDecoder({
           output: (frame) => {
-            const canvas = s.open ? document.getElementById('screen-canvas') : null;
+            const canvas = s.open && s.video === v ? document.getElementById('screen-canvas') : null;
             if (canvas) {
               if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
                 canvas.width = frame.displayWidth;
                 canvas.height = frame.displayHeight;
               }
               canvas.getContext('2d').drawImage(frame, 0, 0);
+              cancelScreenWait(s);
+              s.error = '';
+              document.getElementById('screen-placeholder')?.classList.add('hidden');
               if (canvas.classList.contains('hidden')) {
                 canvas.classList.remove('hidden');
                 document.getElementById('screen-img')?.classList.add('hidden');
-                document.getElementById('screen-placeholder')?.classList.add('hidden');
               }
             }
             frame.close();
@@ -1786,6 +1835,8 @@ async function initRoomView(roomId) {
     if (s) {
       s.open = false;
       closeScreenVideo(s);
+      if (s.lastFrameUrl.startsWith('blob:')) URL.revokeObjectURL(s.lastFrameUrl);
+      s.lastFrameUrl = '';
     }
     state.openScreenId = null;
     updateLiveWatch();
@@ -1820,7 +1871,8 @@ async function initRoomView(roomId) {
         </div>
         <div class="screen-viewport">
           <div id="screen-placeholder" class="${s.lastFrameUrl ? 'hidden' : ''}" style="color:var(--muted);font-size:13px;padding:16px;text-align:center;max-width:420px;line-height:1.5;">
-            ${escapeHtml(s.error || 'Waiting for first screen frame...')}
+            <div role="status">${escapeHtml(s.error || 'Waiting for first screen frame…')}</div>
+            <button type="button" class="btn btn-secondary btn-sm ${s.error ? '' : 'hidden'}" style="margin-top:12px">Retry</button>
           </div>
           <img id="screen-img" class="screen-img ${canControl ? 'interactive' : ''} ${s.lastFrameUrl ? '' : 'hidden'}" src="${s.lastFrameUrl || ''}" alt="Remote screen" />
           <canvas id="screen-canvas" class="screen-img ${canControl ? 'interactive' : ''} hidden" aria-label="Remote screen"></canvas>
@@ -1848,6 +1900,20 @@ async function initRoomView(roomId) {
     document.body.appendChild(overlay);
     setupPanelFullscreen(overlay, { lockEscape: canControl });
     s.open = true;
+    overlay.querySelector('#screen-placeholder button').addEventListener('click', () => {
+      s.error = '';
+      updateLiveWatch(true);
+      syncScreen(s);
+    });
+    const picture = overlay.querySelector('#screen-img');
+    picture.onload = () => {
+      if (!s.open || !picture.isConnected) return;
+      cancelScreenWait(s);
+      s.error = '';
+      picture.classList.remove('hidden');
+      overlay.querySelector('#screen-canvas').classList.add('hidden');
+      overlay.querySelector('#screen-placeholder').classList.add('hidden');
+    };
 
     document.getElementById('close-screen-btn')?.addEventListener('click', closeScreenDrawer);
     overlay.addEventListener('click', (e) => {
@@ -1909,8 +1975,8 @@ async function initRoomView(roomId) {
       });
     }
 
-    // Frames stop while the drawer is closed, so always ask for the current one (a keyframe).
-    void sendScreenFrame({ kind: 'screen_sync', sessionId: s.sessionId, formats: screenFormats, key: true });
+    // Frames stop while the drawer is closed. Request a fresh picture on open.
+    syncScreen(s);
   }
 
   function handleScreenFrame(dec) {
@@ -1970,12 +2036,8 @@ async function initRoomView(roomId) {
       if (s) {
         s.error = payload.error || 'Screen capture failed';
         if (s.open) {
-          const ph = document.getElementById('screen-placeholder');
-          if (ph) {
-            ph.textContent = s.error;
-            ph.style.color = '#fca5a5';
-            ph.classList.remove('hidden');
-          }
+          cancelScreenWait(s);
+          screenStatus(s, s.error, true);
         } else {
           showToast(s.error);
         }
@@ -2014,13 +2076,8 @@ async function initRoomView(roomId) {
       s.error = '';
       if (s.open) {
         const img = document.getElementById('screen-img');
-        const ph = document.getElementById('screen-placeholder');
-        if (img) {
-          img.src = url;
-          img.classList.remove('hidden');
-        }
-        document.getElementById('screen-canvas')?.classList.add('hidden');
-        if (ph) ph.classList.add('hidden');
+        // Only a decoded image dismisses the first-frame prompt.
+        if (img) img.src = url;
       }
       return;
     }
@@ -2028,10 +2085,12 @@ async function initRoomView(roomId) {
     if (payload.kind === 'screen_end') {
       const s = state.screens.get(sid);
       if (s) {
-        closeScreenVideo(s);
+        if (s.open) {
+          closeScreenDrawer();
+          showToast('Screen sharing stopped');
+        } else closeScreenVideo(s);
         s.active = false;
         updateTerminalButton();
-        if (s.open) showToast('Screen sharing stopped');
       }
     }
   }
@@ -4161,6 +4220,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     ws.addEventListener('open', async () => {
       // Re-declare open drawers before any *_sync below, so their replies are delivered here.
       updateLiveWatch(true);
+      if (state.openScreenId) syncScreen(state.screens.get(state.openScreenId));
       void refreshAccess();
       renderHeaderStatus();
       if (room.isOwner) {
