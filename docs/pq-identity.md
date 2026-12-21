@@ -1,6 +1,6 @@
 # Post-quantum identities (key version 2)
 
-Collar rooms created from the web app after 2026-12-04 use **version-2 identities**: every key is a pair of an Ed25519 key and an ML-DSA-65 key (FIPS 204), and every signature is a pair that must verify in full. Breaking a v2 signature requires breaking both Ed25519 and ML-DSA-65. Version-1 rooms (Ed25519 only, 96-bit owner fingerprints) keep working unchanged.
+New rooms created from the web app use **version-2 identities**. Each identity combines Ed25519 and ML-DSA-65 (FIPS 204). Older version-1 rooms use Ed25519 with 96-bit owner fingerprints. Select the room name and check **Room identity** to see which format is pinned in this browser.
 
 ## What changes in a v2 room
 
@@ -9,13 +9,13 @@ Collar rooms created from the web app after 2026-12-04 use **version-2 identitie
 | Identity | Ed25519 | Ed25519 + ML-DSA-65 (32-byte seed) |
 | Identity id | Ed25519 public key; fingerprint = first 96 bits of SHA-256(key) | **kid** = base64url(SHA-256("collar-kid-v2" ‖ Ed25519 pub ‖ ML-DSA-65 pub)), 256 bits, 43 characters |
 | Owner pin in links | `#<secret>.<16-char fingerprint>` | `#<secret>.<43-char owner kid>` (`.invite` appended for invites) |
-| Envelope | `senderPubKey`, `signature` | adds `senderKid`, `pqSignature` (ML-DSA-65 over the same SHA-256 digest) |
+| Identity-signed envelope | `senderPubKey`, `signature` | adds `senderKid`, `pqSignature` (ML-DSA-65 over the same SHA-256 digest) |
 | Statements (grants, invites, mode, removal, relinquish, close) | `{statement, signature}` | `{statement, signature, pqSignature}`; subjects are kids |
 | Request auth (`X-Collar-Auth`) | `<ed25519>.<ts>.<sig>` | `<kid>.<ts>.<ed sig>.<ml-dsa sig>` |
 | Owner pairing link | `#pair=<secret>.<ed pub>.<ed seed>` | adds `.<ml-dsa seed>` |
 | Room secret | 128-bit (older rooms) | 256-bit |
 
-The AES-256-GCM message encryption and HKDF-SHA256 key derivation are unchanged. They were already quantum-safe with a 256-bit room secret.
+The AES-256-GCM message encryption and HKDF-SHA256 key derivation are unchanged. The identity version describes signing keys only.
 
 ## Key registry
 
@@ -26,8 +26,8 @@ ML-DSA-65 public keys are 1,952 bytes, too large to send with every message. The
 
 ## Verification rules
 
-- **Relay:** in a v2 room it refuses envelopes without a registered `senderKid` whose Ed25519 key matches, or without a valid `pqSignature`. It requires both halves on every owner and member statement and on auth tokens, and refuses v1 auth tokens.
-- **Clients** (web, CLI, Leash): in a v2 room they refuse any envelope or grant missing either half. They never fall back to Ed25519 alone.
+- **Identity signatures** require both halves in v2. The relay checks both on authenticated requests and membership actions. Chat messages, grants and remote input require hybrid signatures. Clients check the identity against the pinned key ID or the room registry.
+- **Live sessions** can use an Ed25519 session key registered with both identity signatures for up to 24 hours. Eligible terminal output, screen frames and host status updates can therefore carry a single signature. Clients check the signed binding and restrict the allowed message kinds. See [live frame rules](live-frames.md).
 - **Push notifications:** a Web Push payload (about 4 KB) cannot carry the 3,309-byte ML-DSA signature. In v2 rooms the relay sends no message preview, and the service worker shows a generic notification rather than content only Ed25519 checked.
 
 ## Implementations
@@ -43,8 +43,8 @@ Interoperability is tested: a seed gives the same public key in noble and Crypto
 
 ## Costs
 
-An ML-DSA-65 signature adds about 4.4 KB (base64url) to each envelope and request. Signing takes milliseconds in JavaScript. Terminal keystrokes and screen frames carry the extra signature; the relay's limits (1 MiB WebSocket frames, 6 KB auth header) allow for it.
+An ML-DSA-65 signature adds about 4.4 KB (base64url) to each identity-signed envelope and authenticated request. Terminal keystrokes carry the extra signature and the relay's limits (1 MiB WebSocket frames, 6 KB auth header) allow for it.
 
 ## Not covered here
 
-The room secret in a link is still the only key for message content, and expiring a guest link does not rotate it. See [pq-rekey-plan.md](pq-rekey-plan.md).
+The room secret in a link is still the only key for message content, and remains unchanged when an invitation expires or a member is removed. Create a fresh room and invite trusted members to change the key. See [pq-rekey-plan.md](pq-rekey-plan.md).

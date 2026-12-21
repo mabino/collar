@@ -2773,6 +2773,13 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
           <div>
             <div class="field-label">Your device fingerprint</div>
             <div class="fingerprint">${escapeHtml(formatFingerprint(room.identity.fingerprint))}</div>
+          </div>
+          <div>
+            <div class="field-label">Room identity</div>
+            <div class="identity-version">${roomV2 ? 'v2 · Ed25519 + ML-DSA-65' : 'v1 · Ed25519 only'}</div>
+            ${roomV2 ? '<p class="dialog-hint" style="text-align:left;margin-bottom:0">Live output may use a temporary Ed25519 key registered with both signatures.</p>' : ''}
+          </div>
+          <div>
             <div class="field-label">Owner key fingerprint</div>
             <div class="fingerprint">${escapeHtml(formatFingerprint(ownerFingerprint))}</div>
           </div>
@@ -3223,7 +3230,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       const res = await jsonPost('/invites/revoke', await signAdmin(['collar-invite-revoke-v1', roomId, b.dataset.revokeInvite, Date.now()])).catch(() => null);
       if (!res?.ok) { showToast('Could not revoke the invite'); b.disabled = false; return; }
       if (shownInvite?.id === b.dataset.revokeInvite) shownInvite = null;
-      showToast('Invite revoked');
+      showToast('Invite revoked. The shared room key stays the same.');
       await showInvitePeopleDialog();
     }));
     modal.querySelectorAll('[data-promote]').forEach((button) => button.onclick = async () => {
@@ -3259,7 +3266,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     modal.querySelectorAll('[data-remove-member]').forEach((b) => b.addEventListener('click', async () => {
       const ok = await confirmDialog({
         title: `Remove ${b.dataset.memberLabel}?`,
-        body: 'This device is disconnected right away and loses any control grant. To come back it needs a new invite. It can still read messages it already received.',
+        body: 'This device is disconnected right away and loses any control grant. To come back it needs a new invite. It keeps the shared key and can decrypt any room messages it obtains. Start a new room for a fresh key.',
         confirmLabel: 'Remove',
         danger: true,
       });
@@ -3289,7 +3296,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     const dlg = buildDialog('Expire guest link?', `
       <p class="dialog-text">The guest link stops working right away and the room switches to single-use invites. Devices you keep below stay in. Everyone else is disconnected and needs a new invite.</p>
       ${rows.length ? `<div class="keep-list">${rows.join('')}</div>` : '<p class="access-empty">No other devices have been seen in this room.</p>'}
-      <p class="dialog-hint" style="text-align:left">Anyone who saved the link can still decrypt messages they already received.</p>
+      <p class="dialog-hint" style="text-align:left">The link contains the shared key. Anyone who saved it can still decrypt room messages they obtain. Start a new room for a fresh key.</p>
       <div class="dialog-actions">
         <button class="btn btn-secondary" data-dialog-cancel>Cancel</button>
         <button class="btn btn-danger" data-dialog-confirm>Expire guest link</button>
