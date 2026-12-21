@@ -11,6 +11,7 @@ import {
   generateIdentity, upgradeIdentity, identityId, isV2Fingerprint, kidFor, keyRegistrationBody, roomCloseBody,
   sealOwnerBundle, openOwnerBundle,
 } from './crypto.js';
+import { notificationRecord } from './notification-record.js';
 import { generateQrSvg } from './qr.js';
 import { MAX_ROOM_NAME_LEN, normalizeRoomName, resolveRoomNameUpdate } from './room-name.js';
 
@@ -213,60 +214,62 @@ function loadRoomsMap() {
   }
 }
 
-function syncRoomKeyToSwDb(room) {
+function updateNotificationStore(update) {
   try {
     const req = indexedDB.open('collar-sw-keys', 1);
     req.onupgradeneeded = () => {
-      if (!req.result.objectStoreNames.contains('rooms')) {
-        req.result.createObjectStore('rooms', { keyPath: 'roomId' });
-      }
+      req.result.createObjectStore('rooms', { keyPath: 'roomId' });
     };
     req.onsuccess = () => {
       try {
-        const tx = req.result.transaction('rooms', 'readwrite');
-        tx.objectStore('rooms').put({
-          roomId: room.roomId,
-          roomName: room.roomName || '',
-          roomSecret: room.roomSecret,
-          ownerFingerprint: room.ownerFingerprint,
-        });
-      } catch {
-        // ignore
+        update(req.result.transaction('rooms', 'readwrite').objectStore('rooms'));
+      } finally {
+        req.result.close();
       }
     };
   } catch {
-    // ignore
+    // Private browsing may disable IndexedDB. Room access is independent of push.
   }
 }
 
-function removeRoomKeyFromSwDb(roomId) {
-  try {
-    const req = indexedDB.open('collar-sw-keys', 1);
+function syncNotificationRecord(roomId) {
+  updateNotificationStore(store => {
+    const record = notificationRecord(loadRoomsMap()[roomId], localStorage.getItem('collar.push.' + roomId));
+    if (record) store.put(record);
+    else store.delete(roomId);
+  });
+}
+
+// Prune legacy copies on upgrade, including rooms no longer saved in this profile.
+function pruneNotificationRecords() {
+  updateNotificationStore(store => {
+    const rooms = loadRoomsMap();
+    const req = store.openCursor();
     req.onsuccess = () => {
-      try {
-        const tx = req.result.transaction('rooms', 'readwrite');
-        tx.objectStore('rooms').delete(roomId);
-      } catch {
-        // ignore
-      }
+      const cursor = req.result;
+      if (!cursor) return;
+      const id = cursor.primaryKey;
+      const record = notificationRecord(rooms[id], localStorage.getItem('collar.push.' + id));
+      if (record) cursor.update(record);
+      else cursor.delete();
+      cursor.continue();
     };
-  } catch {
-    // ignore
-  }
+  });
 }
 
 function saveRoomRecord(room) {
   const all = loadRoomsMap();
   all[room.roomId] = room;
   localStorage.setItem(STORAGE_KEY, JSON.stringify(all));
-  syncRoomKeyToSwDb(room);
+  if (localStorage.getItem('collar.push.' + room.roomId)) syncNotificationRecord(room.roomId);
 }
 
 function deleteRoomRecord(roomId) {
   const all = loadRoomsMap();
   delete all[roomId];
   localStorage.setItem(STORAGE_KEY, JSON.stringify(all));
-  removeRoomKeyFromSwDb(roomId);
+  localStorage.removeItem('collar.push.' + roomId);
+  syncNotificationRecord(roomId);
 }
 
 function formatTime(ts) {
@@ -414,7 +417,7 @@ async function renderLanding() {
     (a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0)
   );
 
-  const savedToken = localStorage.getItem(CREATE_TOKEN_KEY) || '';
+  const savedToken = sessionStorage.getItem(CREATE_TOKEN_KEY) || '';
   const needsPasscode = cfg.roomCreationGated && !cfg.canCreateRoom && cfg.tokenAccepted;
   const blockedByEmailOnly = cfg.roomCreationGated && !cfg.canCreateRoom && !cfg.tokenAccepted;
 
@@ -463,10 +466,10 @@ async function renderLanding() {
                  ${
                    needsPasscode
                      ? `<label class="field-label" for="create-token-input" style="margin-top: 12px;">Creation passcode</label>
-                        <input id="create-token-input" class="input" type="password" value="${escapeHtml(savedToken)}" placeholder="Enter room creation passcode" required autocomplete="current-password" />
+                        <input id="create-token-input" class="input" type="password" placeholder="Enter room creation passcode" required autocomplete="off" />
                         <label style="display:flex;align-items:center;gap:8px;margin-top:8px;font-size:12px;color:var(--muted);cursor:pointer;">
                           <input id="remember-token-check" type="checkbox" ${savedToken ? 'checked' : ''} />
-                          Remember passcode on this device
+                          Remember passcode for this tab
                         </label>`
                      : ''
                  }
@@ -614,6 +617,11 @@ async function renderLanding() {
     }
   });
 
+  const passcodeInput = document.getElementById('create-token-input');
+  if (passcodeInput) passcodeInput.value = savedToken;
+  document.getElementById('remember-token-check')?.addEventListener('change', (event) => {
+    if (!event.currentTarget.checked) sessionStorage.removeItem(CREATE_TOKEN_KEY);
+  });
   const form = document.getElementById('create-room-form');
   form?.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -642,8 +650,8 @@ async function renderLanding() {
       if (data.ownerFingerprint !== identity.kid) throw new Error('The relay did not accept the post-quantum owner key. Reload and try again.');
 
       if (tokenInput) {
-        if (rememberCheck?.checked && token) localStorage.setItem(CREATE_TOKEN_KEY, token);
-        else localStorage.removeItem(CREATE_TOKEN_KEY);
+        if (rememberCheck?.checked && token) sessionStorage.setItem(CREATE_TOKEN_KEY, token);
+        else sessionStorage.removeItem(CREATE_TOKEN_KEY);
       }
 
       const ownerNameInput = document.getElementById('owner-name-input').value.trim();
@@ -3765,6 +3773,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
           return;
         }
         localStorage.removeItem(pushFlagKey);
+        syncNotificationRecord(roomId);
         showToast('Notifications off for this room');
       } else {
         await enablePushNotifications();
@@ -3785,7 +3794,6 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       );
       return;
     }
-    syncRoomKeyToSwDb(room);
     const perm = await Notification.requestPermission();
     if (perm !== 'granted') {
       showToast('Notification permission denied');
@@ -3807,6 +3815,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     });
     if (res.ok) {
       localStorage.setItem(pushFlagKey, sub.endpoint);
+      syncNotificationRecord(roomId);
       showToast('Notifications on for this room');
     } else showToast('Failed to register push subscription');
   }
@@ -4330,6 +4339,10 @@ async function importRoomsFromHash() {
 }
 
 // ─── Router ──────────────────────────────────────────────────────────────────
+
+// Discard any passcode remembered by older builds, even on direct room visits.
+localStorage.removeItem(CREATE_TOKEN_KEY);
+pruneNotificationRecords();
 
 const relPath = BASE && window.location.pathname.startsWith(BASE)
   ? window.location.pathname.slice(BASE.length)

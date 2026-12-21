@@ -155,7 +155,7 @@ Check the new tmux window for sign-in, workspace trust or tool approvals. Withou
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | Auto-generated | Optional fixed Web Push VAPID keys |
 | `VAPID_SUBJECT` | `mailto:collar@localhost` | Contact URI for Web Push |
 
-> **Serve Collar from its own origin** (e.g. `collar.example.com`, not a path on a shared site). Room secrets and owner keys live in the browser's `localStorage`/IndexedDB, which every page on the same origin can read. Collar sends a strict Content-Security-Policy with no inline scripts.
+> **Serve Collar from its own origin** (e.g. `collar.example.com`, not a path on a shared site). Room secrets and owner keys remain in `localStorage`, readable by scripts on that origin. Remembering the creation passcode uses tab-scoped `sessionStorage`. On upgrade the app drops previously remembered passcodes. Only subscribed v1 rooms need a second copy of the room secret in IndexedDB for notification previews. Collar sends a strict Content-Security-Policy with no inline scripts.
 >
 > To move existing rooms from an old origin, open `https://new-origin/#import=<base64url JSON {"v":1,"rooms":[...]}>` from a page on the old origin; imported rooms are validated (owner keys must match), never overwrite existing ones, and require confirmation.
 
