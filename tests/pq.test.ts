@@ -7,8 +7,8 @@ import * as wc from '../web/crypto.js';
 
 type Identity = Awaited<ReturnType<typeof wc.generateIdentity>>;
 
-async function startApp(t: test.TestContext) {
-  const app: CollarApp = createApp({ dbPath: ':memory:' });
+async function startApp(t: test.TestContext, options: Parameters<typeof createApp>[0] = {}) {
+  const app: CollarApp = createApp({ ...options, dbPath: ':memory:' });
   await new Promise<void>((resolve) => app.server.listen(0, '127.0.0.1', resolve));
   const { port } = app.server.address() as AddressInfo;
   t.after(() => app.close());
@@ -281,4 +281,61 @@ test('CLI never loses other senders: key cache is not persisted, sending does no
   assert.equal(inbox.code, 0, inbox.stderr);
   assert.match(inbox.stdout, /\[owner\].*owner three/);
   assert.ok(!('_keys' in JSON.parse(fs.readFileSync(statePath, 'utf8'))));
+});
+
+// Client defaults cannot enforce policy for other clients or later owner actions.
+test('room policies reject legacy creation and opening without blocking invited v2 use', async (t) => {
+  const { origin } = await startApp(t, { requireV2Rooms: true, requireInvites: true });
+  const { owner, roomId, roomSecret } = await createV2Room(origin);
+  const url = origin + '/api/rooms';
+  const ownerPubKey = owner.pubKey;
+  assert.equal((await postJson(url, { ownerPubKey, accessMode: 'invite' })).status, 403);
+  for (const accessMode of [undefined, 'open']) {
+    assert.equal((await postJson(url, { ownerPubKey, ownerPqPub: owner.pqPub, accessMode })).status, 403);
+  }
+  const mode = await wc.ownerStatement(owner, ['collar-mode-v1', roomId, 'open', Date.now(), '']);
+  assert.equal((await postJson(api(origin, roomId, '/access-mode'), mode)).status, 403);
+  const guest = await join(origin, owner, roomId);
+  assert.equal(await say(origin, roomId, roomSecret, guest), 201);
+});
+
+// Disabling session keys must leave the normal hybrid live path usable.
+test('strict live policy signals fallback and accepts hybrid terminal output', async (t) => {
+  const { origin } = await startApp(t, { disableLiveKeys: true });
+  const { owner, roomId, roomSecret } = await createV2Room(origin);
+  const { liveKey, body } = await wc.createLiveKey(owner, roomId);
+  assert.equal((await postJson(api(origin, roomId, '/live-keys'), body)).status, 404);
+  assert.equal((await fetch(api(origin, roomId, '/live-keys'))).status, 404);
+  const frame = { roomId, roomSecret, identity: owner, type: 'term',
+    payload: { kind: 'term_out', ts: Date.now(), sessionId: 'session', text: 'ok' } };
+  const url = api(origin, roomId, '/messages');
+  assert.equal((await postJson(url, await wc.encryptAndSign({ ...frame, liveKey }))).status, 403);
+  assert.equal((await postJson(url, await wc.encryptAndSign(frame))).status, 201);
+});
+
+// A misspelled policy value must never silently relax the configured policy.
+test('invalid policy values fail at startup', (t) => {
+  for (const name of ['REQUIRE_V2_ROOMS', 'REQUIRE_INVITES', 'DISABLE_LIVE_KEYS']) {
+    const previous = process.env[name];
+    try {
+      process.env[name] = 'typo';
+      assert.throws(() => {
+        const app = createApp({ dbPath: ':memory:' });
+        t.after(() => app.close());
+      }, new RegExp(name));
+    } finally {
+      if (previous === undefined) delete process.env[name];
+      else process.env[name] = previous;
+    }
+  }
+});
+
+// An operator may phase in invitation and identity requirements independently.
+test('each creation policy leaves the other compatibility option available', async (t) => {
+  const modern = await startApp(t, { requireV2Rooms: true });
+  const { owner } = await createV2Room(modern.origin, 'open');
+  const gated = await startApp(t, { requireInvites: true });
+  const legacy = await postJson(gated.origin + '/api/rooms', { ownerPubKey: owner.pubKey, accessMode: 'invite' });
+  assert.equal(legacy.status, 201);
+  assert.equal((await legacy.json()).keyVersion, 1);
 });

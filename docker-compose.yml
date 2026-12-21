@@ -21,6 +21,10 @@ services:
       # BASE_PATH: "/collar"
       # Optional: fixed public origin for generated links & CSP (X-Forwarded-Host is never trusted)
       # PUBLIC_ORIGIN: "https://collar.example.com"
+      # Optional room and live signature policies. Defaults preserve existing behavior.
+      # REQUIRE_V2_ROOMS: "true"
+      # REQUIRE_INVITES: "true"
+      # DISABLE_LIVE_KEYS: "true"
       # Optional: gate POST /api/rooms with a passcode and/or trusted proxy email header.
       # The email header is ignored unless configured; set TRUSTED_PROXY_SECRET so only your
       # proxy (sending X-Collar-Proxy-Secret) can assert identities.

@@ -202,7 +202,7 @@ export function claimOwnerInvite(db: CollarDB, room: RoomRecord, body: Record<st
  * Owner switches the room mode: collar-mode-v1|room|open|invite|ts|keep1,keep2,...
  * Switching to 'invite' admits the listed keys; everyone else loses access.
  */
-export function setAccessMode(db: CollarDB, room: RoomRecord, body: Record<string, unknown>): { status: number; mode?: AccessMode } {
+export function setAccessMode(db: CollarDB, room: RoomRecord, body: Record<string, unknown>, requireInvites = false): { status: number; mode?: AccessMode } {
   if (!ownerSigned(db, room, body)) return { status: 403 };
   const f = String(body.statement).split('|');
   const [version, roomId, mode, ts, keepRaw] = f;
@@ -210,6 +210,7 @@ export function setAccessMode(db: CollarDB, room: RoomRecord, body: Record<strin
   const changedAt = (room as RoomRecord & { access_mode_changed_at?: number }).access_mode_changed_at ?? 0;
   if (f.length !== 5 || version !== 'collar-mode-v1' || roomId !== room.id || (mode !== 'open' && mode !== 'invite') ||
       !fresh(ts) || Number(ts) <= changedAt || keep.length > MAX_KEEP || !keep.every(isValidKey)) return { status: 400 };
+  if (requireInvites && mode === 'open') return { status: 403 };
   db.db.transaction(() => {
     db.db.prepare('UPDATE rooms SET access_mode = ?, access_mode_changed_at = ? WHERE id = ?').run(mode, Number(ts), room.id);
     if (mode === 'invite') {
