@@ -145,12 +145,8 @@ self.addEventListener('push', (event) => {
         const rec = await getRoomKeyRecord(roomId);
         if (rec) {
           if (rec.roomName) title = rec.roomName;
-          if (rec.roomSecret && rec.ownerFingerprint) {
-            targetUrl = new URL(
-              `r/${encodeURIComponent(roomId)}#${encodeURIComponent(rec.roomSecret)}.${encodeURIComponent(rec.ownerFingerprint)}`,
-              self.registration.scope
-            ).href;
-          }
+          // The page looks up the key in this profile. Never copy it into notification data.
+          targetUrl = new URL(`r/${encodeURIComponent(roomId)}`, self.registration.scope).href;
           // v2 (post-quantum) rooms send no preview: it could not carry the ML-DSA-65 signature.
           if (data.envelope && rec.roomSecret && String(rec.ownerFingerprint || '').length === 16) {
             try {
