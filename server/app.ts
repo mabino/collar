@@ -139,6 +139,9 @@ function envNumber(name: string, fallback: number): number {
 }
 
 export interface CollarAppOptions {
+  requireV2Rooms?: boolean;
+  requireInvites?: boolean;
+  disableLiveKeys?: boolean;
   dbPath?: string;
   basePath?: string;
   createRoomToken?: string;
@@ -235,6 +238,13 @@ export interface CollarApp {
   close(): Promise<void>;
 }
 
+function policyFlag(name: string): boolean {
+  const value = process.env[name]?.trim().toLowerCase();
+  if (value === undefined || value === 'false' || value === '0') return false;
+  if (value === 'true' || value === '1') return true;
+  throw new Error(name + ' must be true, false, 1 or 0');
+}
+
 export function createApp(options: CollarAppOptions = {}): CollarApp {
   const projectRoot = resolveProjectRoot();
   const webDir = path.join(projectRoot, 'web');
@@ -265,6 +275,9 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
   const dbPath =
     options.dbPath ?? path.join(process.env.DATA_DIR || path.join(projectRoot, 'data'), 'collar.sqlite');
   const basePath = normalizeBasePath(options.basePath ?? process.env.BASE_PATH);
+  const requireV2Rooms = options.requireV2Rooms ?? policyFlag('REQUIRE_V2_ROOMS');
+  const requireInvites = options.requireInvites ?? policyFlag('REQUIRE_INVITES');
+  const disableLiveKeys = options.disableLiveKeys ?? policyFlag('DISABLE_LIVE_KEYS');
   const createRoomToken = (options.createRoomToken ?? process.env.CREATE_ROOM_TOKEN ?? '').trim();
   const allowedEmailsRaw =
     options.createRoomAllowedEmails ?? process.env.CREATE_ROOM_ALLOWED_EMAILS ?? '';
@@ -503,7 +516,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
     if (isV2(room)) {
       const kid = body.senderKid;
       const pq = body.pqSignature;
-      if (live && pq === undefined && typeof kid === 'string') {
+      if (!disableLiveKeys && live && pq === undefined && typeof kid === 'string') {
         // Live-key frame: Ed25519-signed (checked above) by a session key the member registered
         // with a hybrid-signed statement.
         const rec = liveKeys.get(roomId, senderPubKey);
@@ -735,6 +748,10 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
           return sendJson(res, 409, { error: 'Room already exists' });
         }
         const mode = body.accessMode === 'invite' ? 'invite' : 'open';
+        if (requireInvites && mode !== 'invite') return sendJson(res, 403, { error: 'Invite-only rooms required' });
+        if (requireV2Rooms && body.ownerPqPub === undefined) {
+          return sendJson(res, 403, { error: 'Version 2 rooms required' });
+        }
         // Version 2: the owner also sends an ML-DSA-65 key; the room pins their kid.
         let ownerPqPub: string | null = null;
         if (body.ownerPqPub !== undefined) {
@@ -781,6 +798,8 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
 
         // ── Live (session) keys for term/screen frames: see server/live-keys.ts ──
         if (subPath === '/live-keys') {
+          // Existing hosts use full identity signatures when this endpoint is unavailable.
+          if (disableLiveKeys) return sendJson(res, 404, { error: 'Live keys disabled' });
           const room = db.getRoom(roomId);
           if (!room || room.closed_at !== null) return sendJson(res, 404, { error: 'Room unavailable' });
           if (!isV2(room)) return sendJson(res, 400, { error: 'This room uses version-1 keys' });
@@ -881,7 +900,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
             return sendJson(res, result.status, result.error ? { error: result.error } : { bundle: result.bundle, inviteId: result.inviteId });
           }
           if (subPath === '/access-mode') {
-            const result = setAccessMode(db, room, body);
+            const result = setAccessMode(db, room, body, requireInvites);
             if (result.status === 200) {
               dropNonMembers();
               hub.broadcast(roomId, { event: 'device_access', data: { roomId } });

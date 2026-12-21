@@ -132,6 +132,9 @@ Check the new tmux window for sign-in, workspace trust or tool approvals. Withou
 | `HOST` | `0.0.0.0` | Bind address |
 | `DATA_DIR` | `./data` | Directory for SQLite DB (`collar.sqlite`) |
 | `BASE_PATH` | `""` | Optional reverse-proxy subpath (e.g. `/collar`) |
+| `REQUIRE_V2_ROOMS` | `false` | Require hybrid owner keys for new rooms. Existing v1 rooms stay accessible. |
+| `REQUIRE_INVITES` | `false` | Require explicit invite-only creation and reject changes to open mode. Existing open rooms stay open until their owners switch modes. |
+| `DISABLE_LIVE_KEYS` | `false` | Require full identity signatures on v2 live frames. Restart connected hosts to pick up the change. Per-frame cost and bandwidth increase. |
 | `CREATE_ROOM_TOKEN` | `""` | Optional passcode required on `POST /api/rooms` |
 | `CREATE_ROOM_ALLOWED_EMAILS` | `""` | Optional comma-separated emails allowed to create rooms via proxy header |
 | `CREATE_ROOM_EMAIL_HEADER` | unset (`x-auth-email` when `CREATE_ROOM_ALLOWED_EMAILS` is set) | Reverse-proxy header with the authenticated user's email. Ignored entirely unless configured |
