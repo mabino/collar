@@ -2081,17 +2081,19 @@ function containerArgs(engine, { probe = false, cidfile } = {}) {
 }
 async function selectRuntime(request, run) {
   if (request === "native") return request;
-  if (request !== "auto" && !engines.includes(request)) {
-    throw new Error("Invalid --runtime. Choose auto, apptainer, docker, podman, native or menu.");
+  const probeAll = request === "auto" || request === "container";
+  if (!probeAll && !engines.includes(request)) {
+    throw new Error("Invalid --runtime. Choose auto, container, apptainer, docker, podman, native or menu.");
   }
-  for (const engine of request === "auto" ? engines : [request]) {
+  for (const engine of probeAll ? engines : [request]) {
     try {
       await run(engine, containerArgs(engine, { probe: true }), 6e4);
       return engine;
     } catch {
-      if (request !== "auto") throw new Error(`Cannot start the pinned shell with ${engine}. Check engine access and image availability.`);
+      if (!probeAll) throw new Error(`Cannot start the pinned shell with ${engine}. Check engine access and image availability.`);
     }
   }
+  if (request === "container") throw new Error("No container runtime passed the probe. Native fallback disabled.");
   return "native";
 }
 async function chooseHostRuntime({ runtime, tmux, cmd, agent }, run) {
@@ -2131,24 +2133,24 @@ async function runtimeMenu() {
   const input = process.stdin;
   const out = process.stderr;
   if (!input.isTTY || !out.isTTY) throw new Error("--runtime menu requires a terminal. Specify a runtime instead.");
-  const options = ["auto", ...engines, "native"];
+  const options = ["auto", ...engines, "native", "container"];
   const color = (code, text) => process.env.NO_COLOR !== void 0 || process.env.TERM === "dumb" ? text : `\x1B[${code}m${text}\x1B[0m`;
   const prompt2 = createInterface({ input, output: out });
   try {
     out.write(color("1;36", "\nCollar  /  Terminal Host\n"));
     out.write("Choose the shell for this host. Containers use a temporary Linux filesystem.\n");
     for (const [i, name] of options.entries()) {
-      const hint = name === "auto" ? "  Apptainer \u2192 Docker \u2192 Podman \u2192 native" : name === "native" ? "  This account and its files" : "  Require this engine";
+      const hint = name === "auto" ? "  Apptainer \u2192 Docker \u2192 Podman \u2192 native" : name === "container" ? "  Apptainer \u2192 Docker \u2192 Podman only" : name === "native" ? "  This account and its files" : "  Require this engine";
       out.write(`  ${color("1;33", i + 1)}  ${color("1", name.padEnd(10))}${hint}
 `);
     }
-    out.write("Select 1\u20135 or a name, q to cancel  \u203A ");
+    out.write("Select 1\u20136 or a name, q to cancel  \u203A ");
     for await (const line of prompt2) {
       const key = line.trim().toLowerCase();
       if (key === "q") break;
       if (options.includes(key)) return key;
-      if (/^[1-5]$/.test(key)) return options[Number(key) - 1];
-      out.write("Choose 1\u20135 or q  \u203A ");
+      if (/^[1-6]$/.test(key)) return options[Number(key) - 1];
+      out.write("Choose 1\u20136 or q  \u203A ");
     }
     throw new Error("Cancelled.");
   } finally {
@@ -4769,7 +4771,7 @@ Commands:
   screen [--ro | --rw] [--fps 4] [--max-width 1280] Share live E2EE screen in room
   host [--allow-term] [--allow-screen] [--rw] [--osc-notify]       Wait for owner to start/stop term or screen
   install-host <room-url> [--name <n>] [--tmux <s>] [--rw]         Install persistent headless terminal host service
-    --runtime auto|apptainer|docker|podman|native|menu             Host shell selection (host and install-host)
+    --runtime auto|container|apptainer|docker|podman|native|menu             Host shell selection (host and install-host)
     --agent [<agent-invite-link>]                                  Join and start the first available local agent
   uninstall-host [--name <n>]                                      Stop and remove installed host service
   leave [reason]                                    Announce departure and leave room

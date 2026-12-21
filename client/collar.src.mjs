@@ -2971,7 +2971,7 @@ Commands:
   screen [--ro | --rw] [--fps 4] [--max-width 1280] Share live E2EE screen in room
   host [--allow-term] [--allow-screen] [--rw] [--osc-notify]       Wait for owner to start/stop term or screen
   install-host <room-url> [--name <n>] [--tmux <s>] [--rw]         Install persistent headless terminal host service
-    --runtime auto|apptainer|docker|podman|native|menu             Host shell selection (host and install-host)
+    --runtime auto|container|apptainer|docker|podman|native|menu             Host shell selection (host and install-host)
     --agent [<agent-invite-link>]                                  Join and start the first available local agent
   uninstall-host [--name <n>]                                      Stop and remove installed host service
   leave [reason]                                    Announce departure and leave room

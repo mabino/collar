@@ -94,6 +94,7 @@ The relay serves the installer. Run it on each machine you want to join. Even if
 Choose **Terminal shell** in the dialog or pass `--runtime` to `install-host` or `host --allow-term`.
 
 - **Automatic** (`auto`, default) tries Apptainer, Docker, then Podman by running a short command in the pinned Alpine image. **If all fail, including on download failure, the terminal uses your native account.** The first run may download an image.
+- **Containers only** (`container`) tries the same engines in order and stops if none can run the image. Use this when native fallback is unacceptable.
 - **Apptainer**, **Docker** or **Podman** requires that engine. Use one of these to prevent native fallback. Each terminal opens a temporary Alpine shell. The client requests no network and does not share your home directory. Check your engine's local mount and isolation policies. The service user must have access to the engine, its image and any required daemon.
 - **Native account shell** (`native`) gives access to the machine's own tools and files. Explicit `--tmux`, `--cmd` or `--agent` options imply native when the runtime is omitted.
 - **Choose on the host** (`menu`) prompts in the setup terminal. Set `NO_COLOR` for plain text.

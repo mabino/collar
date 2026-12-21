@@ -61,3 +61,16 @@ test('cleanup validates the container ID and removes the private directory', asy
     assert.equal(existsSync(dirname(file)), false);
   }
 });
+
+// Transient engine or image failures must not expose account files when isolation is required.
+test('container mode probes in order and never falls back to the account shell', async () => {
+  const tried: string[] = [];
+  const probe = async (engine: string) => {
+    tried.push(engine);
+    if (engine !== 'podman') throw new Error('unavailable');
+  };
+  assert.equal(await chooseHostRuntime({ runtime: 'container' }, probe), 'podman');
+  assert.deepEqual(tried, ['apptainer', 'docker', 'podman']);
+  await assert.rejects(selectRuntime('container', async () => { throw new Error('offline'); }), /No container runtime/);
+  await assert.rejects(chooseHostRuntime({ runtime: 'container', tmux: 'main' }, probe), /native/);
+});

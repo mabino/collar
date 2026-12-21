@@ -29,18 +29,20 @@ export function containerArgs(engine, { probe = false, cidfile } = {}) {
 
 export async function selectRuntime(request, run) {
   if (request === 'native') return request;
-  if (request !== 'auto' && !engines.includes(request)) {
-    throw new Error('Invalid --runtime. Choose auto, apptainer, docker, podman, native or menu.');
+  const probeAll = request === 'auto' || request === 'container';
+  if (!probeAll && !engines.includes(request)) {
+    throw new Error('Invalid --runtime. Choose auto, container, apptainer, docker, podman, native or menu.');
   }
-  for (const engine of request === 'auto' ? engines : [request]) {
+  for (const engine of probeAll ? engines : [request]) {
     try {
       // Version checks alone miss stopped daemons and disabled namespaces.
       await run(engine, containerArgs(engine, { probe: true }), 60_000);
       return engine;
     } catch {
-      if (request !== 'auto') throw new Error(`Cannot start the pinned shell with ${engine}. Check engine access and image availability.`);
+      if (!probeAll) throw new Error(`Cannot start the pinned shell with ${engine}. Check engine access and image availability.`);
     }
   }
+  if (request === 'container') throw new Error('No container runtime passed the probe. Native fallback disabled.');
   return 'native';
 }
 
@@ -85,7 +87,7 @@ async function runtimeMenu() {
   const input = process.stdin;
   const out = process.stderr;
   if (!input.isTTY || !out.isTTY) throw new Error('--runtime menu requires a terminal. Specify a runtime instead.');
-  const options = ['auto', ...engines, 'native'];
+  const options = ['auto', ...engines, 'native', 'container'];
   const color = (code, text) => process.env.NO_COLOR !== undefined || process.env.TERM === 'dumb'
     ? text : `\x1b[${code}m${text}\x1b[0m`;
   const prompt = createInterface({ input, output: out });
@@ -94,16 +96,17 @@ async function runtimeMenu() {
     out.write('Choose the shell for this host. Containers use a temporary Linux filesystem.\n');
     for (const [i, name] of options.entries()) {
       const hint = name === 'auto' ? '  Apptainer → Docker → Podman → native'
+        : name === 'container' ? '  Apptainer → Docker → Podman only'
         : name === 'native' ? '  This account and its files' : '  Require this engine';
       out.write(`  ${color('1;33', i + 1)}  ${color('1', name.padEnd(10))}${hint}\n`);
     }
-    out.write('Select 1–5 or a name, q to cancel  › ');
+    out.write('Select 1–6 or a name, q to cancel  › ');
     for await (const line of prompt) {
       const key = line.trim().toLowerCase();
       if (key === 'q') break;
       if (options.includes(key)) return key;
-      if (/^[1-5]$/.test(key)) return options[Number(key) - 1];
-      out.write('Choose 1–5 or q  › ');
+      if (/^[1-6]$/.test(key)) return options[Number(key) - 1];
+      out.write('Choose 1–6 or q  › ');
     }
     throw new Error('Cancelled.');
   } finally {

@@ -3357,7 +3357,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
     }
     let agentLink = '';
     const buildCmd = (rw, tmux, oscNotify, agent, runtime) => {
-      if (!['auto', 'apptainer', 'docker', 'podman', 'native', 'menu'].includes(runtime)) return '';
+      if (!['auto', 'container', 'apptainer', 'docker', 'podman', 'native', 'menu'].includes(runtime)) return '';
       const safeTmux = String(tmux || '').trim().replace(/[^A-Za-z0-9._:@/-]+/g, '').replace(/^-+/, '');
       const args =
         `'${link}' --runtime ${runtime}` +
@@ -3375,6 +3375,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
        <label class="field-label" for="host-runtime">Terminal shell</label>
        <select class="input" id="host-runtime" aria-describedby="host-runtime-hint">
          <option value="auto">Automatic</option>
+         <option value="container">Containers only</option>
          <option value="apptainer">Apptainer only</option>
          <option value="docker">Docker only</option>
          <option value="podman">Podman only</option>
@@ -3426,6 +3427,7 @@ claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
       modal.querySelector('#host-agent-hint').hidden = !native;
       runtimeHint.textContent = runtime === 'auto'
         ? 'Tries a temporary Alpine shell with Apptainer, Docker, then Podman. If all fail, setup uses your native account and its files.'
+        : runtime === 'container' ? 'Tries Apptainer, Docker, then Podman. Setup stops if none can start the shell.'
         : native ? 'Uses this account and its files. Uses tmux when available.'
         : runtime === 'menu' ? 'Select a runtime in an interactive terminal during installation.'
         : 'Temporary Alpine shell without a shared home directory. Setup stops if this engine is unavailable.';
