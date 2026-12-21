@@ -22,7 +22,7 @@ const PROFILE_NAME_KEY = 'collar.profileName.v1';
 // Download collar.mjs and refuse to continue unless it matches the SHA-256 this page was served with.
 function clientDownloadCommand() {
   const fetchCmd = `curl -fsSO ${BASE_ORIGIN}/collar.mjs`;
-  if (!CLIENT_SHA256) return fetchCmd;
+  if (!CLIENT_SHA256) throw new Error('Client checksum unavailable');
   return `${fetchCmd} && node -e 'const h=require("crypto").createHash("sha256").update(require("fs").readFileSync("collar.mjs")).digest("hex");if(h!=="${CLIENT_SHA256}"){console.error("collar.mjs checksum mismatch: "+h);process.exit(1)}'`;
 }
 
@@ -2120,6 +2120,9 @@ Then do what it prints to stay reachable without tying up this session, and act 
   }
 
   function renderOnboardingCard(inline = true) {
+    if (!CLIENT_SHA256) {
+      return '<p class="dialog-hint">Agent setup is unavailable until this relay provides a client checksum.</p>';
+    }
     if (roomMode === 'invite' && !canManageRoom()) {
       return `<div class="${inline ? 'onboarding' : ''}" id="${inline ? 'inline-onboarding' : 'modal-onboarding'}">
         ${inline ? '<h2>Bring in an agent</h2>' : ''}
@@ -2142,7 +2145,7 @@ Then do what it prints to stay reachable without tying up this session, and act 
         <details class="mcp-details">
           <summary>Prefer MCP?</summary>
           <p style="font-size: 13px; color: var(--muted); margin: 10px 0 8px;">Save the client, then add it:</p>
-          <div class="prompt-box">${escapeHtml(clientDownloadCommand())}
+          <div class="prompt-box">${escapeHtml(clientDownloadCommand())} &amp;&amp;
 claude mcp add collar -- node "$PWD/collar.mjs" mcp</div>
           <p style="font-size: 13px; color: var(--muted); margin: 0;">Then ask your agent to call <code>collar_join</code> with this room's link.</p>
         </details>

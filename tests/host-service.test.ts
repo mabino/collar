@@ -300,6 +300,21 @@ test('install-host.sh serves with matching SHA-256, supports --dry-run, verifies
       );
     });
 
+  // A source checkout has no embedded digest. Refuse before any download or write.
+  fs.copyFileSync('client/install-host.sh', scriptPath);
+  const source = await runSh(['--dry-run', roomUrl]);
+  assert.notEqual(source.code, 0);
+  assert.match(source.stderr, /COLLAR_CLIENT_SHA256/);
+  for (const pin of ['', 'x'.repeat(64), '123']) {
+    const missing = await runSh(['--dry-run', roomUrl], { COLLAR_CLIENT_SHA256: pin });
+    assert.notEqual(missing.code, 0);
+    assert.match(missing.stderr, /COLLAR_CLIENT_SHA256/);
+  }
+  const pinned = await runSh(['--dry-run', roomUrl], { COLLAR_CLIENT_SHA256: 'a'.repeat(64) });
+  assert.equal(pinned.code, 0, pinned.stderr);
+  assert.equal(tarballRequests, 0);
+  fs.writeFileSync(scriptPath, scriptText);
+
   // 3. --dry-run exits 0 and writes nothing to fakeHome.
   const dry = await runSh(['--dry-run', roomUrl, '--name', 'alpha', '--no-tmux']);
   assert.equal(dry.code, 0, dry.stderr);
@@ -313,6 +328,12 @@ test('install-host.sh serves with matching SHA-256, supports --dry-run, verifies
   assert.notEqual(bad.code, 0);
   assert.match(bad.stderr, /checksum mismatch/i);
   assert.equal(fs.existsSync(path.join(fakeHome, '.local', 'share', 'collar', 'node')), false);
+
+  // A valid but mismatched independent pin must prevent client installation.
+  const mismatch = await runSh([roomUrl], { COLLAR_CLIENT_SHA256: '0'.repeat(64), COLLAR_NODE_BIN: process.execPath });
+  assert.notEqual(mismatch.code, 0);
+  assert.match(mismatch.stderr, /collar.mjs checksum mismatch/);
+  assert.equal(fs.existsSync(path.join(fakeHome, '.local', 'share', 'collar', 'collar.mjs')), false);
 
   // 5. Real hermetic install #1: downloads mock Node + collar.mjs, installs service pointing to private Node.
   tarballRequests = 0;
@@ -391,4 +412,15 @@ test('host agent prioritizes executable CLIs and launches a new tmux window with
     assert.ok(calls[1].includes(path.join(bin, name)));
     assert.ok(!calls.flat().includes('send-keys'));
   }
+});
+
+// Missing build metadata must never yield an unchecked download or consume an invite.
+test('web setup requires pinned downloads before generating commands', () => {
+  const source = fs.readFileSync('web/app.js', 'utf8');
+  const host = source.slice(source.indexOf('async function showConnectTerminalHostDialog'));
+  const onboarding = source.slice(source.indexOf('function renderOnboardingCard'));
+  assert.ok(host.includes('if (!INSTALL_HOST_SHA256 || !CLIENT_SHA256)'));
+  assert.ok(host.indexOf('if (!INSTALL_HOST_SHA256') < host.indexOf('await createInvite('));
+  assert.ok(onboarding.includes('if (!CLIENT_SHA256)'));
+  assert.doesNotMatch(source, /if \(!CLIENT_SHA256\) return fetchCmd/);
 });
