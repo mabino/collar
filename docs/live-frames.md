@@ -85,6 +85,13 @@ Viewers list what they can show in every `screen_sync`: `formats: ["h264","jpeg"
 WebCodecs `VideoDecoder` supports `avc1`, otherwise `["jpeg"]`. A host streams H.264 only while
 every viewer's sync listed it; one viewer without it pins the share to JPEG.
 
+If an open, visible viewer has no first picture after four seconds, it requests a JPEG
+once. A host can stay in JPEG mode for the rest of that share. After another four
+seconds the viewer offers **Retry** and suggests checking the host display and screen
+recording permission. Retry requests a fresh picture within the existing session.
+A late image or decoded video frame still replaces the prompt. Closing the drawer
+cancels the wait.
+
 An H.264 `screen_frame` header carries `mime: "video/h264"`, `codec` (`avc1.PPCCLL`), `key`,
 `seq` (consecutive per share), `pts`, and on keyframes `desc` (the avcC record, base64url); the
 bin1 body is one AVCC access unit. Viewers decode with WebCodecs onto a canvas. A `seq` gap
