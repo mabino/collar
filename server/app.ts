@@ -139,6 +139,11 @@ function envNumber(name: string, fallback: number): number {
 }
 
 export interface CollarAppOptions {
+  /**
+   * Answer only /health, /api/* and the /ws upgrade. Serve the web app, installer and CLI from a
+   * separately trusted origin, so a compromised relay host cannot deliver code to clients.
+   */
+  apiOnly?: boolean;
   requireV2Rooms?: boolean;
   requireInvites?: boolean;
   disableLiveKeys?: boolean;
@@ -275,6 +280,7 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
   const dbPath =
     options.dbPath ?? path.join(process.env.DATA_DIR || path.join(projectRoot, 'data'), 'collar.sqlite');
   const basePath = normalizeBasePath(options.basePath ?? process.env.BASE_PATH);
+  const apiOnly = options.apiOnly ?? policyFlag('API_ONLY');
   const requireV2Rooms = options.requireV2Rooms ?? policyFlag('REQUIRE_V2_ROOMS');
   const requireInvites = options.requireInvites ?? policyFlag('REQUIRE_INVITES');
   const disableLiveKeys = options.disableLiveKeys ?? policyFlag('DISABLE_LIVE_KEYS');
@@ -650,6 +656,11 @@ export function createApp(options: CollarAppOptions = {}): CollarApp {
     setSecurityHeaders(req, res);
 
     try {
+      // The pathname is already normalized, so dot segments cannot reach the client routes below.
+      if (apiOnly && pathname !== '/health' && !pathname.startsWith('/api/')) {
+        return sendJson(res, 404, { error: 'Not found' });
+      }
+
       // Health check
       if (method === 'GET' && pathname === '/health') {
         return sendJson(res, 200, { ok: true });

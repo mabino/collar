@@ -126,6 +126,12 @@ For manual setup, append `--agent` in an open room or `--agent "<separate-agent-
 
 Check the new tmux window for sign-in, workspace trust or tool approvals. Without tmux the CLI runs in the foreground. This is a one-time interactive launch with the CLI’s normal permissions. The agent does not restart on reboot. Quit the agent before uninstalling the host. Uninstall releases both memberships and leaves existing tmux sessions running.
 
+## Separate client delivery
+
+The room secret stays in the URL fragment, so the relay never receives it. By default the relay also serves the browser app, the Terminal Host installer and the CLI. Whoever controls the relay host can then change that code to read room secrets and private keys. End-to-end encryption alone does not prevent this.
+
+`API_ONLY=true` removes code delivery from the relay. Serve the client from a trusted origin that reaches the relay API and WebSocket as same-origin paths. For example, run a small local server that serves a reviewed build and forwards `/health`, `/api/*` and `/ws` to the relay. Generate the static files from the same Collar commit as the relay: render `/`, `/manifest.webmanifest`, `/v/<asset-version>/…`, `/vendor/xterm/…`, `install-host.sh`, `collar.mjs` and both checksum files. The page embeds the installer and CLI digests, so setup commands still verify downloads against the trusted page. Keep the security headers from the default server, including the Content-Security-Policy.
+
 ## Configuration
 
 | Variable | Default | Purpose |
@@ -134,6 +140,7 @@ Check the new tmux window for sign-in, workspace trust or tool approvals. Withou
 | `HOST` | `0.0.0.0` | Bind address |
 | `DATA_DIR` | `./data` | Directory for SQLite DB (`collar.sqlite`) |
 | `BASE_PATH` | `""` | Optional reverse-proxy subpath (e.g. `/collar`) |
+| `API_ONLY` | `false` | Serve only `/health`, `/api/*` and the `/ws` upgrade. Every other path returns 404, including the web app, `install-host.sh`, `collar.mjs` and their checksums. Serve those from a separately trusted origin, such as a reviewed checkout on each client machine. See [Separate client delivery](#separate-client-delivery). |
 | `REQUIRE_V2_ROOMS` | `false` | Require hybrid owner keys for new rooms. Existing v1 rooms stay accessible. |
 | `REQUIRE_INVITES` | `false` | Require explicit invite-only creation and reject changes to open mode. Existing open rooms stay open until their owners switch modes. |
 | `DISABLE_LIVE_KEYS` | `false` | Require full identity signatures on v2 live frames. Restart connected hosts to pick up the change. Per-frame cost and bandwidth increase. |
