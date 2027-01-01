@@ -1,4 +1,4 @@
-FROM node:22-slim AS node-base
+FROM node:26-trixie-slim AS node-base
 # npm 12 defaults dependency lifecycle scripts to disabled; better-sqlite3
 # needs its install script to fetch or compile the native SQLite binding.
 # Stay on the patched npm 11 line, which keeps npm's bundled dependencies current.
